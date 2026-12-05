@@ -1,0 +1,8 @@
+# dsh-tluo-memory bundle patch.
+# Inserted into a profile's layer stack when this bundle is installed.
+# The row references the package by name so Node resolution finds installed code;
+# config is omitted so every field takes its plugin schema default (a profile may
+# override the whole config by id).
+- insert:
+    - id: tluo-memory
+      name: dsh-tluo-memory
