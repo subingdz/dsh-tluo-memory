@@ -57,8 +57,14 @@ export const Config = Schema.object({
   s2MaxSessionsPerRun: Schema.number().default(8),
   /** 主流程 agent 的单轮输出上限。 */
   s2AgentMaxOutputTokens: Schema.number().default(8000),
-  /** 一整次主流程运行的墙钟上限（毫秒）。超时即中止并留痕。 */
-  s2RunTimeoutMs: Schema.number().default(600000),
+  /**
+   * 一整次主流程运行的墙钟上限（毫秒）。超时即中止并留痕。
+   *
+   * 默认值按实测放宽：本机真实运行耗时的中位数约 300 秒，但有 5 次超过
+   * 600 秒（最长 1501 秒），600 秒会稳定切掉重活。现在的语义是"防挂死"
+   * 而不是"限时完成任务"——真挂死的运行连 1 秒都不会有产出。
+   */
+  s2RunTimeoutMs: Schema.number().default(45 * 60 * 1000),
   /** 存量审查每批发多少条记忆（受 s2AgentMaxOutputTokens 约束，宁小勿大）。 */
   s2ScanBatchSize: Schema.number().default(40),
   /** 存量审查单次调用的输出上限（审查只出 JSON 诊断，比 agent 小）。 */

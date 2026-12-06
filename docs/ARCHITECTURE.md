@@ -1157,4 +1157,98 @@ agentCtx.tools.restrict({ allow: [] })   // 遮蔽全部继承来的全局工具
 **教训**：凡是"由活动触发、又会自己产生活动"的机制，都要先回答"它会不会把自己的输出
 当输入"。这道自检比任何并发控制都更早该做。
 
+## 14. 第二次复测：超时不是"限时"，是"防挂死"（2026-12-07）
+
+第一次修完的五类问题都是"完全跑不起来"，这一轮的三个问题不同——S2 **已经在正常
+干活了**，但它会在干到一半时被自己的收尾逻辑误判、误伤。
+
+### 14.1 `whenIdle()` 不接受 signal，abort 打不断等待
+
+真实数据：超时设 600 秒，实际跑满 **1501 秒**才停，然后把一次**落了 45 处改动、
+确认了 4 条记忆**的运行标成 `failed`。
+
+根因在 `dsh-agent-loop` 的实现：
+
+```js
+async whenIdle() {
+  let activity
+  do await (activity = this.activityDone)
+  while (activity !== this.activityDone)
+}
+```
+
+它**没有 signal 参数**。超时触发 `ctl.abort()` 之后，这个 promise 不会 reject，
+`if (ctl.signal.aborted)` 只在下一轮循环才被检查到——而那一轮永远等不到。
+
+改法：收工判据自己轮询（250ms 一次），**每一轮都先看 abort**，不再 `await whenIdle()`：
+
+```js
+for (;;) {
+  if (ctl.signal.aborted) throw ctl.signal.reason || new Error('aborted')
+  const seq = agent.session?.seq ?? 0
+  if (seq > startSeq) sawActivity = true
+  if (sawActivity && agent.status === 'idle' && seq === lastSeq) {
+    if (++stable >= 2) break
+  } else stable = 0
+  lastSeq = seq
+  await new Promise((r) => setTimeout(r, 250))
+}
+```
+
+回归测试造了一个 `whenIdle()` 永不返回的 agent，断言外部 abort 后 5 秒内必须返回——
+这条断言如果早存在，1501 秒那次事故根本不会发生。
+
+### 14.2 收尾状态把"干了一半"标成 `failed`
+
+`classifyRunEnd` 原先只有四档，超时/中断一律 `failed` 或 `skipped`，**不看已经改了什么**。
+于是 `changes: 45` 和 `changes: 0` 在 runs 表里长得一样。
+
+新增 `partial`：超时或中断时，**只要已经产生改动**就记 `partial`，并在 `detail`
+里写明保留了几处改动。"失败"应该只留给什么都没干成的运行。
+
+### 14.3 超时 600 秒对真实负载太短
+
+19 次运行的耗时：均值 350 秒，**5 次超过 600 秒**（627 / 866 / 868 / 996 / 1501）。
+600 秒会稳定切掉重活。改成 **45 分钟**，语义从"限时完成任务"改为"防挂死"——
+真挂死的运行连 1 秒产出都没有，45 分钟足够区分。
+
+### 14.4 卡住的候选永远没人认领
+
+`lastVerifiedTurn` 是单向水位。12-06 00:29 第 62 轮产出的 5 条候选，到水位推到 73 时
+就**再也不会被 ① 复核**——它们安静地留在 `pending` 里，`s2_status` 显示"未审核 5 条"，
+但没有任何入口会处理它们。
+
+修法：积压触发时显式把清单塞进任务提示词：
+
+```js
+pending: store.pendingCandidates(target.cwd)
+```
+
+提示词里列成 `- <id> turn=<n> topic=<摘要>`，并明确要求逐条裁决。这样"积压"才真的是
+一个能被消费的队列，而不是一个只能增长的数字。
+
+### 14.5 状态工具看不到上一次运行的结局
+
+连续两次 `failed` 我都是翻存储文件才发现的——`memory_s2_status` 只报"空闲"。
+现在它多一行：
+
+```
+上次运行：completed · 877s · 改动 10 处
+```
+
+### 14.6 这一轮的验证结果
+
+| 时间 | 状态 | 耗时 | 改动 |
+|---|---|---|---|
+| 18:37 | partial（原 failed） | 1501s | **45** |
+| 19:03 | failed | 866s | 0 |
+| 00:10 | **completed** | 877s | 10 |
+
+最后一行是关键：877 秒的运行在旧配置下会被判超时，现在正常收尾，摘要显示它
+"按会话原文核对后做了三处纠偏…并确认了四条经核对仍成立的记忆"。
+
+**这一轮最值得记住的一句**：一个会写数据的后台任务，它的"失败"必须区分
+"没干成"和"干到一半被叫停"。把后者记成前者，等于让一次真实的工作在日志里消失。
+
+
 

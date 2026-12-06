@@ -233,6 +233,52 @@ assert.deepEqual(captured.tools.slice().sort(), S2_TOOLS.slice().sort(), 'own re
 assert.equal(disposed.length, 1, 'handle.dispose must be called once')
 assert.deepEqual(archived, [disposed[0]], 'the task session must be archived, and only it')
 
+// ── 2b) abort 必须真的打断等待 ─────────────────────────────────────
+// 线上事故：超时 600 秒，实际跑满 1501 秒才停。根因是收工循环用
+// `await agent.whenIdle()` 等 —— 这个 promise 不接受 signal，abort 后
+// 不会 reject，`if (aborted)` 只在下一轮循环被检查，而那一轮永远等不到。
+// 这里造一个"永不收工"的 agent，看 runOnce 是否能在超时后立刻返回。
+{
+  const stuckAgent = makeFakeAgent('stuck-session')
+  stuckAgent.status = 'running' // 永远在跑
+  // 真实现的坑就在这里：whenIdle 等一个不会到来的活动，且不看 signal。
+  stuckAgent.whenIdle = async () => {
+    await new Promise(() => {})
+  }
+  stuckAgent.followup = () => {}
+  const stuckTables = {
+    memories: new FakeTable(),
+    candidates: new FakeTable(),
+    progress: new FakeTable(),
+    findings: new FakeTable(),
+    runs: new FakeTable(),
+    s2state: new FakeTable(),
+  }
+  const stuckStore = new Store(stuckTables)
+  const started = Date.now()
+  const ac = new AbortController()
+  // 超时下限被钳到 60s，这里用外部 abort 走同一条代码路径。
+  setTimeout(() => ac.abort(new Error('test abort')), 300)
+  const r2 = await runOnce({
+    ctx: {
+      ...fakeCtx,
+      agents: { create: async () => ({ agent: stuckAgent, dispose: async () => {} }) },
+      sessions: { list: () => [] },
+    },
+    store: stuckStore,
+    config: { ...config, s2RunTimeoutMs: 600000 },
+    trigger: 'idle',
+    scope: 'idle:stuck',
+    cwd: '/proj',
+    sessionIds: ['stuck'],
+    defineTool,
+    signal: ac.signal,
+  })
+  const elapsed = Date.now() - started
+  assert.ok(elapsed < 5000, `a stuck agent must not block the runner; took ${elapsed}ms`)
+  assert.notEqual(r2.status, 'completed', 'a stuck run cannot be reported as completed')
+}
+
 // runs 表留痕
 const runRows = [...tables.runs.entries()]
 assert.equal(runRows.length, 1)
@@ -246,8 +292,10 @@ assert.equal(runRows[0][1].status, 'completed')
 {
   assert.equal(classifyRunEnd({ reported: true, timedOut: true, aborted: true }), 'completed', 'already reported wins over timeout/abort')
   assert.equal(classifyRunEnd({ reported: true, timedOut: false, aborted: false }), 'completed')
-  assert.equal(classifyRunEnd({ reported: false, timedOut: true, aborted: true }), 'failed', 'timeout must read as failed, not skipped')
-  assert.equal(classifyRunEnd({ reported: false, timedOut: false, aborted: true }), 'skipped', 'a real abort is skipped')
+  assert.equal(classifyRunEnd({ reported: false, timedOut: true, aborted: true }), 'failed', 'a timeout with zero changes is a failure')
+  assert.equal(classifyRunEnd({ reported: false, timedOut: true, aborted: true, changes: 45 }), 'partial', 'a timeout that already changed 45 things must not be reported as a plain failure')
+  assert.equal(classifyRunEnd({ reported: false, timedOut: false, aborted: true }), 'skipped', 'a real abort with no changes is skipped')
+  assert.equal(classifyRunEnd({ reported: false, timedOut: false, aborted: true, changes: 4 }), 'partial', 'an abort that wrote something is partial')
   assert.equal(classifyRunEnd({ reported: false, timedOut: false, aborted: false }), 'failed')
 }
 

@@ -40,6 +40,16 @@ export function s2AdminToolSpecs({ store, runner, config }) {
           `上次全量整理：${last}`,
           `整理流程：${runner.busy ? '正在运行' : '空闲'}（模式 ${config.mode}）`,
         ]
+        // 上一次运行的结局必须露出来。此前两次超时失败在状态里完全看不见，
+        // 只有翻存储文件的 runs 表才能发现。
+        const lr = runner.lastRun
+        if (lr) {
+          const dur = lr.endedAt ? Math.round((lr.endedAt - lr.startedAt) / 1000) : null
+          lines.push(
+            `上次运行：${lr.status}${dur != null ? ` · ${dur}s` : ''} · 改动 ${lr.changes} 处` +
+              (lr.detail ? `\n  ${String(lr.detail).slice(0, 200)}` : ''),
+          )
+        }
         return {
           text: lines.join('\n'),
           memories: s.memories,

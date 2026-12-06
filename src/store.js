@@ -290,6 +290,27 @@ export class Store {
     return n
   }
 
+  /**
+   * 列出某工作区里卡住的候选。
+   *
+   * `pendingCandidates` 的用途是给积压触发一个明确的处理清单：这些候选
+   * 的 `turn` 往往已经落在 `lastVerifiedTurn` 水位之下，① 再也不会回头
+   * 审它们（水位是单向的）。没有这个清单，积压触发只能把会话列表丢给
+   * agent，而 agent 无从知道"哪几条是没人认领的"。
+   *
+   * 按 cwd 过滤；`limit` 防止一次塞太多进 prompt。
+   */
+  pendingCandidates(cwd, limit = 30) {
+    const out = []
+    for (const [id, c] of this.candidates.entries()) {
+      if (c.stage !== 'pending') continue
+      if (cwd && c.cwd !== cwd) continue
+      out.push({ id, ...c })
+    }
+    out.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0))
+    return out.slice(0, limit)
+  }
+
   /** 挂在"待处理"标记上的记忆：needsReview 或 questioned。 */
   flaggedMemories() {
     const out = []

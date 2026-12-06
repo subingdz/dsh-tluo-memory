@@ -93,7 +93,7 @@ export const runSchema = z.object({
   id: z.string(),
   trigger: z.enum(['idle', 'backlog', 'timer', 'manual']),
   scope: z.string(),
-  status: z.enum(['running', 'completed', 'failed', 'skipped']),
+  status: z.enum(['running', 'completed', 'partial', 'failed', 'skipped']),
   detail: z.string().nullable(),
   findings: z.number(),
   changes: z.number(),

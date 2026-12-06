@@ -98,16 +98,20 @@ function scopeText(state) {
 
 /**
  * 收尾状态判定。抽成纯函数是为了能测——这几个分支的组合在真实运行里
- * 很难构造（超时下限 60 秒），却恰好是出过事故的地方。
+ * 很难构造（超时下限是分钟级），却恰好是出过事故的地方。
  *
- * 判据顺序：**已经收尾的一律 completed**。超时或外部 abort 之后异常会冒到
- * catch，但那时 agent 往往已经干完活：有一次合并了 20 多组重复、改了 107 处，
- * 只因超过 600 秒被标成 skipped，报告留在 detail 里却看起来像什么都没做。
+ * 判据：
+ *   · 已经调过 memory_report 的，一律 `completed`——活干完了，别因为
+ *     收尾晚了就否定它。
+ *   · 超时/中断但**已经产生了改动**的，记 `partial`：这不是失败，是
+ *     干到一半被叫停。旧实现一律标 `failed`，结果一次落了 45 处改动、
+ *     确认了 4 条记忆的运行，在 runs 表里看起来像什么都没做。
+ *   · 什么都没干就被超时/中断的，才是 `failed` / `skipped`。
  */
-export function classifyRunEnd({ reported, timedOut, aborted }) {
+export function classifyRunEnd({ reported, timedOut, aborted, changes = 0 }) {
   if (reported) return 'completed'
-  if (timedOut) return 'failed'
-  if (aborted) return 'skipped'
+  if (timedOut) return changes > 0 ? 'partial' : 'failed'
+  if (aborted) return changes > 0 ? 'partial' : 'skipped'
   return 'failed'
 }
 
@@ -115,7 +119,7 @@ export function classifyRunEnd({ reported, timedOut, aborted }) {
  * 跑一次整理。返回 { runId, status, detail, changes, findings }。
  * 调用方必须是队列的独占持有者。
  */
-export async function runOnce({ ctx, store, config, trigger, scope, cwd, sessionIds, defineTool, signal }) {
+export async function runOnce({ ctx, store, config, trigger, scope, cwd, sessionIds, pending, defineTool, signal }) {
   const startedAt = Date.now()
   const runId = 'run-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8)
   const taskSessionId = newTaskSessionId()
@@ -128,6 +132,7 @@ export async function runOnce({ ctx, store, config, trigger, scope, cwd, session
     cwd,
     taskSessionId,
     sessionIds: sessionIds || [],
+    pending: pending || [],
     mode: config.mode,
   }
 
@@ -188,27 +193,29 @@ export async function runOnce({ ctx, store, config, trigger, scope, cwd, session
     const prompt = buildTaskPrompt({ state, config, kind: trigger, store })
     agent.followup({ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: prompt }] })
 
-    // 等它彻底安静。这里踩过一个坑，值得写清楚：
+    // 等它彻底安静。这里踩过两个坑，都值得写清楚：
     //
-    // `agent.whenIdle()` 的实现在 dsh-agent-loop 里是
+    // 坑一：`agent.whenIdle()` 的实现在 dsh-agent-loop 里是
     //   `do await (activity = this.activityDone); while (activity !== this.activityDone)`
     // ——它只保证"当前这轮活动跑完"，agent 本来就空闲时会**立刻返回**，
     // 不会因为我们刚 followup 过就一定等过一轮。于是"await whenIdle() 之后
-    // 再看 status 是否 idle"根本不构成收工判据。
+    // 再看 status 是否 idle"根本不构成收工判据。旧写法还有个自比较 bug：
+    // `const seq = ...seq; if (status==='idle' && seq===seq)` 恒真 → 每次
+    // 运行都卡在 running 直到超时。
     //
-    // 旧写法还有个自比较 bug：`const seq = ...seq; if (status==='idle' && seq===seq)`
-    // 恒真 → 每次运行都卡在 running 直到 10 分钟超时（线上现象：runs 里
-    // status=running 一直不结束）。
+    // 坑二：**whenIdle() 不接受 signal**。超时 abort 之后这个 promise 不会
+    // reject，`if (ctl.signal.aborted)` 只在下一轮循环才被检查到，而那一轮
+    // 永远等不到 —— 线上现象：600 秒超时，实际跑满 1501 秒才停，然后把一次
+    // 做了 45 处改动的运行标成 failed。
     //
-    // 正确判据两条同时成立，且各连续两次采样：
+    // 所以收工判据必须自己轮询，并且**每轮都看一眼 abort**：
     //   · 活动确实发生过（seq 比 followup 前有增长）；
-    //   · 之后 seq 不再增长且 status 为 idle。
+    //   · 之后 seq 不再增长且 status 为 idle，连续两次采样。
     let sawActivity = false
     let stable = 0
     let lastSeq = startSeq
     for (;;) {
       if (ctl.signal.aborted) throw ctl.signal.reason || new Error('aborted')
-      await agent.whenIdle()
       const seq = agent.session?.seq ?? 0
       if (seq > startSeq) sawActivity = true
       if (sawActivity && agent.status === 'idle' && seq === lastSeq) {
@@ -217,10 +224,8 @@ export async function runOnce({ ctx, store, config, trigger, scope, cwd, session
         stable = 0
       }
       lastSeq = seq
-      if (!sawActivity || agent.status !== 'idle') {
-        // whenIdle 立刻返回（活动还没起来）：让出事件循环再探，别忙等。
-        await new Promise((r) => setTimeout(r, 200))
-      }
+      // 固定短睡眠，不用 whenIdle()：它等不到 abort。
+      await new Promise((r) => setTimeout(r, 250))
     }
 
     // 读这一轮的结果：投了没投报告、有没有报错。
@@ -239,12 +244,19 @@ export async function runOnce({ ctx, store, config, trigger, scope, cwd, session
     }
   } catch (err) {
     const timedOut = ctl.signal.aborted && /s2 run timeout/.test(String(ctl.signal.reason?.message || ''))
-    status = classifyRunEnd({ reported: state.reported, timedOut, aborted: ctl.signal.aborted })
+    status = classifyRunEnd({
+      reported: state.reported,
+      timedOut,
+      aborted: ctl.signal.aborted,
+      changes: state.changes,
+    })
     if (timedOut) {
       detail = `s2 run timeout after ${Math.round((Date.now() - startedAt) / 1000)}s` + (detail ? '；' + detail : '')
+    } else if (status === 'partial') {
+      detail = `run interrupted after ${Math.round((Date.now() - startedAt) / 1000)}s, ${state.changes} change(s) kept` + (detail ? '；' + detail : '')
     }
     detail = String(detail || err?.message || err).slice(0, 400)
-    warn(ctx, 'run failed', err)
+    warn(ctx, 'run ended: ' + status, err)
   } finally {
     clearTimeout(timer)
     if (signal) signal.removeEventListener('abort', onAbort)
@@ -269,7 +281,16 @@ export async function runOnce({ ctx, store, config, trigger, scope, cwd, session
     }
   }
 
-  return { runId, status, detail, changes: state.changes, findings: state.findings, report: state.report }
+  return {
+    runId,
+    status,
+    detail,
+    changes: state.changes,
+    findings: state.findings,
+    report: state.report,
+    startedAt,
+    endedAt: Date.now(),
+  }
 }
 
 /** 主流程的模型路由：优先复用最近活跃的会话配置，其次 agent default，再次配置覆写。 */
@@ -352,6 +373,18 @@ export function buildTaskPrompt({ state, config, kind }) {
     lines.push(`本次涉及的会话 id：${state.sessionIds.join(', ')}`)
     lines.push('需要看原文时用 memory_get 拿到的 provenance 里的 seq 区间，不要臆测。')
   }
+  // 水位是单向的：① 复核过的轮次不会回头，卡在水位以下的候选就永远没人认领。
+  // 积压触发必须把它们显式列出来，否则 agent 只能靠搜索猜。
+  if (state.pending?.length) {
+    lines.push('')
+    lines.push(`以下 ${state.pending.length} 条候选料一直没被审核（已越过复核水位，不会再有入口处理它们）：`)
+    for (const c of state.pending) {
+      const topic = String(c.topic || '').slice(0, 60)
+      const sum = String(c.summary || '').slice(0, 100)
+      lines.push(`- ${c.id} turn=${c.turn} topic=${topic}${sum ? ' | ' + sum : ''}`)
+    }
+    lines.push('请逐条判断：该成为记忆的用 memory_save 落库，不值得的调用对应工具标掉，拿不准的 memory_question。')
+  }
   if (Number(config.s2BacklogDays) > 0) {
     lines.push(`判定"待复核积压"的天数阈值：${config.s2BacklogDays} 天。`)
   }
@@ -381,6 +414,7 @@ export function makeRunner({ ctx, store, config, defineTool }) {
           scope: job.scope,
           cwd: job.cwd,
           sessionIds: job.sessionIds,
+          pending: job.pending,
           defineTool,
           signal: job.signal,
         })
@@ -451,6 +485,7 @@ export function makeRunner({ ctx, store, config, defineTool }) {
         scope: 'backlog:' + target.cwd,
         cwd: target.cwd,
         sessionIds: sessions.map((s) => s.sessionId),
+        pending: store.pendingCandidates(target.cwd),
       })
       await store.setS2State({ lastBacklogScanAt: Date.now(), lastCollectError: null })
       return r
