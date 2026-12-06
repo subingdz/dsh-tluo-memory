@@ -4,7 +4,7 @@
  * 注意：这里不 import @deepseek-ai/dsh-storage-domain，因为单元测试环境下没有该包；
  * 真正的 defineDomain 由宿主在做 `facility.open(spec)` 时消费，spec 本身是纯数据。
  */
-import { TABLES, DOMAIN_NAME, DOMAIN_VERSION } from './schema.js'
+import { TABLES, DOMAIN_NAME, DOMAIN_VERSION, DOMAIN_COMPATIBLE } from './schema.js'
 
 const UNIT_NAME_RE = /^[a-z0-9_]+$/
 
@@ -32,6 +32,10 @@ export function domainTableLocal(valueSchema) {
 export const domainSpec = defineDomainLocal({
   name: DOMAIN_NAME,
   version: DOMAIN_VERSION,
+  // v1 只有 memories/candidates/progress 三张表。v2 追加 findings/runs/s2state。
+  // 读取 v1 文件时，storage-json 会把缺失的表当成空表、把已有表的每条记录交给
+  // 当前 valueSchema 校验（新字段由 zod 的 default 补齐），所以不需要写迁移代码。
+  compatibleVersions: DOMAIN_COMPATIBLE,
   invalidRecords: 'backup-and-skip',
   tables: Object.fromEntries(
     Object.entries(TABLES).map(([name, { valueSchema }]) => [name, domainTableLocal(valueSchema)]),

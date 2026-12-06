@@ -15,7 +15,10 @@ import { registerS2Triggers } from './s2/triggers.js'
 import { info, warn } from './util/log.js'
 
 export const name = 'tluo-memory'
-export const inject = ['storageDomain', 'llm', 'tools']
+// `agents` 与 `sessions` 必须显式声明：Cordis 的服务代理在隔离域里对未声明的服务
+// 直接抛 `cannot get property "..." without inject`，而 S2 主流程要用 agents.create
+// 造整理 agent、用 sessions 枚举活会话。漏声明会让 S2 静默空转（详见 ARCHITECTURE 11.6）。
+export const inject = ['storageDomain', 'llm', 'tools', 'agents', 'sessions']
 export { Config }
 
 export async function apply(ctx, config) {
@@ -55,6 +58,13 @@ export async function apply(ctx, config) {
 
   // S2 主流程：单例 runner + 三个触发入口 + 三个管理工具。
   if (config.s2Enabled !== false) {
+    // 先把上一进程遗留的 running 收掉：运行态只在内存里，进程没了就没人推进这些记录。
+    try {
+      const n = await store.reapOrphanRuns()
+      if (n) info(ctx, `reaped ${n} orphaned run(s) from a previous process`)
+    } catch (err) {
+      warn(ctx, 'reap orphan runs', err)
+    }
     const runner = makeRunner({ ctx, store, config, defineTool })
     registerS2Triggers(ctx, { runner, store, config })
     if (typeof ctx.tools?.register === 'function') {

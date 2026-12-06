@@ -44,6 +44,15 @@ export const Config = Schema.object({
   s2BacklogCooldownMs: Schema.number().default(3600000),
   /** 会话 idle 后等多久再跑（毫秒）。留缓冲，避免与 ①② 抢同一轮。 */
   s2IdleDelayMs: Schema.number().default(60000),
+  /**
+   * 同一会话两次 idle 整理之间的最小间隔。
+   *
+   * 没有这道闸的话，**每一轮对话结束都会排一次整理**：一次整理实测要 400–900 秒，
+   * 用户的对话节奏远快于此，于是整理队列永远排着下一个 idle 任务，agent 一批接
+   * 一批地跑（实测重载插件后几分钟内又起了新一轮），既烧钱又让"空闲时整理"
+   * 变成"持续的负载"。默认 30 分钟：一个会话半小时内最多整理一次，够用。
+   */
+  s2IdleCooldownMs: Schema.number().default(30 * 60 * 1000),
   /** 单次运行最多读几个会话，超出留到下一轮（游标续跑）。 */
   s2MaxSessionsPerRun: Schema.number().default(8),
   /** 主流程 agent 的单轮输出上限。 */

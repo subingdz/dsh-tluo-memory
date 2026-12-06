@@ -111,6 +111,12 @@ export const s2StateSchema = z.object({
   lastScanCursor: z.string().nullable(),
   lastBacklogScanAt: z.number(),
   lastIdleScanAt: z.number(),
+  /**
+   * 上次收集工作区/会话时的失败原因，null 表示正常。
+   * 加这个字段是因为曾经把 `cannot get property "sessions" without inject`
+   * 吞成空数组，S2 空转了整整一天而日志里毫无痕迹（ARCHITECTURE 11.6）。
+   */
+  lastCollectError: z.string().nullable().default(null),
   updatedAt: z.number(),
 })
 

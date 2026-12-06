@@ -45,7 +45,7 @@ export function buildS2ToolSpecs({ store, state, ctx }) {
     {
       name: 'memory_search',
       description:
-        '检索长期记忆。按关键词匹配正文与摘要，命中后返回摘要行；需要全文再调 memory_get。' +
+        '检索长期记忆。按关键词匹配正文与摘要，每行开头就是记忆 id——要读全文就拿这个 id 调 memory_get。' +
         '\n必须给 query，不能空查。按 owner / project / task 过滤可选。',
       parameters: {
         query: { type: 'string', required: true, description: '关键词，用空格分隔多个词' },
@@ -73,7 +73,24 @@ export function buildS2ToolSpecs({ store, state, ctx }) {
             },
           },
         },
-        render: (_a, v) => [{ type: 'text', text: v.lines.map((l) => l.line).join('\n') || '（无命中）' }],
+        /**
+         * render 是模型唯一能看到的文本。id 必须出现在这里。
+         *
+         * 曾经只拼 `l.line`（标记行），id 虽然放进了结构化 output，却从没进过
+         * 模型视野；于是整理 agent 想读某条的全文时只能靠猜 id，实测一轮里
+         * 连猜 20 次 `memory_get`（"review-backlog 阈值"/"mem-1"/"m00001"…）
+         * 全部落空，130 次工具调用里大半是这种空转（ARCHITECTURE 11.9）。
+         */
+        render: (_a, v) =>
+          [
+            {
+              type: 'text',
+              text: v.lines.length
+                ? `共 ${v.total} 条命中（显示 ${v.lines.length} 条），首列是 id：\n` +
+                  v.lines.map((l) => `- ${l.id}  ${l.line}`).join('\n')
+                : '（无命中）',
+            },
+          ],
       },
       async execute(args) {
         const q = String(args?.query || '').trim()
@@ -328,6 +345,11 @@ export function buildS2ToolSpecs({ store, state, ctx }) {
           description: '拆出的各条',
           items: {
             type: 'object',
+            // 宿主 dsh-tools 的 schema 编译器要求每个 object（含嵌套、含数组元素）
+            // 都显式声明 additionalProperties，漏了会抛
+            // `unsupported JSON schema: parameters.parts.items.additionalProperties
+            // must be explicitly true or false` 并让整次 S2 运行作废（ARCHITECTURE 11.8）。
+            additionalProperties: false,
             properties: {
               content: { type: 'string', description: '这一部分的正文' },
               summary: { type: 'string', description: '这一部分的一行摘要' },

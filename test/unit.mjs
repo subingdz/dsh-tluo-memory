@@ -2,6 +2,7 @@
  * 纯逻辑单测（不依赖 DSH 运行时）。运行：node test/unit.mjs
  */
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { fingerprintOf, tokenize } from '../src/util/fingerprint.js'
 import { collectTurns, findTurn, buildClean, buildRough, buildFull, clampMaterial, isContentKind, isEmptyTurn } from '../src/util/session-material.js'
 import { normalizeDetect } from '../src/detect.js'
@@ -9,7 +10,9 @@ import { normalizeAudit } from '../src/audit.js'
 import { normalizeVerify } from '../src/verify.js'
 import { Store } from '../src/store.js'
 import { completeJson, describeFailure, resolveLowestEffort } from '../src/llm.js'
-import { memorySchema, candidateSchema } from '../src/schema.js'
+import { memorySchema, candidateSchema, TABLES } from '../src/schema.js'
+import { domainSpec } from '../src/domain.js'
+import { collectWorkspaces } from '../src/s2/sources.js'
 
 let pass = 0
 function t(name, fn) {
@@ -232,6 +235,64 @@ t('memorySchema 接受合法记录', () => {
 })
 t('candidateSchema 拒绝缺字段', () => {
   assert.throws(() => candidateSchema.parse({ id: 'c', sessionId: 's' }))
+})
+t('domainSpec 必须把 compatibleVersions 传给宿主', () => {
+  // 曾经漏传：schema.js 定义了 DOMAIN_COMPATIBLE=[1]，domain.js 却没写进 spec，
+  // 于是宿主 storage-json 读到 v1 文件直接抛 version-mismatch，整个插件装不上。
+  assert.deepEqual(domainSpec.compatibleVersions, [1])
+  assert.equal(domainSpec.version, 2)
+  assert.equal(domainSpec.invalidRecords, 'backup-and-skip')
+})
+t('domainSpec 声明的表与 TABLES 一致', () => {
+  assert.deepEqual(Object.keys(domainSpec.tables).sort(), Object.keys(TABLES).sort())
+  assert.equal(Object.keys(domainSpec.tables).length, 6)
+})
+
+console.log('[inject / sources]')
+
+t('插件必须显式 inject agents 与 sessions', () => {
+  // 线上故障：漏声明这两个服务后，ctx.agents 在隔离域里直接抛
+  // `cannot get property "agents" without inject`，S2 从此一次都没真正跑起来，
+  // 而 collectWorkspaces 把这个异常吞成空数组，日志里毫无痕迹（ARCHITECTURE 11.6）。
+  //
+  // 这里读源码文本而不是 import src/index.js：index.js 顶部 import 了
+  // `@deepseek-ai/dsh-tools`，纯 node 环境解析不到，只有 Electron 的 asar-loader 能跑。
+  const src = readFileSync(new URL('../src/index.js', import.meta.url), 'utf8')
+  const m = src.match(/export const inject = \[([^\]]*)\]/)
+  assert.ok(m, 'src/index.js 里找不到 `export const inject = [...]`')
+  const names = m[1].split(',').map((s) => s.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean)
+  assert.ok(names.includes('agents'), 'inject 缺 agents')
+  assert.ok(names.includes('sessions'), 'inject 缺 sessions')
+  assert.ok(names.includes('storageDomain') && names.includes('llm') && names.includes('tools'))
+})
+
+t('collectWorkspaces 取不到 sessions 时报告原因，而不是静默返回空', () => {
+  const sink = { lastCollectError: null }
+  const out = collectWorkspaces({}, sink)
+  assert.deepEqual(out, [])
+  assert.ok(sink.lastCollectError, '必须留下 lastCollectError')
+  assert.match(sink.lastCollectError, /sessions/)
+})
+
+t('collectWorkspaces 正常时按 cwd 归组并跳过子会话', () => {
+  const sink = { lastCollectError: null }
+  const fake = {
+    sessions: {
+      list: () => [
+        { header: { id: 'a1', cwd: 'D:\\p', createdAt: 1 } },
+        { header: { id: 'a2', cwd: 'D:\\p', createdAt: 2 } },
+        { header: { id: 'b1', cwd: 'D:\\q', createdAt: 3 } },
+        { header: { id: 's1', cwd: 'D:\\p', origin: 'subagent', delegationDepth: 1 } },
+        { header: { id: 's2', cwd: 'D:\\p', delegationDepth: 2 } },
+      ],
+    },
+  }
+  const out = collectWorkspaces(fake, sink)
+  assert.equal(sink.lastCollectError, null)
+  assert.equal(out.length, 2)
+  const p = out.find((w) => w.cwd === 'D:\\p')
+  assert.equal(p.sessions.length, 2)
+  assert.deepEqual(p.sessions.map((s) => s.sessionId).sort(), ['a1', 'a2'])
 })
 
 console.log('[store]')

@@ -391,14 +391,46 @@ export class Store {
   }
 
   /**
+   * 插件启动时把上一进程遗留的 running 记录收尾。
+   *
+   * 运行中的记录只活在内存里（AbortController + 队列），进程一退出就没人能推进它。
+   * 不收尾的话 runs 表会永久留着"假活"的记录，`s2_status` 和排查都会被误导
+   * ——比如重载插件打断的那次运行，看起来像"卡住了"，其实早就没了。
+   */
+  async reapOrphanRuns(now = Date.now()) {
+    const stale = []
+    for (const [id, r] of this.runs.entries()) if (r.status === 'running') stale.push({ id, r })
+    for (const { id, r } of stale) {
+      await withKey('run:' + id, async () => {
+        const cur = this.runs.get(id)
+        if (!cur || cur.status !== 'running') return
+        await this.runs.update(id, () => ({
+          ...cur,
+          status: 'skipped',
+          detail: 'orphaned: process ended before this run finished',
+          endedAt: now,
+        }))
+      })
+    }
+    return stale.length
+  }
+
+  /**
    * 主流程单行状态。`update` 只对已存在的键生效，所以空库时先 put 再 update。
    * 所有读改写都在 withKey('s2state') 内做，与 DSH 的 domain 写入链叠加后无竞态。
    */
   getS2State() {
     const s = this.s2state.get('global')
     return s
-      ? { ...s }
-      : { lastFullScanAt: 0, lastScanCursor: null, lastBacklogScanAt: 0, lastIdleScanAt: 0, updatedAt: 0 }
+      ? { lastCollectError: null, ...s }
+      : {
+          lastFullScanAt: 0,
+          lastScanCursor: null,
+          lastBacklogScanAt: 0,
+          lastIdleScanAt: 0,
+          lastCollectError: null,
+          updatedAt: 0,
+        }
   }
 
   async setS2State(patch) {
@@ -411,6 +443,7 @@ export class Store {
           lastScanCursor: null,
           lastBacklogScanAt: 0,
           lastIdleScanAt: 0,
+          lastCollectError: null,
           ...patch,
           updatedAt: now,
         })

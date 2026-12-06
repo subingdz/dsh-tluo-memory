@@ -6,6 +6,7 @@
  *  - `ctx.sessions.list()` 只有活着的，不能用来做全量扫；
  *  - 会话归属工作区的判据是 `header.cwd`（会话本身不带 workspaceId）。
  */
+import { isTaskSessionId } from './mid.js'
 
 /** 从 ctx 拿会话清单。拿不到返回空表，绝不抛。 */
 export function listAllSessions(ctx, signal) {
@@ -75,6 +76,8 @@ export function groupByWorkspace(records) {
     if (!h) continue
     if (h.origin === 'subagent') continue
     if (typeof h.delegationDepth === 'number' && h.delegationDepth > 0) continue
+    // 整理 agent 自己的任务会话不是用户的决策记录，不参与整理（理由见 triggers.js）。
+    if (isTaskSessionId(h.id)) continue
     const cwd = h.cwd || ''
     if (!map.has(cwd)) map.set(cwd, [])
     map.get(cwd).push({
@@ -88,14 +91,28 @@ export function groupByWorkspace(records) {
   return map
 }
 
-/** 供 runner 使用的同步视图：从 ctx 现状收集工作区与会话（能拿多少拿多少，不 await）。 */
-export function collectWorkspaces(ctx) {
+/**
+ * 供 runner 使用的同步视图：从 ctx 现状收集工作区与会话（能拿多少拿多少，不 await）。
+ *
+ * 这里绝不能再把所有异常都吞成空数组——S2 的三个触发器正是靠它判断"有没有活"，
+ * 一旦静默返回 []，整条主流程会永远空转且日志里一个字都没有（详见 ARCHITECTURE 11.6
+ * 记的那次线上故障）。所以失败时把原因写进 lastCollectError，由 tick 系列上报。
+ */
+export function collectWorkspaces(ctx, sink) {
   const out = []
   try {
-    for (const s of ctx.sessions?.list?.() || []) {
+    const sessions = ctx.sessions
+    const list = typeof sessions?.list === 'function' ? sessions.list() : null
+    if (!list) {
+      if (sink) sink.lastCollectError = 'sessions.list unavailable'
+      return out
+    }
+    for (const s of list) {
       const h = s.header
       if (!h || h.origin === 'subagent') continue
       if (typeof h.delegationDepth === 'number' && h.delegationDepth > 0) continue
+      // 同 groupByWorkspace：整理 agent 的任务会话不进候选池。
+      if (isTaskSessionId(h.id)) continue
       const cwd = h.cwd || ''
       let ws = out.find((w) => w.cwd === cwd)
       if (!ws) {
@@ -104,8 +121,11 @@ export function collectWorkspaces(ctx) {
       }
       ws.sessions.push({ sessionId: h.id, cwd, live: true, createdAt: h.createdAt || 0 })
     }
-  } catch {
-    /* ignore */
+    if (sink) sink.lastCollectError = null
+  } catch (err) {
+    // 记下真实原因（典型是 `cannot get property "sessions" without inject`），
+    // 而不是让 S2 假装"没有工作区"。
+    if (sink) sink.lastCollectError = String(err?.message || err).slice(0, 300)
   }
   return out
 }

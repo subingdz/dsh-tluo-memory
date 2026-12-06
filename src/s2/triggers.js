@@ -10,6 +10,7 @@
  * 三条都只"提交"，永不阻塞钩子；失败只留痕。
  */
 import { warn } from '../util/log.js'
+import { isTaskSessionId } from './mid.js'
 
 const TICK_MS = 5 * 60 * 1000
 
@@ -24,6 +25,15 @@ export function registerS2Triggers(ctx, { runner, store, config }) {
     if (!session?.id) return
     if (session.header?.origin === 'subagent') return
     if (typeof session.header?.delegationDepth === 'number' && session.header.delegationDepth > 0) return
+    /**
+     * **绝不能拿整理 agent 自己的任务会话当触发源。**
+     *
+     * 整理 agent 每跑一次就是一个新会话，它收尾时也会翻 idle，于是排下一次整理；
+     * 下一次整理又建一个新任务会话……自我级联，永远停不下来（实测连续起了
+     * `idle:tluo-memory-task-v1-...` 好几轮）。同理，跑整理这件事本身不该被
+     * 自己产生的活动"喂"回来。
+     */
+    if (isTaskSessionId(session.id)) return
     const prev = pendingIdle.get(session.id)
     if (prev) clearTimeout(prev)
     const delay = Math.max(0, Number(config.s2IdleDelayMs) || 0)

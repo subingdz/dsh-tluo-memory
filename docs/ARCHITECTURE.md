@@ -1046,5 +1046,115 @@ runOnce()
 - `runMerge` / `runTidy` / `runScan` 三条"单次调用"路径**还没接进 runner**。主流程 agent 自己的十一个工具
   覆盖了同等的改动能力，接线留到 S3——先看真跑出来的 `findings` 质量，再决定要不要让程序侧也动手。
 - `enhance` 模式的"间歇整轮视图"未实现（`s2FullViewEvery` 配置项已留）。
-- `idle` 触发不去重"同一会话当天已整理过"，只靠 `progress` 水位挡重复处理。
 - 定时全量扫用游标续跑，但游标存在单行 `s2state` 里，多进程不共享（不做跨进程，用户已裁定）。
+- 召回三档（`active` / `passive` / `unlisted`）未接，等 ⑤ 召回确定后统一做。
+
+## 13. 首次真机运行暴露的问题（2026-12-06）
+
+这一轮的价值不在"跑通了"，而在**五类静默失败**——它们全都不报错、不写日志，只表现为
+"`runs` 表是空的"或"`status=running` 一直不结束"。以下按发现顺序记，每条都配了防回归手段。
+
+### 13.1 插件没 inject `agents` / `sessions`，S2 从未真正跑起来
+
+`src/index.js` 原先只有 `inject = ['storageDomain', 'llm', 'tools']`，S2 第一次 `ctx.agents` 就抛
+`cannot get property "agents" without inject`。而这条错误只落进 `runs.detail`，界面上完全看不出来。
+
+**Cordis 的 `inject` 语义（实测，容易记错）**：
+
+- **只认数组**。`{ required: [...], optional: [...] }`、`{ required: [] }`、`{ name: { required: false } }`、
+  `{ name: true }`、`{}` 这些写法都会让 `apply` **根本不执行**（不是报错，是静默不跑）。
+- 完全不写 `inject`，`apply` 会照常执行。
+- `ctx.get(name)` 与 `ctx[name]` 在"服务已注册但没 inject"时**都能拿到**；只有服务**完全不存在**时，
+  `ctx.get` 返回 `undefined`、`ctx[name]` 抛 `cannot get property "..." without inject`。
+
+### 13.2 `collectWorkspaces` 把异常吞成空数组
+
+`src/s2/sources.js` 原本整体 `try { ... } catch { /* ignore */ }`。`ctx.sessions` 拿不到时直接变成
+"没有工作区"，三个触发器全部早退，日志零痕迹。
+
+改法：`collectWorkspaces(ctx, sink)`，把失败写进 `sink.lastCollectError`；`s2state` 表新增同名字段，
+`tickTimer` / `tickBacklog` 见到它在非空时**不推进时间戳**（否则下一次要等一整周）。
+
+### 13.3 `tools.restrict()` 的语义：只能遮继承层，遮不掉自己的注册
+
+报错：`tools.restrict() names unknown global tools "memory_search", ...`。
+
+第一版误判为"顺序问题"（把 `restrict` 挪到 `register` 之后）——**仍然错**。真语义在
+`@deepseek-ai/dsh-tools` 的 `view(scope)`：`restrictableNames` **只收继承层**（global + 祖先作用域），
+本作用域 `agentCtx.tools.register()` 注册的名字永远不在可限制名单里。README 原文：「掩码取交集，
+作用域注册保持可见」。另外直接对 context-global 调 `restrict` 会抛
+`requires a scoped context (agent.ctx)`。
+
+**正确姿势是反过来**：
+
+```js
+agentCtx.tools.restrict({ allow: [] })   // 遮蔽全部继承来的全局工具
+// 然后 register 自己那批 —— 它们本来就挡不掉，也不必挡
+```
+
+### 13.4 `memory_search` 的 id 没进模型视野 → agent 反复猜 id 空转
+
+结构化 `output` 里有 `id`，但 `render` 只拼了标记行。模型看不到 id，想读全文时只能瞎猜：
+实测一轮里连抛 20 次 `memory_get`（`"review-backlog 阈值"`、`"mem-1"`、`"m00001"`…）全部落空，
+130 次工具调用里大半是这种空转。
+
+**`render` 是模型唯一能看到的文本**。凡是模型后续要拿来引用的东西（id、序号、路径），
+必须出现在 `render` 里，不能只放在结构化 output 里。
+
+### 13.5 收尾状态：已经 `memory_report` 的运行被标成 `skipped`/`running`
+
+两个独立问题：
+
+1. **`whenIdle()` 会立刻返回**。实现是 `do await (activity = this.activityDone); while (activity !== this.activityDone)`
+   ——只保证"当前这轮活动跑完"，agent 本来就空闲时它立刻返回。旧代码写成
+   `const seq = agent.session.seq; if (status === 'idle' && seq === seq) break`，条件恒真，
+   **每次运行都卡到 10 分钟超时**。正确判据：活动确实发生过（`seq` 增长过）+ 之后连续两次采样
+   `seq` 不变且 `status === 'idle'`。
+2. **超时把成功覆盖成失败**。有一次运行合并了 20 多组重复、改了 **107 处**，只因超过 600 秒，
+   异常冒到 `catch` 把状态覆盖成 `skipped`，报告还留在 `detail` 里，看起来却像"什么都没做"。
+   判定抽成纯函数 `classifyRunEnd({ reported, timedOut, aborted })`：**已报告的一律 `completed`**；
+   超时记 `failed` 并写明"timeout after Ns"；真正的 abort 才 `skipped`。
+
+另外补了启动时的 `store.reapOrphanRuns()`：运行态只在内存里，进程退出后没人推进那些记录，
+不收尾就会永远留着"假活"的 `running`（重载插件打断的那次运行就属于这种）。
+
+### 13.6 idle 触发没有冷却，会连续跑批
+
+`agent/status` 翻 idle 和 `agent/turn-stopping` 都会排一次整理，而实测一次整理要 **400–900 秒**，
+用户的对话节奏远快于此 —— 队列里永远排着下一个 idle 任务。加了 `s2IdleCooldownMs`（默认 30 分钟，
+进程内按会话计时）：同一会话半小时内最多整理一次。
+
+### 13.7 这一轮真正的运行结果
+
+修完之后 S2 确实在工作，`runs` 里出现真实成果：
+
+| 时间 | 触发 | 状态 | 改动 | 耗时 | 做了什么 |
+|---|---|---|---|---|---|
+| 16:54 | manual | completed | 0 | 410s | 逐条核对复核阈值、举旗、空轮判据，确认无需改动 |
+| 17:19 | manual | **skipped**（超时误判，实为完成） | **107** | 868s | 合并 20 余组重复条目，闭环挂账判失效，摘旗提置信度 |
+| 17:35 | idle | completed | 10 | 429s | 再合并两组重复，补记 `recallLine` 格式，更新「有料」判据实测数据 |
+
+`memories` 从 81 条增到 93 条，重复条目被实际收敛。**这一轮就抓到了它该抓的东西。**
+
+### 13.8 最后一个：整理 agent 会把自己"喂"回触发器（自我级联）
+
+修完上面全部之后重载插件，`runs` 里冒出一串 `idle:tluo-memory-task-v1-...` ——
+**触发源就是整理 agent 自己的任务会话**。链条是：
+
+```
+用户会话收尾 → idle 触发 → 新建任务会话 A 跑整理
+  → A 收尾也翻 idle → idle 触发 → 新建任务会话 B 跑整理
+    → B 收尾也翻 idle → ……
+```
+
+它比"没有冷却"更隐蔽：即使冷却生效，只要触发源是整理自己的会话，每一轮都是新 id，
+冷却按会话计根本挡不住。两道闸都得有：
+
+1. `triggers.js` 的 `scheduleIdle` 用 `isTaskSessionId(session.id)` 直接排除任务会话；
+2. `sources.js` 的 `collectWorkspaces` / `groupByWorkspace` 把任务会话挡在候选池外——
+   它们不是用户的决策记录，本来也不该被"整理"。
+
+**教训**：凡是"由活动触发、又会自己产生活动"的机制，都要先回答"它会不会把自己的输出
+当输入"。这道自检比任何并发控制都更早该做。
+
+

@@ -62,12 +62,21 @@ function makeSetup({ ctx, store, config, state, defineTool }) {
       })
     }
 
-    // 3) 工具分权：只放这十个。restrict 是"交集"语义，不会放开别的。
+    // 3) 工具分权：把**继承来的**全局工具全部遮蔽，只留本作用域自己注册的那批。
+    //
+    //    这里踩过两次坑，语义以 @deepseek-ai/dsh-tools 的 view()/admits() 为准：
+    //      · `restrictableNames` 只收「继承层」（global + 祖先作用域）的名字，
+    //        本作用域 `agentCtx.tools.register()` 注册的永远不在可限制名单里。
+    //        所以 `restrict({ allow: [...S2_TOOLS] })` 无论放在 register 之前还是
+    //        之后都必然抛 `names unknown global tools`（ARCHITECTURE 11.7）。
+    //      · README 原文："掩码取交集，作用域注册保持可见" —— 自己的注册本来就
+    //        挡不掉，也不必挡。
+    //    正确姿势是反过来：`allow: []` 把继承来的全遮掉，自己的自然留下。
     if (typeof agentCtx.tools?.restrict === 'function') {
-      agentCtx.tools.restrict({ allow: [...S2_TOOLS] })
+      agentCtx.tools.restrict({ allow: [] })
     }
 
-    // 4) 注册工具。注意用 agentCtx.tools.register，注册在这个 agent 的作用域里，
+    // 4) 注册工具。用 agentCtx.tools.register，注册在这个 agent 的作用域里，
     //    对话侧 agent 看不到——这正是"共用一套 store、分权靠 restrict"的落点。
     for (const spec of buildS2ToolSpecs({ store, state, ctx })) {
       agentCtx.tools.register(defineTool(spec))
@@ -88,10 +97,26 @@ function scopeText(state) {
 }
 
 /**
+ * 收尾状态判定。抽成纯函数是为了能测——这几个分支的组合在真实运行里
+ * 很难构造（超时下限 60 秒），却恰好是出过事故的地方。
+ *
+ * 判据顺序：**已经收尾的一律 completed**。超时或外部 abort 之后异常会冒到
+ * catch，但那时 agent 往往已经干完活：有一次合并了 20 多组重复、改了 107 处，
+ * 只因超过 600 秒被标成 skipped，报告留在 detail 里却看起来像什么都没做。
+ */
+export function classifyRunEnd({ reported, timedOut, aborted }) {
+  if (reported) return 'completed'
+  if (timedOut) return 'failed'
+  if (aborted) return 'skipped'
+  return 'failed'
+}
+
+/**
  * 跑一次整理。返回 { runId, status, detail, changes, findings }。
  * 调用方必须是队列的独占持有者。
  */
 export async function runOnce({ ctx, store, config, trigger, scope, cwd, sessionIds, defineTool, signal }) {
+  const startedAt = Date.now()
   const runId = 'run-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8)
   const taskSessionId = newTaskSessionId()
   const state = {
@@ -114,7 +139,7 @@ export async function runOnce({ ctx, store, config, trigger, scope, cwd, session
     detail: null,
     findings: 0,
     changes: 0,
-    startedAt: Date.now(),
+    startedAt,
     endedAt: null,
   })
 
@@ -163,12 +188,39 @@ export async function runOnce({ ctx, store, config, trigger, scope, cwd, session
     const prompt = buildTaskPrompt({ state, config, kind: trigger, store })
     agent.followup({ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: prompt }] })
 
-    // 等它彻底安静：中途可能还会有工具步，不能只看一次 whenIdle。
+    // 等它彻底安静。这里踩过一个坑，值得写清楚：
+    //
+    // `agent.whenIdle()` 的实现在 dsh-agent-loop 里是
+    //   `do await (activity = this.activityDone); while (activity !== this.activityDone)`
+    // ——它只保证"当前这轮活动跑完"，agent 本来就空闲时会**立刻返回**，
+    // 不会因为我们刚 followup 过就一定等过一轮。于是"await whenIdle() 之后
+    // 再看 status 是否 idle"根本不构成收工判据。
+    //
+    // 旧写法还有个自比较 bug：`const seq = ...seq; if (status==='idle' && seq===seq)`
+    // 恒真 → 每次运行都卡在 running 直到 10 分钟超时（线上现象：runs 里
+    // status=running 一直不结束）。
+    //
+    // 正确判据两条同时成立，且各连续两次采样：
+    //   · 活动确实发生过（seq 比 followup 前有增长）；
+    //   · 之后 seq 不再增长且 status 为 idle。
+    let sawActivity = false
+    let stable = 0
+    let lastSeq = startSeq
     for (;;) {
       if (ctl.signal.aborted) throw ctl.signal.reason || new Error('aborted')
       await agent.whenIdle()
       const seq = agent.session?.seq ?? 0
-      if (agent.status === 'idle' && (agent.session?.seq ?? 0) === seq) break
+      if (seq > startSeq) sawActivity = true
+      if (sawActivity && agent.status === 'idle' && seq === lastSeq) {
+        if (++stable >= 2) break
+      } else {
+        stable = 0
+      }
+      lastSeq = seq
+      if (!sawActivity || agent.status !== 'idle') {
+        // whenIdle 立刻返回（活动还没起来）：让出事件循环再探，别忙等。
+        await new Promise((r) => setTimeout(r, 200))
+      }
     }
 
     // 读这一轮的结果：投了没投报告、有没有报错。
@@ -186,8 +238,12 @@ export async function runOnce({ ctx, store, config, trigger, scope, cwd, session
       detail = 'agent finished without calling memory_report'
     }
   } catch (err) {
-    status = ctl.signal.aborted ? 'skipped' : 'failed'
-    detail = String(err?.message || err).slice(0, 400)
+    const timedOut = ctl.signal.aborted && /s2 run timeout/.test(String(ctl.signal.reason?.message || ''))
+    status = classifyRunEnd({ reported: state.reported, timedOut, aborted: ctl.signal.aborted })
+    if (timedOut) {
+      detail = `s2 run timeout after ${Math.round((Date.now() - startedAt) / 1000)}s` + (detail ? '；' + detail : '')
+    }
+    detail = String(detail || err?.message || err).slice(0, 400)
     warn(ctx, 'run failed', err)
   } finally {
     clearTimeout(timer)
@@ -309,6 +365,8 @@ export function makeRunner({ ctx, store, config, defineTool }) {
   // 两者都要：idle 和 backlog 的 key 不同，光靠去重会并发跑两次。
   const singleton = makeSingleton()
   let lastRun = null
+  /** 每个会话上次 idle 整理的时刻（进程内）。见 tickIdle 里的说明。 */
+  const lastIdleAt = new Map()
 
   async function submit(job) {
     if (!config.s2Enabled) return { status: 'skipped', detail: 's2 disabled' }
@@ -346,9 +404,16 @@ export function makeRunner({ ctx, store, config, defineTool }) {
       const st = store.getS2State()
       const now = Date.now()
       if (now - st.lastFullScanAt < config.s2FullScanIntervalMs) return null
-      const picked = pickSessions({ ctx, store, config, cursor: st.lastScanCursor })
+      const sink = { lastCollectError: null }
+      const picked = pickSessions({ ctx, store, config, cursor: st.lastScanCursor, sink })
+      if (sink.lastCollectError) {
+        // 收集就失败了：记下原因，别把 lastFullScanAt 推进——否则下一次要等一周。
+        await store.setS2State({ lastCollectError: sink.lastCollectError })
+        warn(ctx, 'timer scan', sink.lastCollectError)
+        return null
+      }
       if (!picked.list.length) {
-        await store.setS2State({ lastFullScanAt: now, lastScanCursor: null })
+        await store.setS2State({ lastFullScanAt: now, lastScanCursor: null, lastCollectError: null })
         return null
       }
       const r = await submit({
@@ -374,19 +439,37 @@ export function makeRunner({ ctx, store, config, defineTool }) {
         return null
       }
       const target = hot[0]
-      const sessions = pickSessions({ ctx, store, config, cwd: target.cwd }).list
+      const sink = { lastCollectError: null }
+      const sessions = pickSessions({ ctx, store, config, cwd: target.cwd, sink }).list
+      if (sink.lastCollectError) {
+        await store.setS2State({ lastCollectError: sink.lastCollectError })
+        warn(ctx, 'backlog scan', sink.lastCollectError)
+        return null
+      }
       const r = await submit({
         trigger: 'backlog',
         scope: 'backlog:' + target.cwd,
         cwd: target.cwd,
         sessionIds: sessions.map((s) => s.sessionId),
       })
-      await store.setS2State({ lastBacklogScanAt: Date.now() })
+      await store.setS2State({ lastBacklogScanAt: Date.now(), lastCollectError: null })
       return r
     },
     /** idle 触发：某个会话刚安静下来。 */
     async tickIdle(sessionId, cwd) {
       if (!config.s2Enabled) return null
+      /**
+       * 会话级冷却。没有它，每一轮对话结束都会排一次整理，而一次整理要
+       * 400–900 秒——用户的对话节奏远快于此，队列里就永远有下一个 idle 任务。
+       * 实测：重载插件后几分钟内立刻又起新一轮，agent 连续跑批。
+       * 放内存里而不是 s2state 表：这是"进程内别太频繁"，重启后重新计时是合理的。
+       */
+      const last = lastIdleAt.get(sessionId) || 0
+      const cooldown = Math.max(0, Number(config.s2IdleCooldownMs) || 0)
+      if (cooldown > 0 && Date.now() - last < cooldown) {
+        return { status: 'skipped', detail: 'idle cooldown' }
+      }
+      lastIdleAt.set(sessionId, Date.now())
       await store.setS2State({ lastIdleScanAt: Date.now() })
       return submit({
         trigger: 'idle',
@@ -402,8 +485,8 @@ export function makeRunner({ ctx, store, config, defineTool }) {
  * 挑一批会话。游标是"上次扫到哪儿"的字符串（`cwd|sessionId`），
  * 保证 N 个工作区 × M 个会话不会每次从头扫，也不会漏。
  */
-export function pickSessions({ ctx, config, cursor, cwd }) {
-  const all = collectWorkspaces(ctx)
+export function pickSessions({ ctx, config, cursor, cwd, sink }) {
+  const all = collectWorkspaces(ctx, sink)
   const flat = []
   for (const ws of all) {
     if (cwd && ws.cwd !== cwd) continue

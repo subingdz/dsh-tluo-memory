@@ -10,13 +10,19 @@
  * 运行：ELECTRON_RUN_AS_NODE=1 "<dsh exe>" --import ./test/asar-loader.mjs test/s2-run.mjs
  */
 import assert from 'node:assert/strict'
-import { runOnce, archiveTaskSession, pickSessions, buildTaskPrompt } from '../src/s2/runner.js'
+import { runOnce, archiveTaskSession, pickSessions, buildTaskPrompt, classifyRunEnd, makeRunner } from '../src/s2/runner.js'
 import { makeQueue, makeSingleton } from '../src/s2/queue.js'
 import { newTaskSessionId, isTaskSessionId, S2_TOOLS } from '../src/s2/mid.js'
 import { checkMergePlan, checkSplitPlan, mergeCandidates } from '../src/s2/merge.js'
 import { checkTidyPlan } from '../src/s2/tidy.js'
 import { normalizeFindings, buildScanUser } from '../src/s2/scan.js'
 import { buildS2ToolSpecs, lineOf, resolveKey } from '../src/s2/tools.js'
+import { collectWorkspaces } from '../src/s2/sources.js'
+// 用真的 defineTool，不用 `(spec) => spec` 的假货。
+// 原因：defineTool 会立刻把参数/输出 schema 编译成 JSON Schema 并抛错，
+// 假实现让"嵌套 object 漏 additionalProperties"这类错误永远测不出来，
+// 直到线上真跑 S2 才炸（ARCHITECTURE 11.8）。
+import { defineTool } from '@deepseek-ai/dsh-tools'
 
 class FakeTable {
   constructor() { this.m = new Map() }
@@ -75,20 +81,43 @@ function makeFakeAgent(sessionId, { turnEndReason = { kind: 'completed' } } = {}
     snapshotEvents(fromSeq = 0) { return events.filter((e) => e.seq >= fromSeq) },
     requestHeader() { return { config: { provider: 'p', model: 'm' } } },
   }
-  return {
+
+  /**
+   * 忠实模拟 dsh-agent-loop 的 whenIdle()：
+   *   `do await (activity = this.activityDone); while (activity !== this.activityDone)`
+   * 关键点——**agent 本来就空闲时它立刻返回**，不会因为刚 followup 就一定等过一轮。
+   * 假实现曾在这里"第一次 whenIdle 就把活干完"，于是
+   * "whenIdle 返回后立刻以为收工"的错误永远测不出来（那次线上表现为
+   * runs 里 status=running 卡到超时）。
+   */
+  let activityDone = Promise.resolve()
+  const agent = {
     id: sessionId,
     session,
     status: 'idle',
     async whenIdle() {
-      // 模拟"跑完一轮"：投递 prompt 之后产生 assistant 与 turn/end
-      if (session.seq === 0) return
-      if (!events.some((e) => e.type === 'turn/end')) {
-        session.append('assistant/message', { message: { content: [{ type: 'text', text: 'ok' }] } })
-        session.append('turn/end', { turn: 1, reason: turnEndReason })
-      }
+      // 与真实现一致：只等"当前这轮活动"，没有活动就立刻返回。
+      let activity
+      do {
+        activity = activityDone
+        await activity
+      } while (activity !== activityDone)
     },
-    followup(msg) { session.append('user/message', msg) },
+    followup(msg) {
+      session.append('user/message', msg)
+      agent.status = 'running'
+      // 活动是异步起来的：先让出事件循环，模拟"driver 还没启动"的窗口期。
+      activityDone = (async () => {
+        await new Promise((r) => setTimeout(r, 5))
+        session.append('assistant/message', { message: { content: [{ type: 'text', text: 'ok' }] } })
+        // 主流程必须恰好调一次 memory_report，否则 runOnce 会判 reported=false。
+        session.append('tool/call', { name: 'memory_report' })
+        session.append('turn/end', { turn: 1, reason: turnEndReason })
+        agent.status = 'idle'
+      })()
+    },
   }
+  return agent
 }
 
 const registry = {
@@ -113,19 +142,39 @@ const fakeCtx = {
       const agentCtx = {
         systemPrompt: { section: (s) => { if (!captured.sections) captured.sections = []; captured.sections.push(s) }, getSectionOrder: () => 10 },
         tools: {
-          restrict: (f) => { captured.restrict = f; return () => {} },
+          /**
+           * 与真宿主同语义（@deepseek-ai/dsh-tools 的 view()/admits()）：
+           *  · 可限制名单只有「继承层」的名字，本作用域自己注册的永远不在其中；
+           *  · 所以 allow 里写自己的工具名必然抛 unknown global tools；
+           *  · 而 `allow: []` 合法，语义是"遮蔽全部继承来的全局工具"，
+           *    本作用域注册的保持可见。
+           * 曾经这里的假实现什么都不校验，于是"想用 allow 遮住自己的工具"这个
+           * 语义错误一路带到线上（ARCHITECTURE 11.7）。
+           */
+          restrict: (f) => {
+            const inherited = new Set(fakeCtx.inheritedTools || [])
+            const unknown = (f?.allow || []).filter((n) => !inherited.has(n))
+            if (unknown.length) {
+              throw new Error(
+                `tools.restrict() names unknown global tools ${unknown.map((n) => `"${n}"`).join(', ')}; ` +
+                  `known global tools: ${[...inherited].sort().join(', ')}`,
+              )
+            }
+            captured.restrict = f
+            // 真语义：allow 只作用于「继承层」。所以可见集合 = 本作用域自己注册的
+            // 全部工具 + （被 allow 放行的继承工具）。allow=[] 时就是"只剩自己的"。
+            captured.maskedInherited = new Set(fakeCtx.inheritedTools || [])
+            return () => {}
+          },
           register: (t) => { if (!captured.tools) captured.tools = []; captured.tools.push(t.name); return () => {} },
         },
       }
       captured = captured || {}
+      // 留存引用：dispose 之后 created 会被清空，断言还需要的现场得先抓住。
+      captured.agent = agent
       // 真宿主在 create 解析之前就跑完 setup
       await opts.setup(agentCtx, agent)
       created.push(agent)
-      agent.followup = (msg) => {
-        agent.session.append('user/message', msg)
-        // 主流程必须恰好调一次 memory_report；这里模拟它调了
-        agent.session.append('tool/call', { name: 'memory_report' })
-      }
       return {
         agent,
         dispose: async () => {
@@ -138,9 +187,9 @@ const fakeCtx = {
     },
   },
   sessions: { list: () => [] },
+  // 模拟真实存在的全局工具：restrict 的 allow 只校验这些名字（继承层）。
+  inheritedTools: ['read', 'write', 'edit', 'grep', 'glob', 'pwsh'],
 }
-
-const defineTool = (spec) => spec
 
 // ── 2) runOnce 全流程 ────────────────────────────────────────────────
 const taskId = newTaskSessionId()
@@ -158,16 +207,27 @@ const r = await runOnce({
   defineTool,
 })
 
+// 收工判据回归：假 agent 的 whenIdle() 在活动未起时立刻返回，若 runOnce 只等一次
+// 就认定收工，这里会读到 turn/end 之前的状态（status 仍是 running / lastTurnEnd 为 null），
+// 从而 failed 或 reported=false。必须等它真正安静下来才算完成。
 assert.equal(r.status, 'completed', 'run should complete: ' + r.detail)
+assert.ok(
+  captured.agent.session.snapshotEvents().some((e) => e.type === 'turn/end'),
+  'runOnce must have observed the turn/end, not returned early',
+)
 assert.ok(captured.presetMounted, 'setup must mount the preset')
 assert.equal(captured.sections.length, 2, 'setup must inject two prompt sections')
 assert.equal(captured.sections[0].name, 'tluo-memory:s2-persona')
 assert.ok(captured.sections[0].text.length > 200, 'persona text looks empty')
 assert.equal(captured.sections[1].name, 'tluo-memory:s2-scope')
 assert.ok(captured.sections[1].text.includes('/proj'), 'scope section must name the workspace')
-assert.deepEqual(captured.restrict.allow, S2_TOOLS, 'tool restriction must be the S2 allow list')
-assert.equal(captured.tools.length, S2_TOOLS.length, 'every allowed tool must actually be registered')
+// 分权语义：allow 必须为空（遮蔽全部继承工具），真正可见的是自己注册的那批。
+// 写 `allow: S2_TOOLS` 是错的——那些名字不在继承层，真宿主直接抛 unknown global tools。
+assert.deepEqual(captured.restrict.allow, [], 'restrict must mask every inherited tool with an empty allow list')
+assert.equal(captured.tools.length, S2_TOOLS.length, 'every S2 tool must actually be registered')
 for (const name of S2_TOOLS) assert.ok(captured.tools.includes(name), 'missing tool: ' + name)
+assert.equal(captured.maskedInherited.size, fakeCtx.inheritedTools.length, 'allow:[] must mask every inherited tool')
+assert.deepEqual(captured.tools.slice().sort(), S2_TOOLS.slice().sort(), 'own registrations survive the mask')
 
 // 跑完必须 dispose + 归档，否则会话列表里会留下垃圾
 assert.equal(disposed.length, 1, 'handle.dispose must be called once')
@@ -177,6 +237,19 @@ assert.deepEqual(archived, [disposed[0]], 'the task session must be archived, an
 const runRows = [...tables.runs.entries()]
 assert.equal(runRows.length, 1)
 assert.equal(runRows[0][1].status, 'completed')
+
+// ── 2b) 收尾状态判定：已收尾的一律算 completed ────────────────────────
+// 线上事故：一次运行合并了 20 多组重复、改了 107 处，只因超过 600 秒超时，
+// 异常冒到 catch 里把状态覆盖成 skipped，报告还留在 detail 里却像"什么都没做"。
+// 超时下限是 60 秒（见 runner 里的 Math.max(60000, ...)），用配置造不出超时，
+// 所以把判定抽成纯函数直接测。
+{
+  assert.equal(classifyRunEnd({ reported: true, timedOut: true, aborted: true }), 'completed', 'already reported wins over timeout/abort')
+  assert.equal(classifyRunEnd({ reported: true, timedOut: false, aborted: false }), 'completed')
+  assert.equal(classifyRunEnd({ reported: false, timedOut: true, aborted: true }), 'failed', 'timeout must read as failed, not skipped')
+  assert.equal(classifyRunEnd({ reported: false, timedOut: false, aborted: true }), 'skipped', 'a real abort is skipped')
+  assert.equal(classifyRunEnd({ reported: false, timedOut: false, aborted: false }), 'failed')
+}
 
 // ── 3) 归档判据：不是自己的会话绝不碰 ────────────────────────────────
 archived.length = 0
@@ -219,6 +292,58 @@ assert.equal(await archiveTaskSession(fakeCtx, liveId, null), false, 'a live age
   assert.equal(x, 1)
   assert.equal(y, 2)
   assert.deepEqual(order, ['start1', 'end1', 'start2', 'end2'], 'different keys must still serialize: ' + order)
+}
+
+// ── 4b) idle 冷却：同一个会话短时间内不得反复排整理 ──────────────────
+// 线上事故：每一轮对话结束都排一次整理，而一次整理要 400–900 秒，
+// 用户的对话节奏远快于此，队列里永远有下一个 idle 任务，agent 连续跑批。
+{
+  const runs2 = []
+  const store2 = {
+    getS2State: () => ({ lastBacklogScanAt: 0, lastIdleScanAt: 0, lastCollectError: null }),
+    setS2State: async () => {},
+    startRun: async (r) => { runs2.push(r); return r },
+    finishRun: async () => {},
+  }
+  // 这一段会真的跑一次 runOnce（假 agent），先把前面收集的 captured 存起来，
+  // 免得第二次运行的工具注册把它的计数翻倍、污染上面的断言。
+  const savedCaptured = captured
+  const savedCapturedTools = captured.tools.slice()
+  captured = null
+
+  const runner = makeRunner({
+    ctx: fakeCtx,
+    store: store2,
+    config: { ...config, s2Enabled: true, s2IdleCooldownMs: 60_000, s2MaxSessionsPerRun: 1 },
+    defineTool,
+  })
+  const first = await runner.tickIdle('abc', '/proj')
+  const second = await runner.tickIdle('abc', '/proj')
+  assert.ok(first, 'the first idle tick must submit')
+  assert.equal(second.status, 'skipped', 'a second idle tick inside the cooldown must be skipped')
+  assert.equal(second.detail, 'idle cooldown')
+}
+
+// ── 4c) 整理 agent 自己的任务会话不得进入候选池（自我级联） ──────────
+// 线上事故：整理 agent 每跑一次就是一个新会话，它收尾时也翻 idle、也排下一次整理，
+// 下一次又建一个新任务会话 —— 自我级联，永远停不下来。
+{
+  const taskId = newTaskSessionId()
+  const fakeList = {
+    sessions: {
+      list: () => [
+        { header: { id: taskId, cwd: '/proj' } },
+        { header: { id: 'real-user-session', cwd: '/proj' } },
+        { header: { id: 'sub-one', cwd: '/proj', origin: 'subagent' } },
+        { header: { id: 'sub-two', cwd: '/proj', delegationDepth: 2 } },
+      ],
+    },
+  }
+  const sink = { lastCollectError: null }
+  const ws = collectWorkspaces(fakeList, sink)
+  const ids = ws.flatMap((w) => w.sessions.map((s) => s.sessionId))
+  assert.deepEqual(ids, ['real-user-session'], 'only genuine user sessions may enter the candidate pool: ' + ids)
+  assert.equal(sink.lastCollectError, null)
 }
 
 // ── 5) 合并 / 拆分 / 整理 的核对逻辑 ────────────────────────────────
@@ -295,6 +420,26 @@ assert.equal(await archiveTaskSession(fakeCtx, liveId, null), false, 'a live age
   assert.equal(resolveKey('project', '', '/ws'), '/ws', 'project key falls back to cwd')
   assert.equal(resolveKey('owner', '', '/ws'), 'owner')
   assert.equal(resolveKey('task', 'given', '/ws'), 'given')
+}
+
+// ── 8b) memory_search 的 render 必须把 id 交给模型 ────────────────────
+// 线上事故：结构化 output 里有 id，但 render 只拼了标记行，模型看不到 id，
+// 于是整理 agent 反复猜 id 调 memory_get（一轮 130 次调用里大半是空转）。
+{
+  const specs = buildS2ToolSpecs({ store, state: { changes: 0 }, ctx: fakeCtx })
+  const search = specs.find((s) => s.name === 'memory_search')
+  assert.ok(search, 'memory_search must exist')
+  const out = search.output.render({}, {
+    total: 2,
+    lines: [
+      { id: 'mem-aaa', line: '[project:/p · 好像正确] 第一条' },
+      { id: 'mem-bbb', line: '[owner:owner · 刚发生] 第二条' },
+    ],
+  })
+  const text = out.map((c) => c.text).join('\n')
+  assert.ok(text.includes('mem-aaa'), 'render must expose the id mem-aaa: ' + text)
+  assert.ok(text.includes('mem-bbb'), 'render must expose the id mem-bbb: ' + text)
+  assert.ok(text.includes('共 2 条命中'), 'render must state the total: ' + text)
 }
 
 // ── 9) 任务 prompt 与游标 ────────────────────────────────────────────
