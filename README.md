@@ -1,166 +1,142 @@
 # Tluo Memory
 
-**为 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 设计的分层长期记忆插件。**
-
-Tluo Memory 让 agent 不只记住当前会话：它从对话中提炼记忆，在后续轮次按需召回，并在后台完成整理、复核、强化与遗忘。所有记忆都保存在本机的 DSH 存储中，人工记忆与自动生成的记忆分开管理。
-
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 ![Status: Beta](https://img.shields.io/badge/status-beta-orange.svg)
 ![Version](https://img.shields.io/badge/version-0.1.0-blue.svg)
 
-> **项目阶段**：`0.1.0` 早期预览版（Beta）。核心链路已实现并通过离线测试与真实宿主验证，接口、配置与存储结构在正式版前仍可能调整。升级前建议备份 DSH profile 与记忆存储。
+**给 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的长期记忆插件：记住该记住的，需要时想得起来。**
 
-## 它解决什么问题
+Tluo Memory 会从日常对话里提炼候选记忆，复核后才收下；之后在合适的时机把相关记忆带回上下文，并在后台整理重复、冲突和过时的内容。所有记忆都保存在本机，人工写下的记忆由你掌控。
 
-普通记忆插件通常只做“存进去、搜出来”。Tluo Memory 把记忆当作一条完整的生命周期来管理：
+## 它能做什么
 
-1. **捕获与复核**：从真实对话中提取候选记忆，先复核，再成为正式记忆。
-2. **分层召回**：常驻记忆、任务线记忆、按需搜索三层配合，避免把所有内容都塞进上下文。
-3. **跨会话整理**：后台整理 agent 合并重复、校验事实、处理冲突，而不是无限追加条目。
-4. **使用反馈**：记录每条记忆是否被看到、读取、采用，并据此强化、降权或提请复核。
-5. **可审计的遗忘**：只清理满足条件的自动生成记忆，删除后留下不含正文的审计墓碑；人工记忆受到保护。
+- **越聊越懂你**：从真实对话中提炼长期有效的信息，而不是把整段聊天塞进上下文。
+- **需要时才出现**：常驻要点、当前任务线、按需搜索三层配合，让记忆用得上，也不挤占对话空间。
+- **会整理，也会复核**：后台整理 agent 合并重复、校验事实、处理冲突；重要判断留下可追溯的记录。
+- **记得明白，忘得清楚**：自动清理有明确条件；删除后只留不含正文的审计记录。
+- **你说了算**：人工记忆不会被 agent 改写；人工与系统的合并需要你在面板里批准。
 
-## 核心能力
+## 快速开始
 
-| 能力 | 说明 |
-|---|---|
-| 会话内自动记忆 | 每轮结束时提取候选料；下一轮开始时结合用户消息复核、升级或举旗 |
-| 主动记忆工具 | 对话 agent 可通过 `memory_write` 主动记录或维护记忆，通过 `memory_search` / `memory_get` / `memory_use` 查询和使用 |
-| 三层召回 | **A 常驻层**：owner 置顶文本 + 高价值记忆；**B 任务线层**：会话级索引与热条目；**C 按需层**：搜索、读取、加入任务线 |
-| S2 跨会话整理 | `idle` / `backlog` / `timer` / `manual` 四种触发，覆盖新增、核验、清洗、合并、失效判断等十五个整理工具 |
-| 使用反馈与强化 | 程序记录曝光、读取、采用；idle 整理任务判定“这次有没有帮上忙”；按反馈调整 salience，自动举旗低质量记忆，谨慎晋升 |
-| 遗忘与审计 | 自动清理到期、已退场、非人工的派生记忆；owner 可预览、执行并查看无正文墓碑日志 |
-| 人工记忆保护 | `origin='owner'` 的原文、摘要、关键词与归属不可被 agent 改写；人工与系统的合并需要 owner 在面板批准 |
-| 设置面板 | 8 个页签：总览、人工记忆、置顶、合并申请、反馈观察、整理运行、遗忘清理、运行配置（52 项配置） |
+**环境**：DeepSeek Harness `0.2.x`。无需构建，运行时只依赖宿主提供的 `zod`。
 
-## 工作方式
+1. 获取代码：
 
-```text
-用户对话
-   │
-   ├─ ① 复核（pre-step）◄── ② 候选料（turn-stopping）
-   │                              ▲
-   │                              │ 只存会话指针 + 摘要
-   ▼                              │
-按需召回（A 常驻 / B 任务线 / C 搜索）
-   │
-   ├─ 使用事实：exposed / read / picked / judged
-   │
-   ▼
-S2 整理（空闲 / 积压 / 定时 / 手动）
-   │
-   ├─ 整理记忆库：新增、核验、清洗、合并、失效
-   ├─ 反馈汇总与强化
-   └─ 到期自动遗忘（独立每日巡检）
-```
+   ```bash
+   git clone https://github.com/subingdz/dsh-tluo-memory.git
+   ```
 
-- **S1 会话侧**：在 DSH 的 `agent/pre-step` 与 `agent/turn-stopping` 钩子上工作，不阻断主对话，也不向会话日志写入新事件。
-- **S2 整理侧**：单例、串行、按 `idle > backlog > timer` 的优先级调度；每个角色维护自己的常驻整理 agent，任务结束后可复用或归档。
-- **六类存量检查**：冲突、过时事实、冗余、错位、模糊、待复核积压。
+2. 在 DeepSeek Harness 中通过插件管理器安装该目录，或调用：
 
-## 安装
+   ```text
+   plugin_manager action=install_bundle target="<本机路径>/dsh-tluo-memory"
+   ```
 
-**环境要求**
+3. 启用后打开「长期记忆」面板。它默认出现在左侧栏；也可以从 **插件管理 → 已安装 → dsh-tluo-memory → 包含的组件 → tluo-memory** 进入（这个兜底入口始终保留）。
 
-- DeepSeek Harness `0.2.x`（`engines.dsh`: `>=0.2.0-rc.1 <0.3.0-0`）
-- Node.js `>=20`
-- 无需构建步骤；运行时依赖只有 `zod`（由 DSH 插件管理器安装）
+面板里有 8 个页签：总览、人工记忆、置顶、合并申请、反馈观察、整理运行、遗忘清理、运行配置。你可以在「人工记忆」里写下希望它一直记住的事，在「运行配置」里为每个需要模型的环节选择 DSH 已配置的模型。
 
-**从源码安装**
+> 自动整理默认关闭，不会在空闲时自行调用模型。手动整理和自动整理都会真实调用模型，开启前请留意用量与费用。
 
-```bash
-git clone https://github.com/subingdz/dsh-tluo-memory.git
-```
+## 项目阶段
 
-然后在 DeepSeek Harness 中通过插件管理器安装该目录，或调用：
+当前是 `0.1.0` 早期预览版（Beta）。核心链路、面板、离线测试与真实宿主的基础验证已经完成；自动整理、长时间运行下的反馈闭环等仍需要更多真实使用验证。正式版前，接口、配置与存储结构可能调整，升级前建议备份 DSH profile 与记忆存储。
 
-```text
-plugin_manager action=install_bundle target="<本机路径>/dsh-tluo-memory"
-```
+本项目采用 [MIT License](LICENSE) 开源，版权归 `subingdz` 所有。欢迎通过 [GitHub Issues](https://github.com/subingdz/dsh-tluo-memory/issues) 反馈问题与建议。
 
-安装并启用后，DSH 左侧栏会出现「长期记忆」入口。若未出现，也可以从 **插件管理 → 已安装 → dsh-tluo-memory → 包含的组件 → tluo-memory** 打开同一个面板（这是始终保留的兜底入口）。
+<!-- AI-AGENT-GUIDE:START -->
+## AI Agent 阅读区
 
-## 快速上手
+> 以下内容面向 AI coding agent 和维护者。人类读者读到这里就可以停止了。
 
-1. **打开面板**：左侧栏「长期记忆」（默认开启）。
-2. **查看或添加人工记忆**：在「人工记忆」页签新建内容；在「置顶」页签设置全局、工作区或会话级常驻文本。
-3. **按需整理**：在「整理运行」页签手动触发一次 S2；该操作会真实调用模型，需要二次确认。
-4. **配置自动整理**：自动触发默认关闭，避免空闲时产生模型调用。需要自动整理时，在「运行配置」中开启 `s2AutoTriggers`，并确认 `s2Enabled` 已开启。
+### 项目事实
 
-### 默认配置（节选）
+- 包名 `dsh-tluo-memory`，当前版本 `0.1.0`，ESM（`"type": "module"`），许可证 MIT（Copyright (c) 2026 subingdz）。
+- 仓库：`https://github.com/subingdz/dsh-tluo-memory`；入口 `src/index.js`，客户端入口 `client.js`；`files` 仅发布 `src`、`client.js`、`cordis.patch.yml`、`README.md`、`LICENSE`。
+- 运行要求：DSH `>=0.2.0-rc.1 <0.3.0-0`，Node.js `>=20`。运行时依赖只有 `zod`（`^3.25.76`）；宿主包（Cordis、`@deepseek-ai/dsh-llm`、storage-domain、tools、schemastery）是可选 peerDependencies，由 DSH 提供。
+- 无构建步骤。宿主侧是原生 ESM；浏览器侧 `client.js` 使用 DSH 的 `window.__ModuleLoader__` 模块格式与 `React.createElement`，不依赖 JSX 打包。
+- 状态：Beta 早期预览。已验证 S1/S2 主链路、面板、入口开关、模型目录选择、离线单测与集成测试；`idle`/`timer` 自动整理、长期反馈强化闭环、部分级联删除场景仍需要更多真实运行验证。
+- 需求与架构文档不随代码仓库发布；维护者在仓库外单独归档。本 README 是仓库内唯一完整说明。
 
-| 配置项 | 默认值 | 含义 |
+### 安装与启用
+
+- 安装：`plugin_manager action=install_bundle target="<本机路径>/dsh-tluo-memory"`，或通过 DSH 插件管理器安装本地目录。安装后需要启用插件（`plugin_manager action=set_plugin target="include:tluo-memory" enabled=true`）。
+- 插件 ID 为 `tluo-memory`；DSH 配置中可能出现 `include:tluo-memory`。插件包声明在 `cordis.patch.yml`，不要同时保留手写的重复 `insert` 与 override，否则禁用 bundle 后显式条目仍可能运行。
+- 设置面板有三个入口：左侧栏「长期记忆」（`uiSidebarEntry`，默认开）、DSH 设置页「长期记忆」（`uiSettingsEntry`，默认关）、插件详情页行配置入口（始终保留的兜底）。入口状态由宿主桥 `ui.entryState` 提供，客户端约每 4 秒同步一次；页面隐藏时暂停轮询，桥失败时保留上次状态。
+- 保存配置由宿主校验并重启本插件；浏览器侧入口显隐会自动同步，无需刷新。如果手动修改了 `client.js`，需要确认客户端热重载/刷新；Host 侧 schema 变化必须重启 DSH 才完全生效。
+
+### 配置模型路由（70 键 / 8 组）
+
+- 配置元数据在 `src/config-meta.js`，实际 schema 在 `src/config.js`。当前共 70 个键、8 个分组，其中 60 个在面板可见、10 个是模型 Model 隐藏键（由同一选择器成对写入）。分组计数：`general` 3、`models` 10、`s1` 9、`s2-trigger` 9、`s2-agent` 13、`recall` 8、`governance` 6、`ui` 2。
+- 面板的「模型路由（DSH 模型目录）」组有 10 个选择器：1 个全局兜底（`llmProvider`/`llmModel`）加 9 个独立调用位置。每个位置仍存为扁平的两个字符串键 `<prefix>Provider` / `<prefix>Model`，所以配置可手工编辑，也保持宿主 schema 兼容。
+
+| 调用位置 | Provider / Model 键 | 作用 |
 |---|---|---|
-| `mode` | `default` | 记忆提取档位：`eco` 节能 / `default` 默认 / `enhance` 增强 |
-| `uiSidebarEntry` | `true` | 在 DSH 左侧栏显示「长期记忆」入口 |
-| `uiSettingsEntry` | `false` | 在 DSH 设置页显示「长期记忆」入口 |
-| `s2Enabled` | `true` | 启用 S2 整理能力（包括手动整理） |
-| `s2AutoTriggers` | `false` | 注册 `idle` / `backlog` / `timer` 自动触发；开启后会真实调用模型 |
-| `s2ForgetSweepEnabled` | `true` | 每日自动遗忘巡检（纯程序，不调用模型） |
+| 全局辅助模型（默认兜底） | `llmProvider` / `llmModel` | 所有未单独配置的 S1/S2 辅助调用优先使用；留空时各位置走默认路由 |
+| ② 候选抽取 | `s1DetectProvider` / `s1DetectModel` | S1 `detect`：每轮提炼候选记忆 |
+| ③ 候选审核 | `s1AuditProvider` / `s1AuditModel` | S1 `audit`：审核候选 |
+| ① 复核 | `s1VerifyProvider` / `s1VerifyModel` | S1 `verify`：复核已有记忆 |
+| S2 常驻角色 idle | `s2IdleProvider` / `s2IdleModel` | 会话级整理 |
+| S2 常驻角色 backlog | `s2BacklogProvider` / `s2BacklogModel` | 工作区级治理 |
+| S2 常驻角色 timer | `s2TimerProvider` / `s2TimerModel` | 全库治理 |
+| S2 存量审查 | `s2ScanProvider` / `s2ScanModel` | 扫描存量问题（冲突、过时、冗余等） |
+| S2 合并 / 拆分 | `s2MergeProvider` / `s2MergeModel` | 合并与拆分决策 |
+| S2 元数据整理 | `s2TidyProvider` / `s2TidyModel` | 标签、摘要等元数据整理 |
 
-完整配置项、含义与校验规则可在面板「运行配置」中查看。配置保存经宿主校验后写回，并重启本插件使其生效。
+- 目录来源：宿主桥 `models.list` 调用 `ctx.llm.listProviders()` 与 `ctx.llm.listModels(provider)`，只展示当前 DSH 已注册 provider 实际返回的模型；不硬编码厂商或模型名。单个 provider 拉取失败时只标记该 provider，不影响其他 provider；全部失败或宿主桥不可用时，面板提示读取失败并自动切换为手动输入，恢复后可点「刷新模型目录」。
+- 选择与写入：面板把 Provider 与 Model 作为一个下拉选择器提交，同时成对写入两个键；选择「跟随默认」会同时清空两键。目录里没有的自定义值仍显示当前值，可切到手动输入并填写任意 Provider/Model；手动模式要求两者同时填写或同时留空，否则拦截保存。目录中的 provider 按宿主顺序分组展示。
+- 运行时解析顺序（`src/llm.js`）：某个位置的槽位键成对存在时优先使用槽位；否则使用全局 `llmProvider`/`llmModel`（成对时）；否则 S1 取当前会话 `session.requestHeader().config` → `agent.options`（逐字段回退），S2 取 DSH 默认模型 `ctx.agentDefaultModel.currentSelection()` → 任意活会话配置。只写单个键不构成路由，会回退到下一级。辅助调用通过 `ctx.llm.stream({ ..., purpose: 'tluo-memory' })` 发出，不改变主对话模型。
+- 向量模型：DSH 的 `ctx.llm` 目录只提供对话/流式模型，没有 embedding 模型 API；本插件当前不使用向量模型或向量检索，因此面板不提供向量模型选择器，`models.list` 明确返回 `embedding: { available: false, reason: ... }`。记忆召回基于文本、标签、分层与程序打分，不是语义向量检索。不要为它新增一个名为 embedding 的假选择器。
+- 模型目录只在面板打开/刷新或宿主重启后重新读取；DSH 新增 provider 后，点「刷新模型目录」或重新打开面板即可看到。选择器的改动不会立即调用模型，保存配置后才随插件重启生效。
 
-## 设置面板
+### 配置分组
 
-同一套面板可从三处进入：
+| 分组 | 可见项 | 内容 |
+|---|---|---|
+| 总开关与模式 | 3 | `enabled`（面板只读，需从插件管理关闭）、`mode`（eco/default/enhance）、`preferLowestReasoning`（辅助调用压到最低推理档） |
+| 模型路由 | 10 | 上述 10 个选择器（另有 10 个隐藏 Model 键） |
+| S1 | 9 | 提取、审核、复核的开关与调用预算 |
+| S2 自动触发 | 9 | `s2Enabled`、`s2AutoTriggers` 与 idle/backlog/timer 节奏；自动触发默认关 |
+| S2 常驻角色与预算 | 13 | idle/backlog/timer 三个角色的输出、超时、材料、批次上限 |
+| 召回与常驻层预算 | 8 | A 常驻块、B 任务线索引的预算、条数与重发间隔，以及 idle 提名条目的数量与停留回合 |
+| 维护、反馈与遗忘 | 6 | 打分写入限额、迁移撤销、反馈保留期、每日自动遗忘巡检（纯程序） |
+| 面板入口 | 2 | `uiSidebarEntry`、`uiSettingsEntry` |
 
-- **左侧栏「长期记忆」**：默认开启，由 `uiSidebarEntry` 控制。
-- **设置页「长期记忆」**：默认关闭，由 `uiSettingsEntry` 控制。
-- **插件详情页入口**：始终保留的兜底入口，不受上述开关影响。
+完整字段、默认值、边界与说明以面板「运行配置」和 `src/config-meta.js` 为准；`configSnapshot()` 只输出元数据声明的字段，`validateConfigPatch()` 做提交前校验，最终由宿主 schema 校验。`enabled` 不能在面板中关闭：面板由插件自身提供，关闭后桥也会消失。
 
-| 页签 | 可以做什么 |
-|---|---|
-| 总览 | 查看记忆、候选、待审、人工、置顶、待审批合并、待清理等统计与最近整理状态 |
-| 人工记忆 | 新建、编辑、删除 owner 人工记忆（删除前有二次确认） |
-| 置顶 | 管理全局、工作区、会话级常驻文本 |
-| 合并申请 | 查看系统提交的人工与系统记忆合并申请，修改后批准或驳回 |
-| 反馈观察 | 查看反馈判定数量与最近记录 |
-| 整理运行 | 选择范围手动触发 S2，查看运行快照与历史记录 |
-| 遗忘清理 | 预览到期条目、执行自动遗忘巡检、查看墓碑日志 |
-| 运行配置 | 按组查看和修改全部配置，保存后由宿主校验并重启插件 |
+### 架构速览
 
-面板入口的开关状态会通过宿主接口在约 4 秒内自动同步，无需刷新页面；页面隐藏时暂停轮询，宿主暂不可用时保留上一次状态。
+- **S1 会话侧**：挂载 DSH 的 `agent/pre-step` 与 `agent/turn-stopping` 钩子。turn-stopping 抽取候选材料并保存会话指针与摘要；pre-step 用下一轮用户消息复核、升级或举旗。辅助调用不阻断主对话，也不向会话日志写入事件。S1 的 `detect`/`audit`/`verify` 旁挂调用使用 `ctx.llm.stream`，未传入 `onUsage`，因此不会出现在会话事件 usage 统计中；需要审计用量时请从 DSH provider 侧或调用日志核对，不要把 session tokenMeter 当作全量账单。
+- **召回**：A 常驻层（owner 置顶文本 + 高价值记忆）、B 任务线层（会话索引与热条目）、C 按需层（`memory_search`/`memory_get`/`memory_use`）。使用事实 `exposed`/`read`/`picked`/`judged` 进入反馈与强化。
+- **S2 整理侧**：`src/s2/` 下是常驻角色、队列、调度器、扫描、合并、整理与任务会话。单例、串行，优先级 `idle > backlog > timer`；触发方式 `idle`/`backlog`/`timer`/`manual`。每个角色维护自己的整理 agent；S2 任务使用独立任务会话（`tluo-memory-task-v1-*`），结束后按规则归档。S2 调用会出现在任务会话的 usage 中。
+- **工具**：对话 agent 可用的 `memory_write`、`memory_search`、`memory_get`、`memory_use` 等；S2 角色共用 15 个整理工具（`memory_search`、`memory_get`、`memory_source`、`memory_save`、`memory_update`、`memory_merge`、`memory_split`、`memory_question`、`memory_forget`、`memory_confirm`、`memory_dismiss`、`memory_close_candidate`、`memory_report`、`memory_b_plan`、`memory_feedback`），运行时按角色白名单限制（集成测试捕获的 idle 角色可用工具为 13 个）。设置面板通过宿主桥 `/api/tluo-memory/rpc` 调用 `dashboard`、`config.save`、`models.list`、`ui.entryState`、`runs.list` 等白名单动作。
+- **反馈、强化与遗忘**：反馈记录曝光/读取/采用与 idle 判定；按反馈调整 salience，低质量自动举旗；到期自动遗忘由独立每日巡检执行（`s2ForgetSweepEnabled`，默认开，纯程序不调用模型），只清理满足条件的非人工派生记忆，墓碑不含正文、摘要、关键词。
+- **人工保护**：`origin='owner'` 的原文、摘要、关键词与归属不可被 agent 改写、合并、归档或删除；人工与系统的合并必须由 owner 在面板批准。
 
-## 数据与隐私
+### 数据与隐私
 
-- 所有数据保存在 DSH 的本地存储域 `tluo_memory`（当前 schema version 8，共 13 张表），不另起数据库或服务。
-- 记忆与会话日志分离：插件只读取会话，不向会话日志追加事件。
-- 需要模型判断的步骤（会话复核、候选提取、S2 整理、反馈判定）使用 DSH 已配置的模型通道；自动触发默认关闭，便于控制调用次数和成本。
-- 删除记忆时会清理其专属衍生数据；墓碑日志不保存正文、摘要或关键词。
-- `origin='owner'` 的人工记忆不会被 agent 自动改写、合并、归档或删除；人工与系统记忆的合并必须经 owner 在面板批准。
+- 存储使用 DSH 本地 storage domain `tluo_memory`，当前 schema version 8，共 13 张表：`memories`、`candidates`、`progress`、`findings`、`runs`、`s2state`、`bplans`、`pins`、`feedback`、`feedbackstats`、`reinforce`、`forgetlog`、`mergeproposals`。不另起数据库或外部服务。
+- 插件只读取会话日志，不向会话日志追加事件；记忆与会话分离。会话日志解析依赖 DSH 的会话格式，升级 DSH 后需回归。
+- 自动触发默认关闭，避免空闲时产生模型调用；手动 S2 与自动整理会真实调用模型，面板在保存高风险/产生费用的配置前会要求确认。每日遗忘巡检是纯程序，不调用 LLM，与 S2 开关独立。
+- 模型调用只把插件构造的材料（会话片段、记忆/候选摘要等）发给所选模型通道，具体数据流向由 DSH provider 决定；本插件不自行联网。
 
-## 项目状态
-
-- 当前版本：`0.1.0`（早期预览 / Beta）。
-- 已实现：S1 会话侧、S2 整理侧、三层召回、使用反馈、强化、遗忘、人工记忆保护与合并审批、设置面板。
-- 验证：离线单元测试、设置面板交互测试、Electron 插件装载与 S2 集成测试均已通过；真实宿主中的插件装载、手动整理与面板入口已完成基础验证。
-- 仍需更多真实使用验证：`idle` / `timer` 自动整理、长时间运行下的反馈与强化闭环、部分级联删除场景。正式版前可能调整接口、配置与存储结构。
-
-更详细的需求与架构文档另行归档，不随本代码仓库发布；本 README 面向使用者介绍安装、能力与边界。
-
-## 开发与测试
+### 开发与测试
 
 ```bash
-# 纯逻辑单元测试
-node test/unit.mjs
-
-# 设置面板客户端交互测试（无需浏览器）
-node test/ui-client.mjs
+node test/unit.mjs       # 纯逻辑单测（当前 115 项断言）
+node test/ui-client.mjs  # 面板客户端交互测试（7 组，无需浏览器）
+node test/e2e.mjs        # S1 离线端到端冒烟（需 Node >= 24 的 zstd）
 ```
 
-Electron 插件冒烟与 S2 集成测试需要本机安装 DSH，并使用其 Electron 运行时（Node.js >= 24）执行，详见 `test/` 下的测试脚本。
+- Electron 插件冒烟与 S2 集成测试需要本机已安装 DSH，并使用其 Electron 运行时（`ELECTRON_RUN_AS_NODE=1`，Node.js >= 24）。命令形态：`ELECTRON_RUN_AS_NODE=1 "<DSH 可执行文件>" --import ./test/asar-loader.mjs test/plugin-smoke.mjs`（`test/s2-run.mjs` 同理）。`test/asar-loader.mjs` 中的 asar 根路径是安装位置相关的，其他机器运行前需按本机 DSH 安装位置调整。
+- 在 Windows 上直接用 `& "<DSH 可执行文件>" ...` 可能因 GUI 子系统没有捕获到输出；用 `Start-Process -Wait -RedirectStandardOutput/-RedirectStandardError` 并设置环境变量 `ELECTRON_RUN_AS_NODE=1` 可拿到退出码和输出。测试脚本内的 `test abort`/`s2 agent never called memory_report` 警告是集成测试刻意覆盖的中止/无报告路径，最终看 `S2 RUN OK` 与退出码 0。
+- 当前改动验证记录（2026-12-18）：unit 115 断言通过；ui-client 7 组通过；e2e `SMOKE OK`；Electron `PLUGIN SMOKE OK`；`S2 RUN OK`。`test/probe-meta.mjs` 是维护者本地探测脚本，不纳入提交与发布包。
+- 目录：`src/` 宿主实现（config、config-meta、llm、hooks、store、ui-bridge、s2/、recall/、tools/ 等）；`client.js` 浏览器面板与样式；`cordis.patch.yml` 插件包声明；`test/` 测试。无构建产物，修改后直接跑测试。
 
-**目录结构**
+### 维护者注意事项
 
-| 路径 | 说明 |
-|---|---|
-| `src/` | 宿主侧实现：记忆存储、S1/S2 流程、召回、工具、面板 RPC 桥与配置元数据 |
-| `client.js` | 浏览器侧手写面板组件与样式（无构建步骤） |
-| `cordis.patch.yml` | DSH 插件包声明 |
-| `test/` | 单元测试、面板交互测试与集成测试脚本 |
-
-## 许可
-
-本项目采用 [MIT License](LICENSE) 开源，版权归 `subingdz` 所有（Copyright (c) 2026 subingdz）。
-
-欢迎通过 GitHub Issues 反馈问题与建议。
+- 改配置键时同步 `src/config.js`（schema/默认值）与 `src/config-meta.js`（面板元数据/分组），并更新单测中的键数、可见项与默认值对齐断言；再检查 README 的 70 键/8 组说明。
+- 改模型路由时同时检查 `src/llm.js` 的槽位表、`src/hooks.js` 的 S1 路由、`src/s2/{scan,merge,tidy,scheduler}.js` 的 S2 路由以及 `test/ui-client.mjs` 的模型选择交互测试。不要让全局路由意外影响主对话模型。
+- 入口开关、滚动样式、配置元数据都有 ui-client 回归断言；面板改动需保持 `client.js` 无构建、可直接被 `__ModuleLoader__` 加载。
+- 发布前请确认 git 工作区干净、未跟踪的本地探测脚本不被误提交，并核对 LICENSE 与 package.json 的 MIT 声明。
+<!-- AI-AGENT-GUIDE:END -->

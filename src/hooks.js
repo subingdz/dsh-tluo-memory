@@ -31,9 +31,9 @@ function deriveId(prefix, session) {
  */
 const effortCache = new Map()
 
-function makeAux(ctx, config) {
+function makeAux(ctx, config, slot) {
   return async function aux({ agent, system, user, sessionId, maxTokens, timeoutMs }) {
-    const route = resolveRoute(agent, config)
+    const route = resolveRoute(agent, config, slot)
     if (!route) return { skipped: 'no-route' }
     let reasoningEffort
     if (config.preferLowestReasoning !== false) {
@@ -148,7 +148,7 @@ export async function processTurnEnd({ ctx, store, config, agent, session, turn 
       )
     }
   } else {
-    const route = resolveRoute(agent, config)
+    const route = resolveRoute(agent, config, 's1.detect')
     if (!route) {
       await store.addSkipped(sessionId, base, 'R3-no-route')
       await store.setProgress(sessionId, { lastProcessedSeq: block.endSeq })
@@ -157,7 +157,7 @@ export async function processTurnEnd({ ctx, store, config, agent, session, turn 
     const material = clampMaterial(buildClean(block), config.detectMaxMaterialChars)
     let obj
     try {
-      const aux = makeAux(ctx, config)
+      const aux = makeAux(ctx, config, 's1.detect')
       const res = await aux({
         agent,
         system: DETECT_SYSTEM,
@@ -199,7 +199,7 @@ export async function runAudit({ ctx, store, config, agent, session, candidates 
   const cwd = session?.header?.cwd || ''
   let obj
   try {
-    const aux = makeAux(ctx, config)
+    const aux = makeAux(ctx, config, 's1.audit')
     const res = await aux({
       agent,
       system: AUDIT_SYSTEM,
@@ -269,7 +269,7 @@ export async function verifyPreviousTurn({ ctx, store, config, agent, session, t
   if (prog.lastVerifiedTurn >= prev) return { skipped: 'already' }
 
   const mode = ['eco', 'default', 'enhance'].includes(config.mode) ? config.mode : 'default'
-  const route = resolveRoute(agent, config)
+  const route = resolveRoute(agent, config, 's1.verify')
   if (!route) return { skipped: 'no-route' }
 
   const prevBlock = findTurn(turnsOf(session), prev)
@@ -280,7 +280,7 @@ export async function verifyPreviousTurn({ ctx, store, config, agent, session, t
 
   let obj
   try {
-    const aux = makeAux(ctx, config)
+    const aux = makeAux(ctx, config, 's1.verify')
     const useMaterial = mode === 'eco' || cands.length === 0
     const material = useMaterial ? clampMaterial(materialFn(mode)(prevBlock), config.detectMaxMaterialChars) : ''
     const res = await aux({

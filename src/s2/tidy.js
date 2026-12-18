@@ -9,9 +9,8 @@
  * 而召回阶段裁决为"不做关系层"（ARCHITECTURE 8.1.1 第 4 条），字段不加、操作不留。
  * `recall` 档位由 ⑤ 召回机制负责；tidy 只补摘要和关键词，不碰档位、不碰原文。
  */
-import { completeJson, describeFailure, resolveLowestEffort } from '../llm.js'
+import { completeJson, describeFailure, resolveAuxRoute, resolveLowestEffort } from '../llm.js'
 import { loadTidy } from './prompts.js'
-import { resolveTidyRoute } from './merge.js'
 import { LIMITS } from '../schema.js'
 
 const TIDY_OPS = ['refresh', 'keywords']
@@ -69,7 +68,7 @@ export async function runTidy({ ctx, store, config, memories, signal }) {
   // 调用方可能直接传全库快照；在落笔前再筛一次，保证任何入口都不会整理已退场或 owner 人工记忆。
   const work = (Array.isArray(memories) ? memories : []).filter(needsTidy)
   if (work.length === 0) return { applied: 0, skipped: 'empty' }
-  const route = resolveTidyRoute(ctx, config)
+  const route = resolveAuxRoute(ctx, config, 's2.tidy')
   if (!route) return { applied: 0, skipped: 'no-route' }
   let effort
   if (config.preferLowestReasoning !== false) effort = await resolveLowestEffort(ctx, route.provider, route.model, signal)

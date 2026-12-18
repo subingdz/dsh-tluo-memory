@@ -93,7 +93,7 @@ export async function runScan({ ctx, store, config, runId, memories, signal, sta
     diag.error = memories && memories.length ? 'no-live-memories' : 'empty-library'
     return []
   }
-  const route = resolveAuxRoute(ctx, config)
+  const route = resolveAuxRoute(ctx, config, 's2.scan')
   if (!route) {
     diag.error = 'no-route'
     return []
@@ -187,7 +187,7 @@ export async function runScan({ ctx, store, config, runId, memories, signal, sta
  * 实现统一走 `resolveAuxRoute`（三层回退，见 llm.js 里的说明）。
  */
 export function resolveScanRoute(ctx, config) {
-  return resolveAuxRoute(ctx, config)
+  return resolveAuxRoute(ctx, config, 's2.scan')
 }
 
 /**

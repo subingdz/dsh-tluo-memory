@@ -129,9 +129,9 @@ export function classifyRunEnd({ reported, timedOut, aborted, changes = 0 }) {
   return 'failed'
 }
 
-/** 主流程的模型路由：复用会话配置 → agent 默认 → 配置覆写。 */
-export function resolveRouteForTask(ctx, config) {
-  return resolveAuxRoute(ctx, config) || {}
+/** 主流程常驻角色的模型路由：角色槽位覆写 → 全局覆写 → agent 默认 → 活会话。 */
+export function resolveRouteForTask(ctx, config, roleId) {
+  return resolveAuxRoute(ctx, config, roleId ? `s2.${roleId}` : undefined) || {}
 }
 
 export function lastTurnEnd(session, afterSeq) {

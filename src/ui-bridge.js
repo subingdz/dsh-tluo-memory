@@ -17,6 +17,15 @@ function text(value, max = 4000) {
   return String(value ?? '').slice(0, max)
 }
 
+function catalogText(value, max = 200) {
+  return typeof value === 'string' ? value.trim().slice(0, max) : ''
+}
+
+const EMBEDDING_NOTE = {
+  available: false,
+  reason: 'DSH llm 目录只提供对话模型；本插件当前不使用向量模型或向量检索。',
+}
+
 function publicMemory(m) {
   if (!m) return null
   return {
@@ -256,6 +265,78 @@ export function createUiBridge({
         sidebarEntry: snapshot.uiSidebarEntry !== false,
         settingsEntry: snapshot.uiSettingsEntry === true,
       }
+    },
+
+    /**
+     * DSH 模型目录（只读）。面板只拿展示模型选择器所需的白名单字段；
+     * 某个 Provider 的 listModels 失败只影响它自己，不拖垮整个目录。
+     */
+    async 'models.list'() {
+      let llm = null
+      try {
+        llm = ctx?.llm || (typeof ctx?.get === 'function' ? ctx.get('llm') : null)
+      } catch {
+        llm = null
+      }
+      if (!llm || typeof llm.listProviders !== 'function') {
+        return {
+          available: false,
+          reason: '宿主未提供 llm.listProviders()，无法读取 DSH 模型目录；可在下方手动填写 Provider 与 Model ID。',
+          providers: [],
+          embedding: EMBEDDING_NOTE,
+        }
+      }
+      let raw
+      try {
+        raw = await llm.listProviders()
+      } catch (err) {
+        return {
+          available: false,
+          reason: `读取 DSH Provider 列表失败：${text(err?.message || String(err), 200)}`,
+          providers: [],
+          embedding: EMBEDDING_NOTE,
+        }
+      }
+      if (!Array.isArray(raw)) {
+        return { available: false, reason: '宿主 llm.listProviders() 返回了非数组结果。', providers: [], embedding: EMBEDDING_NOTE }
+      }
+      const seen = new Set()
+      const providers = []
+      for (const p of raw) {
+        if (providers.length >= 100) break
+        const id = catalogText(p?.id)
+        if (!id || seen.has(id)) continue
+        seen.add(id)
+        providers.push({ id, name: catalogText(p?.name) || id })
+      }
+      const result = await Promise.all(providers.map(async (p) => {
+        if (typeof llm.listModels !== 'function') {
+          return { ...p, models: [], error: '宿主 llm 服务未提供 listModels()' }
+        }
+        try {
+          const list = await llm.listModels(p.id)
+          const models = []
+          const seenModels = new Set()
+          for (const m of Array.isArray(list) ? list : []) {
+            if (models.length >= 1000) break
+            const mid = catalogText(m?.id, 300)
+            if (!mid || seenModels.has(mid)) continue
+            seenModels.add(mid)
+            models.push({
+              id: mid,
+              name: catalogText(m?.name, 200) || mid,
+              description: catalogText(m?.description, 300),
+              inputModalities: Array.isArray(m?.inputModalities)
+                ? [...new Set(m.inputModalities.map((x) => catalogText(x, 32)).filter(Boolean))].slice(0, 8)
+                : [],
+            })
+          }
+          return { ...p, models, error: null }
+        } catch (err) {
+          return { ...p, models: [], error: text(err?.message || String(err), 200) }
+        }
+      }))
+      return { available: true, providers: result, embedding: EMBEDDING_NOTE }
     },
 
     async 'manual.list'({ scope, scopeKey } = {}) {

@@ -806,9 +806,16 @@ window.__ModuleLoader__.load({
       const cfg = data.config || {};
       const fields = Array.isArray(data.configFields) ? data.configFields : [];
       const groups = Array.isArray(data.configGroups) ? data.configGroups : [];
+      // 模型选择器的隐藏 Model 键仍参与草稿/脏检查/提交，但不在表单里单独占一行。
+      const visibleFields = fields.filter((f) => f.control !== 'hidden' && f.hidden !== true);
       const editable = data.configEditable === true;
       const [draft, setDraft] = useState(() => ({ ...cfg }));
       const [saving, setSaving] = useState(false);
+      const [catalog, setCatalog] = useState(null);
+      const [catalogLoading, setCatalogLoading] = useState(true);
+      const [catalogError, setCatalogError] = useState('');
+      const [catalogTick, setCatalogTick] = useState(0);
+      const [manualSlots, setManualSlots] = useState({});
       // 已成功写入、但宿主配置快照还没反映出来的目标值。用目标值（而不是旧配置的签名）
       // 判断“等待重启”：否则保存成功后 dirty 仍在，宿主重启后又会永远停在 savedPending。
       const [savedTarget, setSavedTarget] = useState(null);
@@ -818,6 +825,30 @@ window.__ModuleLoader__.load({
 
       // 只有宿主返回的配置签名真的变了才重置草稿；8 秒轮询拿到相同配置不会覆盖正在输入的内容。
       useEffect(() => { setDraft({ ...cfg }); /* eslint-disable-line react-hooks/exhaustive-deps */ }, [sig]);
+      // 模型目录只读加载；失败时页面不阻塞，选择器自动退回手动输入。
+      useEffect(() => {
+        let alive = true;
+        setCatalogLoading(true);
+        setCatalogError('');
+        rpc('models.list').then((r) => {
+          if (alive) setCatalog(r || null);
+        }).catch((err) => {
+          if (alive) {
+            setCatalog(null);
+            setCatalogError((err && err.message) || String(err));
+          }
+        }).finally(() => {
+          if (alive) setCatalogLoading(false);
+        });
+        return () => { alive = false; };
+      }, [catalogTick]);
+      const catalogAvailable = !!(catalog && catalog.available === true);
+      const catalogProviders = catalogAvailable && Array.isArray(catalog.providers) ? catalog.providers : [];
+      const catalogStatus = catalogLoading
+        ? '正在读取 DSH 模型目录…'
+        : (catalogAvailable
+          ? (catalogProviders.length ? '' : 'DSH 当前没有已注册的对话模型，可手动填写 Provider 与 Model ID。')
+          : (catalogError ? '读取 DSH 模型目录失败：' + catalogError + ' 已切换为手动输入。' : ((catalog && catalog.reason) || '宿主没有提供可用的模型目录，可手动填写 Provider 与 Model ID。')));
 
       const dirty = [];
       const errors = {};
@@ -829,6 +860,14 @@ window.__ModuleLoader__.load({
           if (String(raw ?? '') !== String(cfg[f.key] ?? '')) { dirty.push(f.key); errors[f.key] = parsed.error; }
         } else if (parsed.value !== cfg[f.key]) {
           dirty.push(f.key);
+        }
+        if (f.control === 'model') {
+          const p = String(draft[f.key] ?? '').trim();
+          const m = String(draft[f.modelKey] ?? '').trim();
+          if (Boolean(p) !== Boolean(m)) {
+            if (!errors[f.key]) errors[f.key] = 'Provider 与 Model 必须同时选择，或同时留空';
+            if (!dirty.includes(f.key)) dirty.push(f.key);
+          }
         }
       }
       const dirtySet = new Set(dirty);
@@ -900,12 +939,18 @@ window.__ModuleLoader__.load({
             h('div', { className: 'tluo-mem-config-val tluo-mem-mono' }, String(cfg[key]))))));
       } else {
         const used = new Set(groups.map((g) => g.id));
-        const sections = groups.map((g) => ({ ...g, fields: fields.filter((f) => f.group === g.id) }))
-          .concat([{ id: '__other', label: '其他配置', hint: '', fields: fields.filter((f) => !used.has(f.group)) }])
+        const sections = groups.map((g) => ({ ...g, fields: visibleFields.filter((f) => f.group === g.id) }))
+          .concat([{ id: '__other', label: '其他配置', hint: '', fields: visibleFields.filter((f) => !used.has(f.group)) }])
           .filter((g) => g.fields.length > 0);
         content = h('div', { className: 'tluo-mem-stack' }, sections.map((g) => h(Card, {
           key: g.id, title: g.label, sub: (g.hint ? g.hint + ' ' : '') + '共 ' + g.fields.length + ' 项。',
-        }, h('div', { className: 'tluo-mem-config-list' }, g.fields.map((f) => {
+        },
+        g.id === 'models' ? h('div', { className: 'tluo-mem-model-note' },
+          h('div', { className: 'tluo-mem-row' },
+            h('span', { className: 'tluo-mem-small' }, '模型目录来自 DSH 当前已注册的 Provider；每个位置可单独选择，留空跟随默认。' + ((catalog && catalog.embedding && catalog.embedding.reason) || 'DSH llm 目录只提供对话模型；本插件当前不使用向量模型或向量检索。')),
+            h(Btn, { size: 'sm', onClick: () => setCatalogTick((n) => n + 1), disabled: catalogLoading }, catalogLoading ? '读取中…' : '刷新模型目录')),
+          catalogStatus ? h('div', { className: 'tluo-mem-meta-line' }, catalogStatus) : null) : null,
+        h('div', { className: 'tluo-mem-config-list' }, g.fields.map((f) => {
           const fieldDisabled = disabled || f.editable === false;
           const isDirty = dirtySet.has(f.key);
           const raw = draft[f.key];
@@ -927,6 +972,67 @@ window.__ModuleLoader__.load({
               value: raw === undefined || raw === null ? '' : raw, disabled: fieldDisabled,
               onChange: (e) => update(f.key, e.target.value),
             });
+          } else if (f.control === 'model') {
+            const providerRaw = String(draft[f.key] ?? '').trim();
+            const modelRaw = String(draft[f.modelKey] ?? '').trim();
+            const routeValue = (providerRaw || modelRaw) ? JSON.stringify([providerRaw, modelRaw]) : '';
+            const isManual = !catalogAvailable || manualSlots[f.modelSlot] === true;
+            if (isManual) {
+              control = h('div', { className: 'tluo-mem-model-manual', 'data-model-slot': f.modelSlot },
+                h('input', {
+                  className: 'tluo-mem-input tluo-mem-mono tluo-mem-model-provider', type: 'text', spellCheck: false, autoComplete: 'off',
+                  maxLength: 200, value: draft[f.key] ?? '', disabled: fieldDisabled,
+                  'aria-label': f.label + ' Provider', placeholder: 'Provider ID',
+                  onChange: (e) => update(f.key, e.target.value),
+                }),
+                h('input', {
+                  className: 'tluo-mem-input tluo-mem-mono tluo-mem-model-id', type: 'text', spellCheck: false, autoComplete: 'off',
+                  maxLength: 200, value: draft[f.modelKey] ?? '', disabled: fieldDisabled,
+                  'aria-label': f.label + ' Model', placeholder: 'Model ID',
+                  onChange: (e) => update(f.modelKey, e.target.value),
+                }),
+                catalogAvailable ? h(Btn, {
+                  size: 'sm', disabled: fieldDisabled,
+                  onClick: () => setManualSlots((prev) => ({ ...prev, [f.modelSlot]: false })),
+                }, '从 DSH 目录选择') : null);
+            } else {
+              const currentFound = catalogProviders.some((p) => p.id === providerRaw && (Array.isArray(p.models) ? p.models : []).some((m) => m.id === modelRaw));
+              const options = [h('option', { key: '', value: '' }, '留空（跟随默认 / 全局兜底）')];
+              if ((providerRaw || modelRaw) && !currentFound) {
+                options.push(h('option', { key: '__current__', value: routeValue }, '当前值：' + (providerRaw || '—') + ' / ' + (modelRaw || '—') + '（不在 DSH 目录中）'));
+              }
+              for (const p of catalogProviders) {
+                const models = Array.isArray(p.models) ? p.models : [];
+                const providerLabel = p.name && p.name !== p.id ? p.name + '（' + p.id + '）' : p.id;
+                if (!models.length) {
+                  options.push(h('option', { key: 'empty:' + p.id, value: '__unavailable__:' + p.id, disabled: true },
+                    providerLabel + ' · ' + (p.error ? '目录不可用：' + p.error : '没有可用模型')));
+                  continue;
+                }
+                options.push(h('optgroup', { key: 'provider:' + p.id, label: providerLabel }, models.map((m) => h('option', {
+                  key: p.id + '/' + m.id, value: JSON.stringify([p.id, m.id]), title: m.description || undefined,
+                }, m.name && m.name !== m.id ? m.name + '（' + m.id + '）' : m.id))));
+              }
+              options.push(h('option', { key: '__manual__', value: '__manual__' }, '手动输入 Provider / Model ID…'));
+              control = h('select', {
+                className: 'tluo-mem-input tluo-mem-model-select', value: routeValue, disabled: fieldDisabled,
+                'aria-label': f.label + ' 模型', 'data-model-slot': f.modelSlot,
+                onChange: (e) => {
+                  const v = e.target.value;
+                  if (v === '__manual__') {
+                    setManualSlots((prev) => ({ ...prev, [f.modelSlot]: true }));
+                    return;
+                  }
+                  if (!v) { update(f.key, ''); update(f.modelKey, ''); return; }
+                  try {
+                    const pair = JSON.parse(v);
+                    if (Array.isArray(pair) && pair.length === 2 && typeof pair[0] === 'string' && typeof pair[1] === 'string') {
+                      update(f.key, pair[0]); update(f.modelKey, pair[1]);
+                    }
+                  } catch (err) { /* 非目录值（占位项）不改草稿 */ }
+                },
+              }, options);
+            }
           } else {
             control = h('input', {
               className: 'tluo-mem-input', type: 'text', spellCheck: false, autoComplete: 'off',
@@ -935,7 +1041,12 @@ window.__ModuleLoader__.load({
               onChange: (e) => update(f.key, e.target.value),
             });
           }
-          return h('div', { key: f.key, className: 'tluo-mem-config-field' + (isDirty ? ' tluo-mem-config-field-dirty' : '') },
+          const metaText = f.control === 'model'
+            ? ((String(draft[f.key] ?? '').trim() || String(draft[f.modelKey] ?? '').trim())
+              ? String(draft[f.key] ?? '').trim() + ' / ' + String(draft[f.modelKey] ?? '').trim()
+              : '留空（跟随默认路由）')
+            : (parsed.ok ? fmtConfigValue(f, parsed.value) : '—');
+          return h('div', { key: f.key, className: 'tluo-mem-config-field' + (f.control === 'model' ? ' tluo-mem-config-field-model' : '') + (isDirty ? ' tluo-mem-config-field-dirty' : '') },
             h('div', { className: 'tluo-mem-config-name' },
               h('div', { className: 'tluo-mem-row' },
                 h('strong', null, f.label || f.key),
@@ -948,7 +1059,7 @@ window.__ModuleLoader__.load({
               h('code', { className: 'tluo-mem-mono tluo-mem-small' }, f.key)),
             h('div', { className: 'tluo-mem-config-control' }, control,
               h('div', { className: 'tluo-mem-meta-line' },
-                parsed.ok ? fmtConfigValue(f, parsed.value) : '—'),
+                metaText),
               err ? h('div', { className: 'tluo-mem-config-err', role: 'alert' }, '输入无效：' + err) : null),
             h('div', { className: 'tluo-mem-config-desc tluo-mem-small' },
               h('div', null, f.description || ''),
@@ -960,8 +1071,8 @@ window.__ModuleLoader__.load({
       return h('div', { className: 'tluo-mem-stack' },
         editable
           ? h('div', { className: 'tluo-mem-banner tluo-mem-banner-info' },
-            h('strong', null, '运行配置（可编辑）· 共 ' + fields.length + ' 项，' + ((data.configGroups && data.configGroups.length) || 7) + ' 组统一管理'),
-            h('span', null, '这里覆盖三档模式（经济 / 默认 / 增强）、S1 审核与复核、S2 自动整理节奏与角色预算、召回常驻层与任务线预算、维护与每日遗忘、面板入口等全部配置。保存通过宿主 configEditor 写入并重启插件；面板先按元数据校验边界，宿主还会按真实 schema 再校验一次，失败时保留旧值并显示原因。'))
+            h('strong', null, '运行配置（可编辑）· 共 ' + visibleFields.length + ' 项，' + ((data.configGroups && data.configGroups.length) || 8) + ' 组统一管理'),
+            h('span', null, '这里覆盖三档模式（经济 / 默认 / 增强）、模型路由（每个 S1/S2 调用位置可单独选择 DSH 模型目录里的 Provider 与 Model，留空跟随默认）、S1 审核与复核、S2 自动整理节奏与角色预算、召回常驻层与任务线预算、维护与每日遗忘、面板入口等全部配置。本插件目前不使用向量模型或向量检索。保存通过宿主 configEditor 写入并重启插件；面板先按元数据校验边界，宿主还会按真实 schema 再校验一次，失败时保留旧值并显示原因。'))
           : h('div', { className: 'tluo-mem-banner tluo-mem-banner-warn' },
             h('strong', null, '运行配置（当前只读）'),
             h('span', null, data.configEditReason || '宿主未提供可用的配置编辑能力；请通过 DSH 插件配置或 profile 修改。')),
@@ -1198,12 +1309,18 @@ window.__ModuleLoader__.load({
 .tluo-mem-config-field { display: grid; grid-template-columns: minmax(185px, 1.05fr) minmax(180px, .8fr) minmax(220px, 1.65fr); gap: 8px 16px; padding: 12px 8px; margin: 0 -8px; border-bottom: 1px solid var(--tm-border); border-radius: 8px; align-items: start; }
 .tluo-mem-config-field:last-child { border-bottom: none; }
 .tluo-mem-config-field-dirty { background: var(--tm-layer2); box-shadow: inset 3px 0 0 var(--tm-warn); padding-left: 11px; }
+.tluo-mem-config-field-model { grid-template-columns: minmax(185px, 1.05fr) minmax(260px, 1.15fr) minmax(200px, 1.25fr); }
 .tluo-mem-config-name { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .tluo-mem-config-name code { color: var(--tm-fg3); }
 .tluo-mem-config-control { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .tluo-mem-config-val { font-weight: 600; font-size: 12.5px; overflow-wrap: anywhere; }
 .tluo-mem-config-desc { overflow-wrap: anywhere; min-width: 0; }
 .tluo-mem-config-err { color: var(--tm-bad); font-size: 11.5px; line-height: 1.45; }
+.tluo-mem-model-note { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; margin-bottom: 10px; border: 1px solid var(--tm-border); border-radius: 10px; background: var(--tm-layer2); }
+.tluo-mem-model-note .tluo-mem-row { align-items: flex-start; }
+.tluo-mem-model-note .tluo-mem-row > span { flex: 1 1 260px; min-width: 0; overflow-wrap: anywhere; }
+.tluo-mem-model-manual { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.tluo-mem-model-manual .tluo-mem-input { flex: 1 1 130px; min-width: 100px; }
 .tluo-mem-switch { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; font-size: 13px; padding: 6px 0; cursor: pointer; }
 .tluo-mem-switch input { width: 16px; height: 16px; margin: 0; accent-color: var(--tm-accent); cursor: pointer; }
 .tluo-mem-switch-disabled { opacity: .6; cursor: not-allowed; }

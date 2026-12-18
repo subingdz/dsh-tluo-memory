@@ -17,8 +17,11 @@
  *   risk: cost | disable-s2 | danger    保存前需要额外确认的影响提示
  */
 
+import { MODEL_ROUTE_SLOTS } from './llm.js'
+
 export const CONFIG_GROUPS = [
-  { id: 'general', label: '总开关与模式', hint: '三档模式与 S1/S2 共用的辅助模型路由。' },
+  { id: 'general', label: '总开关与模式', hint: '插件总开关与三档整理模式。' },
+  { id: 'models', label: '模型路由（DSH 模型目录）', hint: '每个会调用模型的位置都可单独选择 Provider 与 Model；留空跟随默认。目录来自当前 DSH 已注册的模型通道；本插件不使用向量模型。' },
   { id: 's1', label: 'S1：实时捕获、审核与复核', hint: '每轮对话的 ② 候选抽取、③ 审核、① 复核。' },
   { id: 's2-trigger', label: 'S2：自动整理与触发节奏', hint: '自动整理的开关、扫描频率与防抖；关闭自动触发不影响手动运行。' },
   { id: 's2-agent', label: 'S2：常驻角色与本次运行预算', hint: '三个角色（idle / backlog / timer）的单轮输出、超时、阅读材料与批次上限。' },
@@ -41,14 +44,6 @@ export const CONFIG_FIELDS = [
       { value: 'default', label: '默认（default）', description: '② 与 ① 都用 LLM，② 吃干净视图；质量与成本平衡。' },
       { value: 'enhance', label: '增强（enhance）', description: '② 用干净视图，① 用整轮原文；最细但最贵、上下文最大。' },
     ],
-  },
-  {
-    key: 'llmProvider', group: 'general', label: '辅助模型 Provider 覆写', type: 'string', default: '', maxLength: 200,
-    description: '辅助调用（②/③/① 与 S2）走哪个 Provider。留空 = 取当前会话 requestHeader().config，再退到 agent.options；只影响辅助调用，不改主对话模型。',
-  },
-  {
-    key: 'llmModel', group: 'general', label: '辅助模型 Model 覆写', type: 'string', default: '', maxLength: 200,
-    description: '辅助调用使用的模型 ID。留空沿用上一条解析出的模型；与 Provider 覆写要成对确认，写错会导致辅助调用失败。',
   },
   {
     key: 'preferLowestReasoning', group: 'general', label: '辅助调用压到最低推理档', type: 'boolean', default: true,
@@ -256,6 +251,38 @@ export const CONFIG_FIELDS = [
   },
 ]
 
+/**
+ * 模型路由选择器：一个可见的 Provider 字段承载完整选择，隐藏的 Model 字段由它同步写入。
+ * 面板把两项当作一个下拉框提交；宿主 schema 仍保留两个普通字符串键，配置文件保持扁平、可手工编辑。
+ */
+const MODEL_ROUTE_CHOICES = [
+  {
+    id: 'global', providerKey: 'llmProvider', modelKey: 'llmModel',
+    label: '全局辅助模型（默认兜底）',
+    description: '所有辅助调用共用的兜底模型。没有单独配置的 S1/S2 调用优先使用它；留空时 S1 沿用当前会话模型，S2 沿用 DSH 默认模型或活会话模型。只影响插件的辅助调用，不改变主对话模型。',
+  },
+  ...MODEL_ROUTE_SLOTS.map((slot) => ({
+    ...slot,
+    description: `${slot.label} 单独使用的模型。留空跟随全局辅助模型或该位置的默认路由；只影响这一处调用，不改变主对话模型。`,
+  })),
+]
+
+const MODEL_ROUTE_FIELDS = MODEL_ROUTE_CHOICES.flatMap((choice) => [
+  {
+    key: choice.providerKey, group: 'models', label: choice.label, type: 'string', default: '', maxLength: 200,
+    control: 'model', modelKey: choice.modelKey, modelSlot: choice.id, description: choice.description,
+  },
+  {
+    key: choice.modelKey, group: 'models', label: choice.label + ' · Model', type: 'string', default: '', maxLength: 200,
+    hidden: true, control: 'hidden',
+    description: `由「${choice.label}」模型选择器同时写入；不需要单独编辑。`,
+  },
+])
+
+CONFIG_FIELDS.push(...MODEL_ROUTE_FIELDS)
+
+const MODEL_ROUTE_KEYS = new Set(MODEL_ROUTE_FIELDS.map((f) => f.key))
+
 /** 把运行时 config 整理成面板快照：补上默认值，只输出元数据声明的字段。 */
 export function configSnapshot(config = {}) {
   const out = {}
@@ -286,7 +313,7 @@ export function validateConfigPatch(input, current = {}) {
     if (f.editable === false) {
       return { ok: false, error: `配置项 ${key} 不能在面板中修改${f.key === 'enabled' ? '（关闭插件会同时卸载面板本身）' : ''}` }
     }
-    const value = input[key]
+    let value = input[key]
     const label = f.label || key
     if (f.type === 'boolean') {
       if (typeof value !== 'boolean') return { ok: false, error: `${label}（${key}）必须是布尔值` }
@@ -304,7 +331,17 @@ export function validateConfigPatch(input, current = {}) {
     } else {
       return { ok: false, error: `配置项 ${key} 的类型不受面板支持` }
     }
+    if (MODEL_ROUTE_KEYS.has(key) && typeof value === 'string') value = value.trim()
     if (current[f.key] !== value) patch[key] = value
+  }
+  // 模型路由必须成对：只填 Provider 或只填 Model 都会让运行时的默认回退悄悄盖掉用户意图。
+  const merged = { ...(current || {}), ...input }
+  for (const choice of MODEL_ROUTE_CHOICES) {
+    const provider = typeof merged[choice.providerKey] === 'string' ? merged[choice.providerKey].trim() : ''
+    const model = typeof merged[choice.modelKey] === 'string' ? merged[choice.modelKey].trim() : ''
+    if (Boolean(provider) !== Boolean(model)) {
+      return { ok: false, error: `${choice.label}：Provider 与 Model 必须同时选择，或同时留空` }
+    }
   }
   return { ok: true, patch, changed: Object.keys(patch) }
 }

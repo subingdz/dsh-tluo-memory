@@ -78,7 +78,7 @@ class RoleSlot {
     this.sessionId = sessionId
     this.state.taskSessionId = sessionId
 
-    const route = resolveRouteForTask(this.ctx, this.config)
+    const route = resolveRouteForTask(this.ctx, this.config, this.role.id)
 
     // 任务 agent 的思考档。
     //

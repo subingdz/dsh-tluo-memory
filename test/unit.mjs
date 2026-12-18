@@ -11,7 +11,7 @@ import { normalizeAudit } from '../src/audit.js'
 import { normalizeVerify } from '../src/verify.js'
 import { Store, OWNER_PROTECTED_FIELDS, protectedOwnerFields } from '../src/store.js'
 import { makeSingleton } from '../src/s2/queue.js'
-import { completeJson, describeFailure, resolveAuxRoute, resolveLowestEffort } from '../src/llm.js'
+import { completeJson, describeFailure, resolveAuxRoute, resolveLowestEffort, resolveRoute, resolveSlotRoute, MODEL_ROUTE_SLOTS } from '../src/llm.js'
 import { memorySchema, candidateSchema, TABLES, runSchema, LIMITS, DOMAIN_VERSION, DOMAIN_COMPATIBLE, PIN_SCOPES } from '../src/schema.js'
 import { checkTidyPlan, needsTidy, runTidy } from '../src/s2/tidy.js'
 import { domainSpec } from '../src/domain.js'
@@ -918,6 +918,42 @@ await ta('resolveAuxRoute 三层回退：配置覆写 → agentDefaultModel → 
     ),
     null,
   )
+})
+
+await ta('模型路由：每个调用槽位独立选择，全局成对兜底，半截配置不生效', async () => {
+  assert.equal(MODEL_ROUTE_SLOTS.length, 9)
+  assert.equal(new Set(MODEL_ROUTE_SLOTS.map((s) => s.id)).size, 9)
+  assert.deepEqual(MODEL_ROUTE_SLOTS.map((s) => s.id), [
+    's1.detect', 's1.audit', 's1.verify',
+    's2.idle', 's2.backlog', 's2.timer', 's2.scan', 's2.merge', 's2.tidy',
+  ])
+  const cfg = {
+    llmProvider: 'global-p', llmModel: 'global-m',
+    s1AuditProvider: 'audit-p', s1AuditModel: 'audit-m',
+    s2TidyProvider: 'tidy-p', s2TidyModel: 'tidy-m',
+    s2ScanProvider: 'only-provider', s2ScanModel: '',
+  }
+  // 显式槽位优先于全局；未单独配置的槽位继承全局成对覆写。
+  assert.deepEqual(resolveSlotRoute(cfg, 's1.audit'), { provider: 'audit-p', model: 'audit-m' })
+  assert.deepEqual(resolveSlotRoute(cfg, 's2.tidy'), { provider: 'tidy-p', model: 'tidy-m' })
+  assert.equal(resolveSlotRoute(cfg, 's2.scan'), null, '半截槽位不能生效')
+  assert.equal(resolveSlotRoute(cfg, 'unknown'), null)
+  const ctx = {
+    get: () => ({ currentSelection: () => ({ provider: 'def', model: 'def-m' }) }),
+    agents: { list: () => [] },
+  }
+  assert.deepEqual(resolveAuxRoute(ctx, cfg, 's2.scan'), { provider: 'global-p', model: 'global-m' }, '半截槽位应回退到全局')
+  assert.deepEqual(resolveAuxRoute(ctx, cfg, 's2.merge'), { provider: 'global-p', model: 'global-m' })
+  assert.deepEqual(resolveAuxRoute(ctx, { llmProvider: 'only-p', llmModel: '' }, 's1.detect'), { provider: 'def', model: 'def-m' }, '半截全局不能遮蔽默认')
+  // S1 同步路由：槽位 → 全局成对 → 当前会话 → agent.options。
+  const agent = {
+    session: { requestHeader: () => ({ config: { provider: 'sess', model: 'sess-m' } }) },
+    options: { provider: 'agent', model: 'agent-m' },
+  }
+  assert.deepEqual(resolveRoute(agent, cfg, 's1.audit'), { provider: 'audit-p', model: 'audit-m' })
+  assert.deepEqual(resolveRoute(agent, cfg, 's1.verify'), { provider: 'global-p', model: 'global-m' })
+  assert.deepEqual(resolveRoute(agent, {}, 's1.verify'), { provider: 'sess', model: 'sess-m' })
+  assert.deepEqual(resolveRoute({ options: { provider: 'agent', model: 'agent-m' } }, {}, 's1.verify'), { provider: 'agent', model: 'agent-m' })
 })
 
 /** 审查“跑了但没审”时，诊断必须说得出原因，而不是静默返回空数组。 */
@@ -3733,12 +3769,13 @@ await ta('UI 路由注册：只注入 webServer，随后取 connection；卸载�
   assert.equal(bridgeAuthRejection({}, { admit: () => { throw new Error('x') } }), 503)
 })
 
-await ta('运行配置元数据：52 个键、7 组、类型、默认值与 src/config.js 逐项对齐', async () => {
+await ta('运行配置元数据：70 个键、8 组、类型、默认值与 src/config.js 逐项对齐', async () => {
   const src = readFileSync(new URL('../src/config.js', import.meta.url), 'utf8')
   const declared = [...src.matchAll(/^\s{2}([a-zA-Z]\w*): Schema\.(boolean|number|string)\(\)\.default\((.+?)\),\s*$/gm)]
   assert.equal(declared.length, CONFIG_FIELDS.length, '元数据与 schema 的配置项数量必须一致')
-  assert.equal(CONFIG_FIELDS.length, 52)
-  assert.equal(CONFIG_GROUPS.length, 7)
+  assert.equal(CONFIG_FIELDS.length, 70)
+  assert.equal(CONFIG_GROUPS.length, 8)
+  assert.ok(CONFIG_GROUPS.some((g) => g.id === 'models'), '应有模型路由分组')
   assert.ok(CONFIG_GROUPS.some((g) => g.id === 'ui'), '应有面板入口分组')
   assert.equal(new Set(CONFIG_FIELDS.map((f) => f.key)).size, CONFIG_FIELDS.length, '键不能重复')
   const groupIds = new Set(CONFIG_GROUPS.map((g) => g.id))
@@ -3777,12 +3814,35 @@ await ta('运行配置元数据：52 个键、7 组、类型、默认值与 src/
   assert.equal(configField('uiSidebarEntry').group, 'ui')
   assert.equal(configField('uiSettingsEntry').group, 'ui')
   assert.equal(configField('nope'), null)
+  // 模型路由：9 个调用槽位 + 1 个全局兜底，每个可见选择器配一个隐藏 Model 键。
+  const modelFields = CONFIG_FIELDS.filter((f) => f.group === 'models')
+  assert.equal(modelFields.length, 20)
+  const pickers = modelFields.filter((f) => f.control === 'model')
+  assert.equal(pickers.length, 10)
+  assert.deepEqual(pickers.map((f) => f.modelSlot), ['global', ...MODEL_ROUTE_SLOTS.map((s) => s.id)])
+  assert.equal(new Set(pickers.map((f) => f.modelKey)).size, 10)
+  for (const p of pickers) {
+    const m = byKey.get(p.modelKey)
+    assert.ok(m, `缺少隐藏 Model 键 ${p.modelKey}`)
+    assert.equal(m.hidden, true)
+    assert.equal(m.control, 'hidden')
+    assert.equal(p.default, '')
+    assert.equal(m.default, '')
+    assert.equal(p.type, 'string')
+    assert.equal(m.type, 'string')
+    assert.ok(p.label && p.description)
+  }
+  for (const f of CONFIG_FIELDS.filter((f) => !pickers.includes(f) && f.control === 'hidden')) {
+    assert.ok(pickers.some((p) => p.modelKey === f.key), `隐藏字段 ${f.key} 必须挂在选择器下`)
+  }
   const snap = configSnapshot({ mode: 'eco', s2ResidentBudgetTokens: 8000, unknownKey: 1 })
   assert.equal(snap.mode, 'eco')
   assert.equal(snap.s2ResidentBudgetTokens, 8000)
   assert.equal(snap.s2IdleCooldownMs, 1800000)
   assert.equal(snap.uiSidebarEntry, true)
   assert.equal(snap.uiSettingsEntry, false)
+  assert.equal(snap.llmProvider, '')
+  assert.equal(snap.s2MergeProvider, '')
   assert.equal(Object.hasOwn(snap, 'unknownKey'), false)
 })
 
@@ -3795,6 +3855,39 @@ await ta('配置补丁校验：拒绝未知键/只读总开关/类型越界，�
   r = validateConfigPatch({ uiSidebarEntry: false, uiSettingsEntry: true }, current)
   assert.equal(r.ok, true)
   assert.deepEqual(r.patch, { uiSidebarEntry: false, uiSettingsEntry: true })
+  // 模型路由：Provider 与 Model 必须成对提交；一起保存时两项都进 patch。
+  r = validateConfigPatch({ llmProvider: 'p', llmModel: 'm' }, current)
+  assert.equal(r.ok, true)
+  assert.deepEqual(r.patch, { llmProvider: 'p', llmModel: 'm' })
+  r = validateConfigPatch({ s1AuditProvider: 'ap', s1AuditModel: 'am' }, current)
+  assert.equal(r.ok, true)
+  assert.deepEqual(r.patch, { s1AuditProvider: 'ap', s1AuditModel: 'am' })
+  for (const bad of [
+    [{ llmProvider: 'p' }, /全局辅助模型（默认兜底）：Provider 与 Model 必须同时选择/],
+    [{ llmModel: 'm' }, /全局辅助模型（默认兜底）：Provider 与 Model 必须同时选择/],
+    [{ s2TidyModel: 'm' }, /S2 元数据整理（tidy）：Provider 与 Model 必须同时选择/],
+    [{ llmProvider: '   ', llmModel: 'm' }, /Provider 与 Model 必须同时选择/],
+  ]) {
+    r = validateConfigPatch(bad[0], current)
+    assert.equal(r.ok, false, `应拒绝半截模型路由 ${JSON.stringify(bad[0])}`)
+    assert.match(r.error, bad[1])
+    assert.equal(Object.hasOwn(r, 'patch'), false)
+  }
+  // 已经存了成对路由时，不能只清空其中一边；两项一起清空才是合法变更。
+  const withPair = { ...current, llmProvider: 'p', llmModel: 'm' }
+  r = validateConfigPatch({ llmProvider: '' }, withPair)
+  assert.equal(r.ok, false)
+  assert.match(r.error, /必须同时选择/)
+  r = validateConfigPatch({ llmProvider: '', llmModel: '' }, withPair)
+  assert.equal(r.ok, true)
+  assert.deepEqual(r.patch, { llmProvider: '', llmModel: '' })
+  r = validateConfigPatch({ llmProvider: '   ', llmModel: '   ' }, current)
+  assert.equal(r.ok, true)
+  assert.deepEqual(r.changed, [])
+  // 清空已有路由时，纯空白按空值处理，写回干净的 ''。
+  r = validateConfigPatch({ llmProvider: '   ', llmModel: '   ' }, withPair)
+  assert.equal(r.ok, true)
+  assert.deepEqual(r.patch, { llmProvider: '', llmModel: '' })
   for (const bad of [
     [null, /必须先是一个对象|必须是一个对象/],
     [[], /必须是一个对象/],
@@ -3861,7 +3954,7 @@ await ta('设置面板配置：dashboard 暴露全部字段，config.save 经 co
   let bridge = build()
   const dash = await bridge.handlers.dashboard()
   assert.equal(dash.version, DOMAIN_VERSION)
-  assert.equal(dash.configFields.length, 52)
+  assert.equal(dash.configFields.length, 70)
   assert.deepEqual(dash.configGroups, CONFIG_GROUPS)
   assert.equal(dash.configEditable, true)
   assert.equal(dash.config.mode, 'default')
@@ -3894,7 +3987,7 @@ await ta('设置面板配置：dashboard 暴露全部字段，config.save 经 co
   assert.deepEqual(r, { status: 'unchanged', changed: [] })
   assert.equal(editCalls, 1, '没有真实变化时不触碰宿主配置')
   // 所有被面板拒绝的补丁都不能触达 configEditor。
-  for (const patch of [{ enabled: false }, { s2IdleDelayMs: '300000' }, { s2MaxSessionsPerRun: 2.5 }, { mode: 'turbo' }, { nope: 1 }, {}]) {
+  for (const patch of [{ enabled: false }, { s2IdleDelayMs: '300000' }, { s2MaxSessionsPerRun: 2.5 }, { mode: 'turbo' }, { nope: 1 }, { s2TidyProvider: 'only-provider' }, {}]) {
     await assert.rejects(() => bridge.handlers['config.save']({ patch }))
   }
   assert.equal(editCalls, 1)
@@ -3920,7 +4013,7 @@ await ta('设置面板配置：dashboard 暴露全部字段，config.save 经 co
   let d = await bridge.handlers.dashboard()
   assert.equal(d.configEditable, false)
   assert.match(d.configEditReason, /configEditor/)
-  assert.equal(d.configFields.length, 52)
+  assert.equal(d.configFields.length, 70)
   await assert.rejects(() => bridge.handlers['config.save']({ patch: { mode: 'eco' } }), /configEditor/)
   // 没有 entry 或 entry 不在可编辑列表 → 只读 + 明确原因。
   bridge = build({ configEntry: null })
@@ -3936,6 +4029,73 @@ await ta('设置面板配置：dashboard 暴露全部字段，config.save 经 co
   assert.equal((await bridge.handlers.dashboard()).configEditable, true)
   r = await bridge.handlers['config.save']({ patch: { mode: 'eco' } })
   assert.deepEqual(r, { status: 'saved', changed: ['mode'] })
+})
+
+await ta('DSH 模型目录桥：只读白名单字段、单 Provider 失败隔离、缺失时诚实降级', async () => {
+  const store = await v3store()
+  const build = (over = {}) => createUiBridge({
+    store, config: configSnapshot({}), manual: createManualMemoryApi({ store }), pinned: createPinnedApi({ store }),
+    forget: createForgetApi({ store, config: configSnapshot({}) }), ctx: {}, ...over,
+  })
+  // 宿主没有 llm 服务：不抛错、不伪造模型，面板可回退手输。
+  let r = await build().handlers['models.list']()
+  assert.equal(r.available, false)
+  assert.match(r.reason, /listProviders/)
+  assert.deepEqual(r.providers, [])
+  assert.equal(r.embedding.available, false)
+  assert.match(r.embedding.reason, /不使用向量模型/)
+
+  const calls = []
+  const llm = {
+    listProviders: () => [
+      { id: 'p1', name: '通道一', secret: 'do-not-leak' },
+      { id: 'p1', name: '重复项' },
+      { id: 'p2', name: '' },
+    ],
+    listModels: async (provider) => {
+      calls.push(provider)
+      if (provider === 'p2') throw new Error('目录暂时不可用')
+      return [
+        { provider: 'p1', id: 'm1', name: '模型一', description: '适合日常', inputModalities: ['text', 'image', 'text', ''], badge: 'secret' },
+        { provider: 'p1', id: 'm1', name: '重复模型' },
+        { provider: 'p1', id: 'm2', name: '', description: 'x'.repeat(400) },
+        { provider: 'p1', id: '' },
+      ]
+    },
+  }
+  // ctx.get('llm') 回退路径也能拿到目录。
+  r = await build({ ctx: { get: (name) => (name === 'llm' ? llm : undefined) } }).handlers['models.list']()
+  assert.equal(r.available, true)
+  assert.deepEqual(r.providers.map((p) => p.id), ['p1', 'p2'])
+  assert.deepEqual(calls, ['p1', 'p2'])
+  const p1 = r.providers[0]
+  assert.equal(p1.name, '通道一')
+  assert.equal(p1.error, null)
+  assert.deepEqual(p1.models.map((m) => m.id), ['m1', 'm2'])
+  assert.deepEqual(p1.models[0], { id: 'm1', name: '模型一', description: '适合日常', inputModalities: ['text', 'image'] })
+  assert.equal(p1.models[1].name, 'm2')
+  assert.equal(p1.models[1].description.length, 300)
+  assert.equal(JSON.stringify(r).includes('secret'), false, '目录响应不能带出非白名单字段')
+  assert.equal(r.providers[1].error, '目录暂时不可用')
+  assert.deepEqual(r.providers[1].models, [])
+  assert.equal(r.embedding.available, false)
+
+  // 列表本身抛错 → available:false + 可读原因，而不是整个 RPC 500。
+  r = await build({ ctx: { llm: { listProviders: async () => { throw new Error('目录离线') }, listModels: async () => [] } } }).handlers['models.list']()
+  assert.equal(r.available, false)
+  assert.match(r.reason, /目录离线/)
+  assert.deepEqual(r.providers, [])
+
+  // 缺 listModels 方法：Provider 仍返回，但每个都带明确错误。
+  r = await build({ ctx: { llm: { listProviders: () => [{ id: 'p1', name: '通道一' }] } } }).handlers['models.list']()
+  assert.equal(r.available, true)
+  assert.equal(r.providers[0].models.length, 0)
+  assert.match(r.providers[0].error, /listModels/)
+
+  // dispatch 路径：成功包裹为 ok:true，且无鉴权以外的副作用。
+  r = await build({ ctx: { llm } }).dispatch('models.list', {})
+  assert.equal(r.ok, true)
+  assert.equal(r.value.available, true)
 })
 
 await chain

@@ -19,9 +19,32 @@ export const Config = Schema.object({
   uiSettingsEntry: Schema.boolean().default(false),
   /** 模式：eco = ② 程序粗筛 + ① 吃加强版粗筛料；default = ①② 都 LLM + 干净视图；enhance = ② 干净视图 + ① 整轮原文。 */
   mode: Schema.string().default('default'),
-  /** 辅助 LLM 的路由覆写（缺省取当前会话 requestHeader().config，再退 agent.options）。 */
+  /** 全局辅助模型覆写（成对生效）；留空时按调用位置各自的默认解析。 */
   llmProvider: Schema.string().default(''),
   llmModel: Schema.string().default(''),
+  /**
+   * 逐调用位置的模型路由（2026-12-18）。每项都是成对的 Provider/Model：
+   * 两项都非空才生效；留空跟随全局辅助模型或该位置的默认路由（S1 跟随当前会话，S2 跟随宿主默认模型）。
+   * 面板从 DSH 的模型目录选择，写入的仍是普通字符串，配置文件保持扁平。
+   */
+  s1DetectProvider: Schema.string().default(''),
+  s1DetectModel: Schema.string().default(''),
+  s1AuditProvider: Schema.string().default(''),
+  s1AuditModel: Schema.string().default(''),
+  s1VerifyProvider: Schema.string().default(''),
+  s1VerifyModel: Schema.string().default(''),
+  s2IdleProvider: Schema.string().default(''),
+  s2IdleModel: Schema.string().default(''),
+  s2BacklogProvider: Schema.string().default(''),
+  s2BacklogModel: Schema.string().default(''),
+  s2TimerProvider: Schema.string().default(''),
+  s2TimerModel: Schema.string().default(''),
+  s2ScanProvider: Schema.string().default(''),
+  s2ScanModel: Schema.string().default(''),
+  s2MergeProvider: Schema.string().default(''),
+  s2MergeModel: Schema.string().default(''),
+  s2TidyProvider: Schema.string().default(''),
+  s2TidyModel: Schema.string().default(''),
   /**
    * 把辅助调用的推理档位压到该模型支持的最低档。
    * 理由（实测 group/deepseek-flash）：不指定档位时默认档先花掉 7000+ 字符推理，

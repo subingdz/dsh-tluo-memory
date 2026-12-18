@@ -100,7 +100,7 @@ export async function runMerge({ ctx, store, config, memories, signal }) {
   const groups = mergeCandidates(memories)
   if (groups.length === 0) return { applied: 0, rejected: 0 }
 
-  const route = resolveTidyRoute(ctx, config)
+  const route = resolveMergeRoute(ctx, config)
   if (!route) return { applied: 0, rejected: 0, skipped: 'no-route' }
   let effort
   if (config.preferLowestReasoning !== false) effort = await resolveLowestEffort(ctx, route.provider, route.model, signal)
@@ -175,7 +175,7 @@ export function buildMergeUser(group) {
   ].join('\n')
 }
 
-/** 合并/整理用的路由（与审查同一套解析）。 */
-export function resolveTidyRoute(ctx, config) {
-  return resolveAuxRoute(ctx, config)
+/** 合并/拆分用的路由（与审查同一套回退，槽位独立）。 */
+export function resolveMergeRoute(ctx, config) {
+  return resolveAuxRoute(ctx, config, 's2.merge')
 }

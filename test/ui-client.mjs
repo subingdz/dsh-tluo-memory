@@ -540,6 +540,21 @@ function createBackendHarness() {
       sidebarEntry: state.config.uiSidebarEntry !== false,
       settingsEntry: state.config.uiSettingsEntry === true,
     }),
+    'models.list': () => ({
+      available: true,
+      providers: [
+        {
+          id: 'opencode-go', name: 'OpenCode Go', error: null,
+          models: [
+            { id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash', description: '快速模型', inputModalities: ['text'] },
+            { id: 'deepseek-v4.1', name: 'DeepSeek V4.1', description: '主力模型', inputModalities: ['text', 'image'] },
+          ],
+        },
+        { id: 'openai', name: 'OpenAI', error: null, models: [{ id: 'gpt-5', name: 'GPT-5', description: '', inputModalities: ['text'] }] },
+        { id: 'broken', name: 'Broken', error: '模型列表超时', models: [] },
+      ],
+      embedding: { available: false, reason: 'DSH llm 目录只提供对话模型；本插件当前不使用向量模型或向量检索。' },
+    }),
     'manual.list': () => state.manualItems.map((m) => ({ ...m })),
     'manual.save': (p) => {
       calls.manualSave.push(p);
@@ -1026,27 +1041,31 @@ await ta('设置面板全链路：总览、人工记忆 CRUD、置顶、合并�
   console.log('  (checked ' + harness.requests.length + ' RPC calls in main workflow; ' + harness.confirmations.length + ' confirmations)');
 });
 
-await ta('设置面板配置编辑：52 项全部呈现、校验、风险确认、保存等待宿主重启、刷新恢复一致', async () => {
+await ta('设置面板配置编辑：60 个可见项/70 个配置键全部管理、校验、风险确认、保存等待宿主重启、刷新恢复一致', async () => {
   const { harness, state, calls } = createBackendHarness();
   harness.mountView('page');
   await harness.flush();
   openTab(harness, '运行配置');
+  await harness.flush();
   let tree = harness.getTree();
-  assert.match(nodeText(tree), /运行配置（可编辑）· 共 52 项，7 组统一管理/);
+  assert.match(nodeText(tree), /运行配置（可编辑）· 共 60 项，8 组统一管理/);
   assert.match(nodeText(tree), /经济/);
   assert.match(nodeText(tree), /默认/);
   assert.match(nodeText(tree), /增强/);
   assert.match(nodeText(tree), /常驻块预算/);
   assert.match(nodeText(tree), /10,000 tokens/);
   assert.match(nodeText(tree), /当前草稿与生效配置一致/);
+  assert.match(nodeText(tree), /模型路由（DSH 模型目录）/);
+  assert.match(nodeText(tree), /DSH llm 目录只提供对话模型；本插件当前不使用向量模型或向量检索/);
 
   const controls = findAll(tree, (n) => ['input', 'select', 'textarea'].includes(n.type));
-  assert.equal(controls.length, CONFIG_FIELDS.length, 'every config field should have exactly one control');
-  assert.equal(controls.length, 52);
+  const visibleConfigFields = CONFIG_FIELDS.filter((f) => f.control !== 'hidden' && f.hidden !== true);
+  assert.equal(controls.length, visibleConfigFields.length, 'every visible config field should have exactly one control');
+  assert.equal(controls.length, 60);
   const readOnlyControls = controls.filter((c) => c.props.disabled === true);
   assert.equal(readOnlyControls.length, 1, 'only enabled is read-only');
   assert.equal(configControl(tree, 'enabled').props.disabled, true);
-  for (const f of CONFIG_FIELDS.filter((x) => x.editable !== false)) {
+  for (const f of visibleConfigFields.filter((x) => x.editable !== false)) {
     assert.notEqual(configControl(tree, f.key).props.disabled, true, 'config field must be editable: ' + f.key);
   }
 
@@ -1153,6 +1172,125 @@ await ta('设置面板配置编辑：52 项全部呈现、校验、风险确认�
   assert.equal(configControl(tree, 'mode').props.disabled, false);
 });
 
+await ta('设置面板模型路由：DSH 目录成对写入/清空、手输校验、目录失败降级并可刷新恢复', async () => {
+  const backend = createBackendHarness();
+  const { harness, state, calls } = backend;
+  harness.mountView('page');
+  await harness.flush();
+  openTab(harness, '运行配置');
+  await harness.flush();
+  let tree = harness.getTree();
+  assert.match(nodeText(tree), /模型路由（DSH 模型目录）/);
+  assert.equal(findAll(tree, (n) => n.type === 'code' && nodeText(n) === 'llmModel').length, 0, 'hidden Model key must not occupy its own row');
+  let select = configControl(tree, 'llmProvider');
+  assert.equal(select.type, 'select');
+  assert.equal(select.props.value, '');
+  assert.equal(select.props['data-model-slot'], 'global');
+  assert.equal(findAll(select, (n) => n.type === 'optgroup').length, 2);
+  assert.ok(findAll(select, (n) => n.type === 'optgroup').some((n) => n.props.label === 'OpenCode Go（opencode-go）'));
+  const catalogOptions = findAll(select, (n) => n.type === 'option');
+  assert.ok(catalogOptions.some((n) => nodeText(n).includes('Broken（broken） · 目录不可用：模型列表超时') && n.props.disabled === true));
+  assert.ok(catalogOptions.some((n) => n.props.value === '__manual__'));
+  assert.equal(findAll(tree, (n) => n.type === 'select' && hasClass(n, 'tluo-mem-model-select')).length, 10);
+
+  // 目录选择一次写两个键：Provider 与 Model 成对进入 patch。
+  const flash = JSON.stringify(['opencode-go', 'deepseek-v4.1-flash']);
+  setValue(select, flash);
+  tree = harness.getTree();
+  assert.equal(configControl(tree, 'llmProvider').props.value, flash);
+  assert.match(configFieldText(tree, 'llmProvider'), /opencode-go \/ deepseek-v4\.1-flash/);
+  assert.match(nodeText(tree), /已修改 2 项，尚未保存/);
+  harness.setConfirm(true);
+  clickButton(harness, '保存并重启插件', { exact: true });
+  await harness.flush();
+  assert.equal(calls.configSave.length, 1);
+  assert.deepEqual(calls.configSave[0], { patch: { llmProvider: 'opencode-go', llmModel: 'deepseek-v4.1-flash' } });
+
+  Object.assign(state.config, state.pendingConfig || {});
+  state.pendingConfig = null;
+  clickButton(harness, '重新连接并刷新', { exact: true });
+  await harness.flush();
+  tree = harness.getTree();
+  assert.match(nodeText(tree), /当前草稿与生效配置一致/);
+  assert.equal(configControl(tree, 'llmProvider').props.value, flash);
+
+  // 清空也成对提交，避免留下半截路由。
+  setValue(configControl(tree, 'llmProvider'), '');
+  tree = harness.getTree();
+  assert.equal(configControl(tree, 'llmProvider').props.value, '');
+  assert.match(configFieldText(tree, 'llmProvider'), /留空（跟随默认路由）/);
+  assert.match(nodeText(tree), /已修改 2 项，尚未保存/);
+  clickButton(harness, '保存并重启插件', { exact: true });
+  await harness.flush();
+  assert.equal(calls.configSave.length, 2);
+  assert.deepEqual(calls.configSave[1], { patch: { llmProvider: '', llmModel: '' } });
+  Object.assign(state.config, state.pendingConfig || {});
+  state.pendingConfig = null;
+  clickButton(harness, '重新连接并刷新', { exact: true });
+  await harness.flush();
+  tree = harness.getTree();
+  assert.equal(configControl(tree, 'llmProvider').props.value, '');
+
+  // 目录里没有的目标可切到手动输入；只填一边时前端拦住保存。
+  setValue(configControl(tree, 'llmProvider'), '__manual__');
+  tree = harness.getTree();
+  let providerInput = findAll(tree, (n) => hasClass(n, 'tluo-mem-model-provider'))[0];
+  assert.ok(providerInput, 'manual Provider input should appear');
+  assert.equal(findAll(tree, (n) => hasClass(n, 'tluo-mem-model-manual')).length, 1);
+  setValue(providerInput, 'custom-provider');
+  tree = harness.getTree();
+  assert.match(nodeText(tree), /Provider 与 Model 必须同时选择，或同时留空/);
+  assert.match(nodeText(tree), /已修改 1 项，其中 1 处输入无效/);
+  const savesBeforeInvalid = calls.configSave.length;
+  clickButton(harness, '保存并重启插件', { exact: true });
+  await harness.flush();
+  assert.equal(calls.configSave.length, savesBeforeInvalid, 'half-filled manual route must not reach config.save');
+  assert.match(toastText(harness), /有 1 处输入无效，尚未保存/);
+
+  const modelInput = findAll(tree, (n) => hasClass(n, 'tluo-mem-model-id'))[0];
+  assert.ok(modelInput, 'manual Model input should appear');
+  setValue(modelInput, 'custom-model');
+  tree = harness.getTree();
+  assert.doesNotMatch(configFieldText(tree, 'llmProvider'), /Provider 与 Model 必须同时选择/);
+  assert.match(configFieldText(tree, 'llmProvider'), /custom-provider \/ custom-model/);
+  assert.match(nodeText(tree), /已修改 2 项，尚未保存/);
+  clickButton(harness, '保存并重启插件', { exact: true });
+  await harness.flush();
+  assert.equal(calls.configSave.length, 3);
+  assert.deepEqual(calls.configSave[2], { patch: { llmProvider: 'custom-provider', llmModel: 'custom-model' } });
+
+  Object.assign(state.config, state.pendingConfig || {});
+  state.pendingConfig = null;
+  clickButton(harness, '重新连接并刷新', { exact: true });
+  await harness.flush();
+  tree = harness.getTree();
+  clickButton(harness, '从 DSH 目录选择', { exact: true });
+  tree = harness.getTree();
+  select = configControl(tree, 'llmProvider');
+  assert.equal(select.type, 'select');
+  assert.equal(select.props.value, JSON.stringify(['custom-provider', 'custom-model']));
+  assert.ok(findAll(select, (n) => n.type === 'option').some((n) => nodeText(n).includes('当前值：custom-provider / custom-model（不在 DSH 目录中）')));
+
+  // 目录 RPC 失败：退回手动输入、不阻塞页面；宿主恢复后可刷新回目录选择器。
+  const down = createBackendHarness();
+  down.handlers['models.list'] = () => { throw new Error('模型目录不可用'); };
+  down.harness.mountView('page');
+  await down.harness.flush();
+  openTab(down.harness, '运行配置');
+  await down.harness.flush();
+  tree = down.harness.getTree();
+  assert.match(nodeText(tree), /读取 DSH 模型目录失败：模型目录不可用 已切换为手动输入/);
+  assert.equal(findAll(tree, (n) => hasClass(n, 'tluo-mem-model-manual')).length, 10);
+  assert.equal(findAll(tree, (n) => ['input', 'select', 'textarea'].includes(n.type)).length, 70);
+  down.handlers['models.list'] = backend.handlers['models.list'];
+  clickButton(down.harness, '刷新模型目录', { exact: true });
+  await down.harness.flush();
+  tree = down.harness.getTree();
+  assert.equal(findAll(tree, (n) => hasClass(n, 'tluo-mem-model-manual')).length, 0);
+  assert.equal(findAll(tree, (n) => hasClass(n, 'tluo-mem-model-select')).length, 10);
+  assert.equal(findAll(tree, (n) => ['input', 'select', 'textarea'].includes(n.type)).length, 60);
+});
+
 await ta('设置面板风险确认与只读降级：打开自动整理/回退提示额外风险，不支持编辑时全部禁用', async () => {
   // Risk gates on a fixture with s2AutoTriggers off.
   const backend = createBackendHarness();
@@ -1190,7 +1328,7 @@ await ta('设置面板风险确认与只读降级：打开自动整理/回退提
   assert.match(nodeText(tree), /运行配置（当前只读）/);
   assert.match(nodeText(tree), /宿主未提供 configEditor 或插件配置入口/);
   const roControls = findAll(tree, (n) => ['input', 'select', 'textarea'].includes(n.type));
-  assert.equal(roControls.length, 52);
+  assert.equal(roControls.length, 60);
   assert.ok(roControls.every((c) => c.props.disabled === true), 'all controls disabled in read-only mode');
   assert.equal(hasButton(roBackend.harness, '保存并重启插件'), false, 'no save button in read-only mode');
   assert.match(nodeText(tree), /常驻块预算/);
