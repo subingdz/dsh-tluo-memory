@@ -3,7 +3,7 @@
 给 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的分层记忆插件。
 需求文档与技术架构文档**不在本代码仓内**，独立归档于 `D:\agent\memory\tluo-memory-docs`（v1.0 初版，2026-12-18）：`requirements.md` 与 `architecture.md`。开发期工程笔记也一并迁至该目录的 `archive/`。
 
-> **开源协议**：当前暂未添加开源协议，保留所有权利（All rights reserved）。后续由项目 owner 选定协议后再补 LICENSE 并更新 `package.json`。
+> **开源协议**：MIT License，版权署名 `subingdz`（Copyright (c) 2026 subingdz）。完整条款见 [LICENSE](LICENSE)。
 
 > 状态：S1 + S2 + ⑤ 召回 v3 + ⑥ 使用与反馈 v1 + ⑦ 加强 v1 + ⑧ 遗忘 v1 + 设置面板（已落地；核心链路已于 2026-12-17～18 真机验证，面板真机目视与 idle/timer 自动触发待确认）。会话侧三个实时入口（①②③）、审核（通过/拒绝）、对话 agent 的记忆工具、
 > 主流程整理 agent（三个触发入口 + 十五个工具）、六类存量检查已通；
