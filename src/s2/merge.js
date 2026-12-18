@@ -175,7 +175,7 @@ export function buildMergeUser(group) {
   ].join('\n')
 }
 
-/** 合并/拆分用的路由（与审查同一套回退，槽位独立）。 */
+/** 合并/拆分用的路由：与 idle 共用模型配置及回退链，不设独立槽位。 */
 export function resolveMergeRoute(ctx, config) {
   return resolveAuxRoute(ctx, config, 's2.merge')
 }

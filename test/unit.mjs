@@ -11,12 +11,13 @@ import { normalizeAudit } from '../src/audit.js'
 import { normalizeVerify } from '../src/verify.js'
 import { Store, OWNER_PROTECTED_FIELDS, protectedOwnerFields } from '../src/store.js'
 import { makeSingleton } from '../src/s2/queue.js'
-import { completeJson, describeFailure, resolveAuxRoute, resolveLowestEffort, resolveRoute, resolveSlotRoute, MODEL_ROUTE_SLOTS } from '../src/llm.js'
+import { completeJson, describeFailure, resolveAuxRoute, resolveLowestEffort, resolveRoute, resolveSlotRoute, MODEL_ROUTE_SLOTS, MODEL_ROUTE_ALIASES } from '../src/llm.js'
 import { memorySchema, candidateSchema, TABLES, runSchema, LIMITS, DOMAIN_VERSION, DOMAIN_COMPATIBLE, PIN_SCOPES } from '../src/schema.js'
 import { checkTidyPlan, needsTidy, runTidy } from '../src/s2/tidy.js'
 import { domainSpec } from '../src/domain.js'
 import { collectWorkspaces } from '../src/s2/sources.js'
 import { runScan, detectBacklog } from '../src/s2/scan.js'
+import { resolveMergeRoute } from '../src/s2/merge.js'
 import { buildS2ToolSpecs, buildRecallToolSpecs } from '../src/s2/tools.js'
 import { createState } from '../src/s2/task.js'
 import { ROLES } from '../src/s2/roles.js'
@@ -920,38 +921,58 @@ await ta('resolveAuxRoute 三层回退：配置覆写 → agentDefaultModel → 
   )
 })
 
-await ta('模型路由：每个调用槽位独立选择，全局成对兜底，半截配置不生效', async () => {
-  assert.equal(MODEL_ROUTE_SLOTS.length, 9)
-  assert.equal(new Set(MODEL_ROUTE_SLOTS.map((s) => s.id)).size, 9)
+await ta('模型路由：只给三个常驻角色配置，S1/merge 共用 idle、scan/tidy 共用 timer，半截配置不生效', async () => {
+  assert.equal(MODEL_ROUTE_SLOTS.length, 3)
+  assert.equal(new Set(MODEL_ROUTE_SLOTS.map((s) => s.id)).size, 3)
   assert.deepEqual(MODEL_ROUTE_SLOTS.map((s) => s.id), [
-    's1.detect', 's1.audit', 's1.verify',
-    's2.idle', 's2.backlog', 's2.timer', 's2.scan', 's2.merge', 's2.tidy',
+    's2.idle', 's2.backlog', 's2.timer',
   ])
+  assert.deepEqual(MODEL_ROUTE_ALIASES, {
+    's1.detect': 's2.idle', 's1.audit': 's2.idle', 's1.verify': 's2.idle',
+    's2.scan': 's2.timer', 's2.merge': 's2.idle', 's2.tidy': 's2.timer',
+  })
   const cfg = {
     llmProvider: 'global-p', llmModel: 'global-m',
-    s1AuditProvider: 'audit-p', s1AuditModel: 'audit-m',
-    s2TidyProvider: 'tidy-p', s2TidyModel: 'tidy-m',
-    s2ScanProvider: 'only-provider', s2ScanModel: '',
+    s2IdleProvider: 'idle-p', s2IdleModel: 'idle-m',
+    s2TimerProvider: 'timer-p', s2TimerModel: 'timer-m',
+    s2BacklogProvider: 'only-provider', s2BacklogModel: '',
   }
-  // 显式槽位优先于全局；未单独配置的槽位继承全局成对覆写。
-  assert.deepEqual(resolveSlotRoute(cfg, 's1.audit'), { provider: 'audit-p', model: 'audit-m' })
-  assert.deepEqual(resolveSlotRoute(cfg, 's2.tidy'), { provider: 'tidy-p', model: 'tidy-m' })
-  assert.equal(resolveSlotRoute(cfg, 's2.scan'), null, '半截槽位不能生效')
+  const idle = { provider: 'idle-p', model: 'idle-m' }
+  const timer = { provider: 'timer-p', model: 'timer-m' }
+  const global = { provider: 'global-p', model: 'global-m' }
+  // 角色显式配置优先于全局；辅助调用经别名共用所属角色配置，不再有独立键。
+  assert.deepEqual(resolveSlotRoute(cfg, 's2.idle'), idle)
+  assert.deepEqual(resolveSlotRoute(cfg, 's2.timer'), timer)
+  assert.equal(resolveSlotRoute(cfg, 's2.backlog'), null, '半截角色槽位不能生效')
+  for (const slot of ['s1.detect', 's1.audit', 's1.verify', 's2.merge']) {
+    assert.deepEqual(resolveSlotRoute(cfg, slot), idle, `${slot} 应共用 idle 配置`)
+    assert.deepEqual(resolveAuxRoute({}, cfg, slot), idle, `${slot} 运行时也共用 idle 配置`)
+  }
+  for (const slot of ['s2.scan', 's2.tidy']) {
+    assert.deepEqual(resolveSlotRoute(cfg, slot), timer, `${slot} 应共用 timer 配置`)
+    assert.deepEqual(resolveAuxRoute({}, cfg, slot), timer, `${slot} 运行时也共用 timer 配置`)
+  }
   assert.equal(resolveSlotRoute(cfg, 'unknown'), null)
   const ctx = {
     get: () => ({ currentSelection: () => ({ provider: 'def', model: 'def-m' }) }),
     agents: { list: () => [] },
   }
-  assert.deepEqual(resolveAuxRoute(ctx, cfg, 's2.scan'), { provider: 'global-p', model: 'global-m' }, '半截槽位应回退到全局')
-  assert.deepEqual(resolveAuxRoute(ctx, cfg, 's2.merge'), { provider: 'global-p', model: 'global-m' })
+  assert.deepEqual(resolveMergeRoute(ctx, cfg), idle, 'merge 默认走 idle 的配置')
+  assert.deepEqual(resolveAuxRoute(ctx, cfg, 's2.backlog'), global, '半截角色槽位应回退到全局')
+  const onlyGlobal = { llmProvider: 'global-p', llmModel: 'global-m' }
+  assert.deepEqual(resolveAuxRoute(ctx, onlyGlobal, 's2.scan'), global, '未配置 timer 时 scan 跟随全局')
+  assert.deepEqual(resolveAuxRoute(ctx, onlyGlobal, 's2.merge'), global, '未配置 idle 时 merge 跟随全局')
+  assert.deepEqual(resolveAuxRoute(ctx, onlyGlobal, 's1.audit'), global, '未配置 idle 时 S1 跟随全局')
   assert.deepEqual(resolveAuxRoute(ctx, { llmProvider: 'only-p', llmModel: '' }, 's1.detect'), { provider: 'def', model: 'def-m' }, '半截全局不能遮蔽默认')
-  // S1 同步路由：槽位 → 全局成对 → 当前会话 → agent.options。
+  // S1 同步路由：所属 idle 配置 → 全局成对 → 当前会话 → agent.options。
   const agent = {
     session: { requestHeader: () => ({ config: { provider: 'sess', model: 'sess-m' } }) },
     options: { provider: 'agent', model: 'agent-m' },
   }
-  assert.deepEqual(resolveRoute(agent, cfg, 's1.audit'), { provider: 'audit-p', model: 'audit-m' })
-  assert.deepEqual(resolveRoute(agent, cfg, 's1.verify'), { provider: 'global-p', model: 'global-m' })
+  for (const slot of ['s1.detect', 's1.audit', 's1.verify']) {
+    assert.deepEqual(resolveRoute(agent, cfg, slot), idle, `${slot} 应使用 idle 的显式模型`)
+  }
+  assert.deepEqual(resolveRoute(agent, onlyGlobal, 's1.verify'), global)
   assert.deepEqual(resolveRoute(agent, {}, 's1.verify'), { provider: 'sess', model: 'sess-m' })
   assert.deepEqual(resolveRoute({ options: { provider: 'agent', model: 'agent-m' } }, {}, 's1.verify'), { provider: 'agent', model: 'agent-m' })
 })
@@ -3769,11 +3790,11 @@ await ta('UI 路由注册：只注入 webServer，随后取 connection；卸载�
   assert.equal(bridgeAuthRejection({}, { admit: () => { throw new Error('x') } }), 503)
 })
 
-await ta('运行配置元数据：70 个键、8 组、类型、默认值与 src/config.js 逐项对齐', async () => {
+await ta('运行配置元数据：58 个键、8 组、类型、默认值与 src/config.js 逐项对齐', async () => {
   const src = readFileSync(new URL('../src/config.js', import.meta.url), 'utf8')
   const declared = [...src.matchAll(/^\s{2}([a-zA-Z]\w*): Schema\.(boolean|number|string)\(\)\.default\((.+?)\),\s*$/gm)]
   assert.equal(declared.length, CONFIG_FIELDS.length, '元数据与 schema 的配置项数量必须一致')
-  assert.equal(CONFIG_FIELDS.length, 70)
+  assert.equal(CONFIG_FIELDS.length, 58)
   assert.equal(CONFIG_GROUPS.length, 8)
   assert.ok(CONFIG_GROUPS.some((g) => g.id === 'models'), '应有模型路由分组')
   assert.ok(CONFIG_GROUPS.some((g) => g.id === 'ui'), '应有面板入口分组')
@@ -3814,13 +3835,13 @@ await ta('运行配置元数据：70 个键、8 组、类型、默认值与 src/
   assert.equal(configField('uiSidebarEntry').group, 'ui')
   assert.equal(configField('uiSettingsEntry').group, 'ui')
   assert.equal(configField('nope'), null)
-  // 模型路由：9 个调用槽位 + 1 个全局兜底，每个可见选择器配一个隐藏 Model 键。
+  // 模型路由：3 个常驻角色 + 1 个全局兜底，每个可见选择器配一个隐藏 Model 键。
   const modelFields = CONFIG_FIELDS.filter((f) => f.group === 'models')
-  assert.equal(modelFields.length, 20)
+  assert.equal(modelFields.length, 8)
   const pickers = modelFields.filter((f) => f.control === 'model')
-  assert.equal(pickers.length, 10)
+  assert.equal(pickers.length, 4)
   assert.deepEqual(pickers.map((f) => f.modelSlot), ['global', ...MODEL_ROUTE_SLOTS.map((s) => s.id)])
-  assert.equal(new Set(pickers.map((f) => f.modelKey)).size, 10)
+  assert.equal(new Set(pickers.map((f) => f.modelKey)).size, 4)
   for (const p of pickers) {
     const m = byKey.get(p.modelKey)
     assert.ok(m, `缺少隐藏 Model 键 ${p.modelKey}`)
@@ -3842,7 +3863,11 @@ await ta('运行配置元数据：70 个键、8 组、类型、默认值与 src/
   assert.equal(snap.uiSidebarEntry, true)
   assert.equal(snap.uiSettingsEntry, false)
   assert.equal(snap.llmProvider, '')
-  assert.equal(snap.s2MergeProvider, '')
+  assert.equal(snap.s2IdleProvider, '')
+  for (const legacy of ['s1DetectProvider', 's1AuditProvider', 's1VerifyProvider', 's2ScanProvider', 's2MergeProvider', 's2TidyProvider']) {
+    assert.equal(Object.hasOwn(snap, legacy), false, `辅助调用不应再有独立配置 ${legacy}`)
+    assert.equal(byKey.has(legacy), false)
+  }
   assert.equal(Object.hasOwn(snap, 'unknownKey'), false)
 })
 
@@ -3859,13 +3884,13 @@ await ta('配置补丁校验：拒绝未知键/只读总开关/类型越界，�
   r = validateConfigPatch({ llmProvider: 'p', llmModel: 'm' }, current)
   assert.equal(r.ok, true)
   assert.deepEqual(r.patch, { llmProvider: 'p', llmModel: 'm' })
-  r = validateConfigPatch({ s1AuditProvider: 'ap', s1AuditModel: 'am' }, current)
+  r = validateConfigPatch({ s2IdleProvider: 'ap', s2IdleModel: 'am' }, current)
   assert.equal(r.ok, true)
-  assert.deepEqual(r.patch, { s1AuditProvider: 'ap', s1AuditModel: 'am' })
+  assert.deepEqual(r.patch, { s2IdleProvider: 'ap', s2IdleModel: 'am' })
   for (const bad of [
     [{ llmProvider: 'p' }, /全局辅助模型（默认兜底）：Provider 与 Model 必须同时选择/],
     [{ llmModel: 'm' }, /全局辅助模型（默认兜底）：Provider 与 Model 必须同时选择/],
-    [{ s2TidyModel: 'm' }, /S2 元数据整理（tidy）：Provider 与 Model 必须同时选择/],
+    [{ s2TimerModel: 'm' }, /timer · 全库治理：Provider 与 Model 必须同时选择/],
     [{ llmProvider: '   ', llmModel: 'm' }, /Provider 与 Model 必须同时选择/],
   ]) {
     r = validateConfigPatch(bad[0], current)
@@ -3954,7 +3979,7 @@ await ta('设置面板配置：dashboard 暴露全部字段，config.save 经 co
   let bridge = build()
   const dash = await bridge.handlers.dashboard()
   assert.equal(dash.version, DOMAIN_VERSION)
-  assert.equal(dash.configFields.length, 70)
+  assert.equal(dash.configFields.length, 58)
   assert.deepEqual(dash.configGroups, CONFIG_GROUPS)
   assert.equal(dash.configEditable, true)
   assert.equal(dash.config.mode, 'default')
@@ -3987,7 +4012,7 @@ await ta('设置面板配置：dashboard 暴露全部字段，config.save 经 co
   assert.deepEqual(r, { status: 'unchanged', changed: [] })
   assert.equal(editCalls, 1, '没有真实变化时不触碰宿主配置')
   // 所有被面板拒绝的补丁都不能触达 configEditor。
-  for (const patch of [{ enabled: false }, { s2IdleDelayMs: '300000' }, { s2MaxSessionsPerRun: 2.5 }, { mode: 'turbo' }, { nope: 1 }, { s2TidyProvider: 'only-provider' }, {}]) {
+  for (const patch of [{ enabled: false }, { s2IdleDelayMs: '300000' }, { s2MaxSessionsPerRun: 2.5 }, { mode: 'turbo' }, { nope: 1 }, { s2TimerProvider: 'only-provider' }, { s2TidyProvider: 'only-provider' }, {}]) {
     await assert.rejects(() => bridge.handlers['config.save']({ patch }))
   }
   assert.equal(editCalls, 1)
@@ -4013,7 +4038,7 @@ await ta('设置面板配置：dashboard 暴露全部字段，config.save 经 co
   let d = await bridge.handlers.dashboard()
   assert.equal(d.configEditable, false)
   assert.match(d.configEditReason, /configEditor/)
-  assert.equal(d.configFields.length, 70)
+  assert.equal(d.configFields.length, 58)
   await assert.rejects(() => bridge.handlers['config.save']({ patch: { mode: 'eco' } }), /configEditor/)
   // 没有 entry 或 entry 不在可编辑列表 → 只读 + 明确原因。
   bridge = build({ configEntry: null })

@@ -34,7 +34,7 @@ Tluo Memory 会从日常对话里提炼候选记忆，复核后才收下；之�
 
 3. 启用后打开「长期记忆」面板。它默认出现在左侧栏；也可以从 **插件管理 → 已安装 → dsh-tluo-memory → 包含的组件 → tluo-memory** 进入（这个兜底入口始终保留）。
 
-面板里有 8 个页签：总览、人工记忆、置顶、合并申请、反馈观察、整理运行、遗忘清理、运行配置。你可以在「人工记忆」里写下希望它一直记住的事，在「运行配置」里为每个需要模型的环节选择 DSH 已配置的模型。
+面板里有 8 个页签：总览、人工记忆、置顶、合并申请、反馈观察、整理运行、遗忘清理、运行配置。你可以在「人工记忆」里写下希望它一直记住的事，在「运行配置」里为全局辅助调用和三个整理角色选择 DSH 已配置的模型。
 
 > 自动整理默认关闭，不会在空闲时自行调用模型。手动整理和自动整理都会真实调用模型，开启前请留意用量与费用。
 
@@ -65,27 +65,21 @@ Tluo Memory 会从日常对话里提炼候选记忆，复核后才收下；之�
 - 设置面板有三个入口：左侧栏「长期记忆」（`uiSidebarEntry`，默认开）、DSH 设置页「长期记忆」（`uiSettingsEntry`，默认关）、插件详情页行配置入口（始终保留的兜底）。入口状态由宿主桥 `ui.entryState` 提供，客户端约每 4 秒同步一次；页面隐藏时暂停轮询，桥失败时保留上次状态。
 - 保存配置由宿主校验并重启本插件；浏览器侧入口显隐会自动同步，无需刷新。如果手动修改了 `client.js`，需要确认客户端热重载/刷新；Host 侧 schema 变化必须重启 DSH 才完全生效。
 
-### 配置模型路由（70 键 / 8 组）
+### 配置模型路由（58 键 / 8 组）
 
-- 配置元数据在 `src/config-meta.js`，实际 schema 在 `src/config.js`。当前共 70 个键、8 个分组，其中 60 个在面板可见、10 个是模型 Model 隐藏键（由同一选择器成对写入）。分组计数：`general` 3、`models` 10、`s1` 9、`s2-trigger` 9、`s2-agent` 13、`recall` 8、`governance` 6、`ui` 2。
-- 面板的「模型路由（DSH 模型目录）」组有 10 个选择器：1 个全局兜底（`llmProvider`/`llmModel`）加 9 个独立调用位置。每个位置仍存为扁平的两个字符串键 `<prefix>Provider` / `<prefix>Model`，所以配置可手工编辑，也保持宿主 schema 兼容。
+- 配置元数据在 `src/config-meta.js`，实际 schema 在 `src/config.js`。当前共 58 个键、8 个分组，其中 54 个在面板可见、4 个是模型 Model 隐藏键（由同一选择器成对写入）。分组计数：`general` 3、`models` 8、`s1` 9、`s2-trigger` 9、`s2-agent` 13、`recall` 8、`governance` 6、`ui` 2。
+- 面板的「模型路由（DSH 模型目录）」组有 4 个选择器：1 个全局兜底（`llmProvider`/`llmModel`）加 3 个常驻整理角色。每个位置存为扁平的两个字符串键 `<prefix>Provider` / `<prefix>Model`，所以配置可手工编辑，也保持宿主 schema 兼容。S1 与辅助子步骤不单独暴露配置，而是通过 `MODEL_ROUTE_ALIASES` 跟随所属角色，避免用户要为十来个调用点逐一选模型。
 
-| 调用位置 | Provider / Model 键 | 作用 |
+| 配置位置 | Provider / Model 键 | 覆盖的辅助调用 |
 |---|---|---|
-| 全局辅助模型（默认兜底） | `llmProvider` / `llmModel` | 所有未单独配置的 S1/S2 辅助调用优先使用；留空时各位置走默认路由 |
-| ② 候选抽取 | `s1DetectProvider` / `s1DetectModel` | S1 `detect`：每轮提炼候选记忆 |
-| ③ 候选审核 | `s1AuditProvider` / `s1AuditModel` | S1 `audit`：审核候选 |
-| ① 复核 | `s1VerifyProvider` / `s1VerifyModel` | S1 `verify`：复核已有记忆 |
-| S2 常驻角色 idle | `s2IdleProvider` / `s2IdleModel` | 会话级整理 |
-| S2 常驻角色 backlog | `s2BacklogProvider` / `s2BacklogModel` | 工作区级治理 |
-| S2 常驻角色 timer | `s2TimerProvider` / `s2TimerModel` | 全库治理 |
-| S2 存量审查 | `s2ScanProvider` / `s2ScanModel` | 扫描存量问题（冲突、过时、冗余等） |
-| S2 合并 / 拆分 | `s2MergeProvider` / `s2MergeModel` | 合并与拆分决策 |
-| S2 元数据整理 | `s2TidyProvider` / `s2TidyModel` | 标签、摘要等元数据整理 |
+| 全局辅助模型（默认兜底） | `llmProvider` / `llmModel` | 所有未配置角色覆盖的 S1/S2 辅助调用；留空时走该调用的默认路由 |
+| S2 常驻角色 idle | `s2IdleProvider` / `s2IdleModel` | idle 会话整理；S1 的 detect/audit/verify 与预留的 merge 也跟随这一组 |
+| S2 常驻角色 backlog | `s2BacklogProvider` / `s2BacklogModel` | backlog 工作区治理角色自身 |
+| S2 常驻角色 timer | `s2TimerProvider` / `s2TimerModel` | timer 全库治理角色；其 scan 存量审查与 tidy 元数据整理跟随这一组 |
 
 - 目录来源：宿主桥 `models.list` 调用 `ctx.llm.listProviders()` 与 `ctx.llm.listModels(provider)`，只展示当前 DSH 已注册 provider 实际返回的模型；不硬编码厂商或模型名。单个 provider 拉取失败时只标记该 provider，不影响其他 provider；全部失败或宿主桥不可用时，面板提示读取失败并自动切换为手动输入，恢复后可点「刷新模型目录」。
 - 选择与写入：面板把 Provider 与 Model 作为一个下拉选择器提交，同时成对写入两个键；选择「跟随默认」会同时清空两键。目录里没有的自定义值仍显示当前值，可切到手动输入并填写任意 Provider/Model；手动模式要求两者同时填写或同时留空，否则拦截保存。目录中的 provider 按宿主顺序分组展示。
-- 运行时解析顺序（`src/llm.js`）：某个位置的槽位键成对存在时优先使用槽位；否则使用全局 `llmProvider`/`llmModel`（成对时）；否则 S1 取当前会话 `session.requestHeader().config` → `agent.options`（逐字段回退），S2 取 DSH 默认模型 `ctx.agentDefaultModel.currentSelection()` → 任意活会话配置。只写单个键不构成路由，会回退到下一级。辅助调用通过 `ctx.llm.stream({ ..., purpose: 'tluo-memory' })` 发出，不改变主对话模型。
+- 运行时解析顺序（`src/llm.js`）：先看调用位置所属角色的槽位（辅助位置经别名找到 `idle`/`timer`）；槽位键成对存在时优先使用。否则使用全局 `llmProvider`/`llmModel`（成对时）。否则 S1 取当前会话 `session.requestHeader().config` → `agent.options`（逐字段回退），S2 取 DSH 默认模型 `ctx.agentDefaultModel.currentSelection()` → 任意活会话配置。只写单个键不构成路由，会回退到下一级。辅助调用通过 `ctx.llm.stream({ ..., purpose: 'tluo-memory' })` 发出，不改变主对话模型。
 - 向量模型：DSH 的 `ctx.llm` 目录只提供对话/流式模型，没有 embedding 模型 API；本插件当前不使用向量模型或向量检索，因此面板不提供向量模型选择器，`models.list` 明确返回 `embedding: { available: false, reason: ... }`。记忆召回基于文本、标签、分层与程序打分，不是语义向量检索。不要为它新增一个名为 embedding 的假选择器。
 - 模型目录只在面板打开/刷新或宿主重启后重新读取；DSH 新增 provider 后，点「刷新模型目录」或重新打开面板即可看到。选择器的改动不会立即调用模型，保存配置后才随插件重启生效。
 
@@ -94,7 +88,7 @@ Tluo Memory 会从日常对话里提炼候选记忆，复核后才收下；之�
 | 分组 | 可见项 | 内容 |
 |---|---|---|
 | 总开关与模式 | 3 | `enabled`（面板只读，需从插件管理关闭）、`mode`（eco/default/enhance）、`preferLowestReasoning`（辅助调用压到最低推理档） |
-| 模型路由 | 10 | 上述 10 个选择器（另有 10 个隐藏 Model 键） |
+| 模型路由 | 4 | 上述 4 个选择器（另有 4 个隐藏 Model 键） |
 | S1 | 9 | 提取、审核、复核的开关与调用预算 |
 | S2 自动触发 | 9 | `s2Enabled`、`s2AutoTriggers` 与 idle/backlog/timer 节奏；自动触发默认关 |
 | S2 常驻角色与预算 | 13 | idle/backlog/timer 三个角色的输出、超时、材料、批次上限 |
@@ -135,8 +129,8 @@ node test/e2e.mjs        # S1 离线端到端冒烟（需 Node >= 24 的 zstd）
 
 ### 维护者注意事项
 
-- 改配置键时同步 `src/config.js`（schema/默认值）与 `src/config-meta.js`（面板元数据/分组），并更新单测中的键数、可见项与默认值对齐断言；再检查 README 的 70 键/8 组说明。
-- 改模型路由时同时检查 `src/llm.js` 的槽位表、`src/hooks.js` 的 S1 路由、`src/s2/{scan,merge,tidy,scheduler}.js` 的 S2 路由以及 `test/ui-client.mjs` 的模型选择交互测试。不要让全局路由意外影响主对话模型。
+- 改配置键时同步 `src/config.js`（schema/默认值）与 `src/config-meta.js`（面板元数据/分组），并更新单测中的键数、可见项与默认值对齐断言；再检查 README 的 58 键/8 组说明。
+- 改模型路由时同时检查 `src/llm.js` 的槽位表与 `MODEL_ROUTE_ALIASES`、`src/hooks.js` 的 S1 路由、`src/s2/{scan,merge,tidy,scheduler}.js` 的 S2 路由以及 `test/ui-client.mjs` 的模型选择交互测试。不要让全局路由意外影响主对话模型。
 - 入口开关、滚动样式、配置元数据都有 ui-client 回归断言；面板改动需保持 `client.js` 无构建、可直接被 `__ModuleLoader__` 加载。
 - 发布前请确认 git 工作区干净、未跟踪的本地探测脚本不被误提交，并核对 LICENSE 与 package.json 的 MIT 声明。
 <!-- AI-AGENT-GUIDE:END -->

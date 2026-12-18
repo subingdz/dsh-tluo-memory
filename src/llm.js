@@ -7,23 +7,32 @@
  */
 
 /**
- * 每个会调用模型的位置对应一对 Provider/Model 配置键。
- * 面板据此用 DSH 的模型目录渲染选择器；运行时按同一份清单解析路由，避免两处漂移。
+ * 只给三个常驻整理角色各配一对 Provider/Model 配置键。
+ * 面板据此用 DSH 的模型目录渲染三个选择器；运行时按同一份清单解析路由，避免两处漂移。
+ * 其他辅助调用不单独暴露配置，统一由 MODEL_ROUTE_ALIASES 跟随所属角色。
  * `id` 只在这里和调用点使用，不写进配置文件。
  */
 export const MODEL_ROUTE_SLOTS = [
-  { id: 's1.detect', providerKey: 's1DetectProvider', modelKey: 's1DetectModel', label: '② 候选抽取' },
-  { id: 's1.audit', providerKey: 's1AuditProvider', modelKey: 's1AuditModel', label: '③ 候选审核' },
-  { id: 's1.verify', providerKey: 's1VerifyProvider', modelKey: 's1VerifyModel', label: '① 复核' },
-  { id: 's2.idle', providerKey: 's2IdleProvider', modelKey: 's2IdleModel', label: 'S2 常驻角色 · idle（会话整理）' },
-  { id: 's2.backlog', providerKey: 's2BacklogProvider', modelKey: 's2BacklogModel', label: 'S2 常驻角色 · backlog（工作区治理）' },
-  { id: 's2.timer', providerKey: 's2TimerProvider', modelKey: 's2TimerModel', label: 'S2 常驻角色 · timer（全库治理）' },
-  { id: 's2.scan', providerKey: 's2ScanProvider', modelKey: 's2ScanModel', label: 'S2 存量审查（scan）' },
-  { id: 's2.merge', providerKey: 's2MergeProvider', modelKey: 's2MergeModel', label: 'S2 合并 / 拆分（merge）' },
-  { id: 's2.tidy', providerKey: 's2TidyProvider', modelKey: 's2TidyModel', label: 'S2 元数据整理（tidy）' },
+  { id: 's2.idle', providerKey: 's2IdleProvider', modelKey: 's2IdleModel', label: 'idle · 会话整理', consumers: 'S1 的 detect/audit/verify 与 merge' },
+  { id: 's2.backlog', providerKey: 's2BacklogProvider', modelKey: 's2BacklogModel', label: 'backlog · 工作区治理', consumers: '仅 backlog 角色自身' },
+  { id: 's2.timer', providerKey: 's2TimerProvider', modelKey: 's2TimerModel', label: 'timer · 全库治理', consumers: 'timer 角色的 scan 与 tidy 辅助调用' },
 ]
 
 const MODEL_ROUTE_SLOT_BY_ID = new Map(MODEL_ROUTE_SLOTS.map((slot) => [slot.id, slot]))
+
+/**
+ * 辅助调用位置 → 所属常驻角色。辅助调用沿用角色的模型配置，不另设槽位：
+ * S1 在会话中做实时判断，跟随 idle；scan/tidy 是 timer 的前置体检与收尾，
+ * 跟随 timer；merge 是未接线的预留能力，默认跟随 idle。
+ */
+export const MODEL_ROUTE_ALIASES = Object.freeze({
+  's1.detect': 's2.idle',
+  's1.audit': 's2.idle',
+  's1.verify': 's2.idle',
+  's2.scan': 's2.timer',
+  's2.merge': 's2.idle',
+  's2.tidy': 's2.timer',
+})
 
 /** 只有 Provider 和 Model 都填了才算有效覆写；半截配置回退默认路由，不把请求发到半空地址。 */
 function pairRoute(provider, model) {
@@ -32,16 +41,16 @@ function pairRoute(provider, model) {
   return p && m ? { provider: p, model: m } : null
 }
 
-/** 取某个调用位置的显式覆写；未配置或只填了一边时返回 null。 */
+/** 取某个调用位置所属角色的显式覆写；辅助调用经别名共享角色配置，未配置或只填一边时返回 null。 */
 export function resolveSlotRoute(config, slotId) {
-  const slot = MODEL_ROUTE_SLOT_BY_ID.get(slotId)
+  const slot = MODEL_ROUTE_SLOT_BY_ID.get(MODEL_ROUTE_ALIASES[slotId] || slotId)
   if (!slot) return null
   return pairRoute(config?.[slot.providerKey], config?.[slot.modelKey])
 }
 
 /**
- * S1 会话侧的路由：位置覆写 → 全局辅助模型覆写 → 当前会话 requestHeader → agent.options。
- * 显式配置优先于会话模型；留空才沿用当前会话。这样每个 ②/③/① 可以独立选模型。
+ * S1 会话侧的路由：所属角色（固定 idle）配置 → 全局辅助模型覆写 → 当前会话 requestHeader → agent.options。
+ * 显式配置优先于会话模型；留空才沿用当前会话。S1 的 ②/③/① 不单独选模型。
  */
 export function resolveRoute(agent, config, slotId) {
   const slot = resolveSlotRoute(config, slotId)
@@ -63,7 +72,7 @@ export function resolveRoute(agent, config, slotId) {
 
 /**
  * S2 旁挂调用与常驻角色的路由，依次回退：
- *   1) 当前调用位置的显式覆写（scan / merge / tidy / idle / backlog / timer）；
+ *   1) 所属角色的显式覆写（idle / backlog / timer；scan/tidy 跟随 timer，merge 跟随 idle）；
  *   2) 全局辅助模型覆写（config.llmProvider + config.llmModel）；
  *   3) `agentDefaultModel` 的当前选择（宿主设置里的默认模型）；
  *   4) 任意活会话的 requestHeader 里的 config —— 兜底。

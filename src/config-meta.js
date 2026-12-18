@@ -21,7 +21,7 @@ import { MODEL_ROUTE_SLOTS } from './llm.js'
 
 export const CONFIG_GROUPS = [
   { id: 'general', label: '总开关与模式', hint: '插件总开关与三档整理模式。' },
-  { id: 'models', label: '模型路由（DSH 模型目录）', hint: '每个会调用模型的位置都可单独选择 Provider 与 Model；留空跟随默认。目录来自当前 DSH 已注册的模型通道；本插件不使用向量模型。' },
+  { id: 'models', label: '模型路由（DSH 模型目录）', hint: '只为三个常驻角色（idle / backlog / timer）选择 Provider 与 Model；S1 与 merge 跟随 idle，scan 与 tidy 跟随 timer，不另设开关。留空跟随全局兜底或默认。目录来自当前 DSH 已注册的模型通道；本插件不使用向量模型。' },
   { id: 's1', label: 'S1：实时捕获、审核与复核', hint: '每轮对话的 ② 候选抽取、③ 审核、① 复核。' },
   { id: 's2-trigger', label: 'S2：自动整理与触发节奏', hint: '自动整理的开关、扫描频率与防抖；关闭自动触发不影响手动运行。' },
   { id: 's2-agent', label: 'S2：常驻角色与本次运行预算', hint: '三个角色（idle / backlog / timer）的单轮输出、超时、阅读材料与批次上限。' },
@@ -252,7 +252,8 @@ export const CONFIG_FIELDS = [
 ]
 
 /**
- * 模型路由选择器：一个可见的 Provider 字段承载完整选择，隐藏的 Model 字段由它同步写入。
+ * 模型路由选择器：只有三个常驻角色各一个，辅助调用不再有独立配置。
+ * 一个可见的 Provider 字段承载完整选择，隐藏的 Model 字段由它同步写入。
  * 面板把两项当作一个下拉框提交；宿主 schema 仍保留两个普通字符串键，配置文件保持扁平、可手工编辑。
  */
 const MODEL_ROUTE_CHOICES = [
@@ -263,7 +264,7 @@ const MODEL_ROUTE_CHOICES = [
   },
   ...MODEL_ROUTE_SLOTS.map((slot) => ({
     ...slot,
-    description: `${slot.label} 单独使用的模型。留空跟随全局辅助模型或该位置的默认路由；只影响这一处调用，不改变主对话模型。`,
+    description: `${slot.label} 使用的模型；${slot.consumers}共用这一配置，不单独设置模型。留空跟随全局辅助模型或该角色的默认路由；不改变主对话模型。`,
   })),
 ]
 

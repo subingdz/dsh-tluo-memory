@@ -947,7 +947,7 @@ window.__ModuleLoader__.load({
         },
         g.id === 'models' ? h('div', { className: 'tluo-mem-model-note' },
           h('div', { className: 'tluo-mem-row' },
-            h('span', { className: 'tluo-mem-small' }, '模型目录来自 DSH 当前已注册的 Provider；每个位置可单独选择，留空跟随默认。' + ((catalog && catalog.embedding && catalog.embedding.reason) || 'DSH llm 目录只提供对话模型；本插件当前不使用向量模型或向量检索。')),
+            h('span', { className: 'tluo-mem-small' }, '模型目录来自 DSH 当前已注册的 Provider；只为 idle / backlog / timer 三个常驻角色分别选择，S1 与 merge 跟随 idle，scan 与 tidy 跟随 timer，留空跟随默认。' + ((catalog && catalog.embedding && catalog.embedding.reason) || 'DSH llm 目录只提供对话模型；本插件当前不使用向量模型或向量检索。')),
             h(Btn, { size: 'sm', onClick: () => setCatalogTick((n) => n + 1), disabled: catalogLoading }, catalogLoading ? '读取中…' : '刷新模型目录')),
           catalogStatus ? h('div', { className: 'tluo-mem-meta-line' }, catalogStatus) : null) : null,
         h('div', { className: 'tluo-mem-config-list' }, g.fields.map((f) => {
@@ -1072,7 +1072,7 @@ window.__ModuleLoader__.load({
         editable
           ? h('div', { className: 'tluo-mem-banner tluo-mem-banner-info' },
             h('strong', null, '运行配置（可编辑）· 共 ' + visibleFields.length + ' 项，' + ((data.configGroups && data.configGroups.length) || 8) + ' 组统一管理'),
-            h('span', null, '这里覆盖三档模式（经济 / 默认 / 增强）、模型路由（每个 S1/S2 调用位置可单独选择 DSH 模型目录里的 Provider 与 Model，留空跟随默认）、S1 审核与复核、S2 自动整理节奏与角色预算、召回常驻层与任务线预算、维护与每日遗忘、面板入口等全部配置。本插件目前不使用向量模型或向量检索。保存通过宿主 configEditor 写入并重启插件；面板先按元数据校验边界，宿主还会按真实 schema 再校验一次，失败时保留旧值并显示原因。'))
+            h('span', null, '这里覆盖三档模式（经济 / 默认 / 增强）、模型路由（三个常驻角色可选择 DSH 模型目录里的 Provider 与 Model；S1 与 merge 跟随 idle，scan 与 tidy 跟随 timer，留空跟随默认）、S1 审核与复核、S2 自动整理节奏与角色预算、召回常驻层与任务线预算、维护与每日遗忘、面板入口等全部配置。本插件目前不使用向量模型或向量检索。保存通过宿主 configEditor 写入并重启插件；面板先按元数据校验边界，宿主还会按真实 schema 再校验一次，失败时保留旧值并显示原因。'))
           : h('div', { className: 'tluo-mem-banner tluo-mem-banner-warn' },
             h('strong', null, '运行配置（当前只读）'),
             h('span', null, data.configEditReason || '宿主未提供可用的配置编辑能力；请通过 DSH 插件配置或 profile 修改。')),
