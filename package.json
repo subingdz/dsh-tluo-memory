@@ -1,9 +1,27 @@
 {
   "name": "dsh-tluo-memory",
   "version": "0.1.0",
-  "description": "Tluo Memory: layered agent memory for DeepSeek Harness with candidate-first write judging, audited promotion, and workspace-level consolidation.",
+  "description": "Tluo Memory: layered long-term memory for DeepSeek Harness, with automatic capture, cross-session consolidation, tiered recall, and owner-controlled memory.",
   "type": "module",
   "license": "MIT",
+  "author": "subingdz",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/subingdz/dsh-tluo-memory.git"
+  },
+  "homepage": "https://github.com/subingdz/dsh-tluo-memory#readme",
+  "bugs": {
+    "url": "https://github.com/subingdz/dsh-tluo-memory/issues"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "agent-memory",
+    "long-term-memory",
+    "memory",
+    "cordis"
+  ],
   "main": "src/index.js",
   "exports": {
     ".": "./src/index.js",
