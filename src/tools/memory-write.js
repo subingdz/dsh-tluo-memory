@@ -27,7 +27,8 @@ export function memoryWriteToolSpec({ store }) {
       '\n- action=stale：判定已有记忆已过时（还成立，但情况变了，比如版本升级）。' +
       '\n- action=review：把已有记忆标成"待复核"，交给后续整理去核。' +
       '\n- action=settle：复核结清，摘掉"待复核"，可顺带调置信度。' +
-      '\n不要写临时过程，不要写能从代码里直接读到的东西。维护类动作都要传 memoryId。',
+      '\n不要写临时过程，不要写能从代码里直接读到的东西。维护类动作都要传 memoryId。' +
+      '\nowner 人工记忆（origin=owner）受保护：任何 agent 都不能改它的正文、摘要、关键词、归属，也不能合并或拆分；只能打分、举旗、复核/结清或标记派生状态。与系统记忆需要合并时留给未来设置面板由 owner 编辑或批准。',
     parameters: {
       action: {
         type: 'string',

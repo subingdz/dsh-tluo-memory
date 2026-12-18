@@ -10,9 +10,35 @@
  */
 import { fingerprintOf, shortId } from '../util/fingerprint.js'
 import { collectTurns, buildClean, clampMaterial } from '../util/session-material.js'
-import { readSessionEvents } from './sources.js'
+import { readSessionEvents, normalizePath } from './sources.js'
+import { scoreMemories } from './score.js'
+import { isTaskSessionId } from './mid.js'
+import { createMergeProposalApi } from '../merge-proposals.js'
 
 const DOMAIN_ENUM = ['owner', 'project', 'task']
+
+/** 反馈埋点只记主对话会话：整理 agent 的任务会话、子代理、无会话一律不记。 */
+function feedbackSessionId(exec) {
+  const session = exec?.agent?.session
+  const id = session?.id
+  if (!id || isTaskSessionId(id)) return ''
+  if (session?.header?.origin === 'subagent' || Number(session?.header?.delegationDepth) > 0) return ''
+  return id
+}
+
+async function recordSignal(store, exec, memoryIds, kind) {
+  const ids = (Array.isArray(memoryIds) ? memoryIds : [memoryIds]).filter(Boolean).map(String)
+  if (!ids.length) return
+  const sessionId = feedbackSessionId(exec)
+  if (!sessionId) return
+  for (const memoryId of ids) {
+    try {
+      await store.recordFeedbackEvent?.({ sessionId, memoryId, kind, source: 'program' })
+    } catch {
+      /* 使用事实落表失败不影响检索/点名本身 */
+    }
+  }
+}
 
 function dom(v) {
   return DOMAIN_ENUM.includes(v) ? v : 'project'
@@ -35,10 +61,24 @@ export function digest(m) {
   }
 }
 
-export function buildS2ToolSpecs({ store, state, ctx }) {
-  /** 本次运行内累计的改动数，memory_report 汇报用。 */
-  const bump = () => {
+export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
+  /**
+   * 本次运行内累计的改动数，memory_report 汇报用。
+   *
+   * 顺带结清挂在被改动记忆名下的审查结论：`runScan` 只诊断不改库，
+   * agent 改了哪条，就说明那条的旧账处理过了。没被碰过的结论保持 open，
+   * 下一轮整理还会出现在提示词里——旧账不会被悄悄丢掉。
+   * 加 `runScan` 之前这个函数只加计数，现在多了一件事，所以改成 async。
+   */
+  const bump = async (memoryIds) => {
     state.changes++
+    if (memoryIds?.length && typeof store.settleFindingsFor === 'function') {
+      try {
+        await store.settleFindingsFor(memoryIds)
+      } catch {
+        /* 结清失败不影响改动本身 */
+      }
+    }
   }
 
   return [
@@ -51,7 +91,17 @@ export function buildS2ToolSpecs({ store, state, ctx }) {
         query: { type: 'string', required: true, description: '关键词，用空格分隔多个词' },
         domain: { type: 'string', description: '可选，限定领域', enum: DOMAIN_ENUM },
         domainKey: { type: 'string', description: '可选，限定领域键（工作区路径或会话 id）' },
-        limit: { type: 'number', description: '可选，最多返回几条，缺省 20' },
+        limit: { type: 'number', description: '可选，最多返回几条，缺省 10，上限 50' },
+        contentMax: { type: 'number', description: '可选，每条正文最多返回多少字符，缺省 400' },
+        domains: {
+          type: 'array',
+          description: '可选，一次限定多个领域（数组优先于 domain）',
+          items: { type: 'string', enum: DOMAIN_ENUM },
+        },
+        includeArchived: {
+          type: 'boolean',
+          description: '可选，是否连已存档（归属工作区已关闭）的记忆一起搜。缺省 false',
+        },
       },
       output: {
         schema: {
@@ -59,6 +109,25 @@ export function buildS2ToolSpecs({ store, state, ctx }) {
           additionalProperties: false,
           properties: {
             total: { type: 'number', description: '命中的总数' },
+            hits: {
+              type: 'array',
+              description: '结构化命中：id / 摘要 / 分数 / 归属',
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  id: { type: 'string' },
+                  snippet: { type: 'string' },
+                  score: { type: 'number' },
+                  matched: { type: 'number' },
+                  domain: { type: 'string' },
+                  domainKey: { type: 'string' },
+                  confidence: { type: 'number' },
+                  validity: { type: 'string' },
+                  archived: { type: 'boolean' },
+                },
+              },
+            },
             lines: {
               type: 'array',
               description: '命中的记忆摘要行',
@@ -92,26 +161,42 @@ export function buildS2ToolSpecs({ store, state, ctx }) {
             },
           ],
       },
-      async execute(args) {
+      async execute(args, exec) {
         const q = String(args?.query || '').trim()
         if (!q) throw new Error('query is required: pass keywords to search for')
-        const terms = q.toLowerCase().split(/\s+/).filter(Boolean)
-        const limit = Math.max(1, Math.min(100, Number(args?.limit) || 20))
-        const hits = []
+        const limit = Math.max(1, Math.min(50, Number(args?.limit) || 10))
+        const contentMax = Math.max(80, Math.min(2000, Number(args?.contentMax) || 400))
+        const domains = Array.isArray(args?.domains) && args.domains.length
+          ? args.domains
+          : args?.domain
+            ? [args.domain]
+            : null
+        const picked = []
         for (const [id, m] of store.memories.entries()) {
           if (m.mergedInto) continue
-          if (args?.domain && m.domain !== args.domain) continue
+          // 存档 = 归属工作区已关闭。默认不召回；显式 includeArchived 才给。
+          if (m.archivedAt && !args?.includeArchived) continue
+          if (domains && !domains.includes(m.domain)) continue
           if (args?.domainKey && m.domainKey !== args.domainKey) continue
-          const hay = (m.content + ' ' + m.summary).toLowerCase()
-          let score = 0
-          for (const t of terms) if (hay.includes(t)) score++
-          if (score === 0) continue
-          hits.push({ score, m: { id, ...m } })
+          picked.push([id, m])
         }
-        hits.sort((a, b) => b.score - a.score || b.m.confidence - a.m.confidence)
+        const scored = scoreMemories(picked, { query: q, contentMax })
+        const top = scored.slice(0, limit)
+        await recordSignal(store, exec, top.map((s) => s.id), 'read')
         return {
-          total: hits.length,
-          lines: hits.slice(0, limit).map((h) => ({ id: h.m.id, line: lineOf(h.m) })),
+          total: scored.length,
+          hits: top.map((s) => ({
+            id: s.id,
+            snippet: s.snippet,
+            score: s.score,
+            matched: s.matched,
+            domain: s.memory.domain,
+            domainKey: s.memory.domainKey,
+            confidence: Number(s.memory.confidence) || 0,
+            validity: s.memory.validity,
+            archived: !!s.memory.archivedAt,
+          })),
+          lines: top.map((s) => ({ id: s.id, line: lineOf(s.memory) + ' · score ' + s.score })),
         }
       },
     },
@@ -133,9 +218,10 @@ export function buildS2ToolSpecs({ store, state, ctx }) {
         },
         render: (_a, v) => [{ type: 'text', text: v.text }],
       },
-      async execute(args) {
+      async execute(args, exec) {
         const m = store.getMemory(String(args?.memoryId || ''))
         if (!m) return { found: false, text: '（没找到这条记忆）' }
+        await recordSignal(store, exec, m.id, 'read')
         return { found: true, text: formatFull(m) }
       },
     },
@@ -202,7 +288,7 @@ export function buildS2ToolSpecs({ store, state, ctx }) {
         content: { type: 'string', required: true, description: '一条能独立看懂的事实/决定/约定，不要照抄对话原文' },
         summary: { type: 'string', description: '一行标题，60 字以内' },
         domain: { type: 'string', description: 'owner / project / task，缺省 project', enum: DOMAIN_ENUM },
-        domainKey: { type: 'string', description: 'project 填工作区绝对路径；task 填会话 id；owner 留空' },
+        domainKey: { type: 'string', description: 'project 填工作区绝对路径；task 填会话 id（本次只有一个会话时可省略并自动用它）；owner 留空' },
         confidence: { type: 'number', description: '0–1，缺省 0.6' },
       },
       output: {
@@ -220,9 +306,13 @@ export function buildS2ToolSpecs({ store, state, ctx }) {
         const content = String(args?.content || '').trim()
         if (!content) throw new Error('content is required')
         const domain = dom(args?.domain)
+        const domainKey = resolveKey(domain, args?.domainKey, state.cwd, state?.sessionIds)
+        if (domain === 'task' && !domainKey) {
+          throw new Error('domain=task needs domainKey (a session id); could not infer it in this run')
+        }
         const rec = await store.createMemory({
           domain,
-          domainKey: resolveKey(domain, args?.domainKey, state.cwd),
+          domainKey,
           content,
           summary: args?.summary || content.slice(0, 40),
           confidence: typeof args?.confidence === 'number' ? args.confidence : 0.6,
@@ -231,7 +321,7 @@ export function buildS2ToolSpecs({ store, state, ctx }) {
           provenance: { sessionId: state.taskSessionId, seqStart: 0, seqEnd: 0 },
           sessionId: state.taskSessionId,
         })
-        bump()
+        await bump([rec.id])
         return { id: rec.id, status: 'created' }
       },
     },
@@ -239,8 +329,8 @@ export function buildS2ToolSpecs({ store, state, ctx }) {
     {
       name: 'memory_update',
       description:
-        '改一条已有记忆：正文、摘要、领域、置信度、有效性。' +
-        '\n只改确实错的部分，没提到的字段保持原样。',
+        '改一条已有记忆：正文、摘要、领域、置信度、显著性、档位（有效性用 memory_forget / memory_confirm）。' +
+        '\n只改确实错的部分，没提到的字段保持原样。owner 人工记忆（origin=owner）的原正文、摘要、领域、关键词只能由 owner 改，整理 agent 只能改显著性/档位/置信度等派生字段。',
       parameters: {
         memoryId: { type: 'string', required: true, description: '记忆 id' },
         content: { type: 'string', description: '新的完整正文；不传则不改' },
@@ -248,6 +338,20 @@ export function buildS2ToolSpecs({ store, state, ctx }) {
         domain: { type: 'string', description: '新领域', enum: DOMAIN_ENUM },
         domainKey: { type: 'string', description: '新的领域键' },
         confidence: { type: 'number', description: '新置信度 0–1' },
+        salience: {
+          type: 'number',
+          description:
+            '新的显著性 0–1：这条有多值得进常驻块。整理时按"跨会话复用价值"给值，拿不准就保持原样。' +
+            '\n每轮最多改 20 条（超了会被拒绝，留到下一轮）。',
+        },
+        salienceNote: { type: 'string', description: '给显著性的一句话理由' },
+        recall: {
+          type: 'string',
+          description:
+            '注入档位：active = 进常驻块 A / passive = 进任务线记忆 B 的索引（热条目给全文）/ unlisted = 默认只可通过 memory_search 或 memory_use 拉到 B。' +
+            '\n默认 unlisted；只有真正的全局约定才给 active。',
+          enum: ['active', 'passive', 'unlisted'],
+        },
       },
       output: {
         schema: {
@@ -262,17 +366,70 @@ export function buildS2ToolSpecs({ store, state, ctx }) {
         const cur = store.getMemory(id)
         if (!cur) throw new Error('memory not found: ' + id)
         const patch = {}
+        const scoringPatch = {}
         if (typeof args?.content === 'string' && args.content.trim()) {
-          patch.content = args.content.trim()
-          patch.fingerprint = fingerprintOf(patch.content)
+          const content = args.content.trim()
+          if (content !== cur.content) {
+            patch.content = content
+            patch.fingerprint = fingerprintOf(content)
+          }
         }
-        if (typeof args?.summary === 'string' && args.summary.trim()) patch.summary = args.summary.trim()
-        if (typeof args?.domain === 'string') patch.domain = dom(args.domain)
-        if (typeof args?.domainKey === 'string') patch.domainKey = args.domainKey
-        if (typeof args?.confidence === 'number') patch.confidence = Math.max(0, Math.min(1, args.confidence))
-        if (Object.keys(patch).length === 0) return { id, status: 'unchanged' }
-        await store.patchMemory(id, patch)
-        bump()
+        if (typeof args?.summary === 'string' && args.summary.trim()) {
+          const summary = args.summary.trim()
+          if (summary !== cur.summary) patch.summary = summary
+        }
+        if (typeof args?.domain === 'string') {
+          const domain = dom(args.domain)
+          if (domain !== cur.domain) patch.domain = domain
+        }
+        if (typeof args?.domainKey === 'string' && args.domainKey !== (cur.domainKey ?? '')) {
+          patch.domainKey = args.domainKey
+        }
+        if (typeof args?.confidence === 'number') {
+          const confidence = Math.max(0, Math.min(1, args.confidence))
+          if (confidence !== cur.confidence) patch.confidence = confidence
+        }
+        // 显著性 / 档位：模板值由整理 agent 写，但要限速——大面积漂移会让常驻块每轮变化。
+        // 只有真正改到存盘记录的值才占名额；no-op 与版本冲突都不算一次写入。
+        if (args?.salience !== undefined || args?.salienceNote !== undefined || args?.recall !== undefined) {
+          if (typeof args?.salience === 'number') {
+            const salience = Math.max(0, Math.min(1, args.salience))
+            if (salience !== (cur.salience ?? 0.5)) scoringPatch.salience = salience
+          }
+          if (typeof args?.salienceNote === 'string') {
+            const salienceNote = args.salienceNote.trim().slice(0, 200) || null
+            if (salienceNote !== (cur.salienceNote ?? null)) scoringPatch.salienceNote = salienceNote
+          }
+          if (args?.recall !== undefined) {
+            if (!['active', 'passive', 'unlisted'].includes(args.recall)) {
+              throw new Error('recall must be one of active|passive|unlisted')
+            }
+            if (args.recall !== (cur.recall ?? 'unlisted')) scoringPatch.recall = args.recall
+          }
+        }
+        const scoringRequested = Object.keys(scoringPatch).length > 0
+        if (Object.keys(patch).length === 0 && !scoringRequested) return { id, status: 'unchanged' }
+        let used = 0
+        if (scoringRequested) {
+          const cap = Math.max(0, Number(config.s2SalienceMaxWritesPerRun ?? 20))
+          used = Number(state?.salienceWrites) || 0
+          if (used >= cap) {
+            throw new Error(
+              `salience/recall writes exhausted for this run (cap ${cap}); leave the rest to the next round`,
+            )
+          }
+          Object.assign(patch, scoringPatch)
+        }
+        // 带版本写入：读完之后若被别的角色改过，不覆盖，改为标「被质疑」。
+        const r = await store.applyMemoryPatch(id, patch, {
+          expectVersion: cur.version,
+          by: 's2-update',
+          note: '本条在我读完之后被另一条流程改过，保留后写入的内容并标为被质疑',
+        })
+        if (r.status === 'missing') throw new Error('memory not found: ' + id)
+        if (r.status === 'conflicted') return { id, status: 'conflicted' }
+        if (scoringRequested) state.salienceWrites = used + 1
+        await bump([id])
         return { id, status: 'updated' }
       },
     },
@@ -281,12 +438,14 @@ export function buildS2ToolSpecs({ store, state, ctx }) {
       name: 'memory_merge',
       description:
         '把几条同域记忆并入一条。keep 是要保留的那条，merge 是并进去的其余 id。' +
-        '\n合并后置信度取被合并各条的最低值；任何一条被举旗，合并后仍被举旗。',
+        '\n合并后置信度取被合并各条的最低值；任何一条被举旗，合并后仍被举旗。' +
+        '\n涉及 owner 人工记忆（origin=owner）的合并不会直接执行：无论人工条是 keep 还是被并入，本工具只提交一条合并申请并返回 owner-approval-required，由 owner 在设置面板查看双方原文、编辑后批准或拒绝。批准前人工原文和其他记忆都不变。',
       parameters: {
         keep: { type: 'string', required: true, description: '保留哪条记忆的 id' },
         merge: { type: 'array', required: true, description: '并进它的其余记忆 id', items: { type: 'string' } },
         content: { type: 'string', required: true, description: '合并后的完整正文' },
         summary: { type: 'string', description: '合并后的一行摘要' },
+        reason: { type: 'string', description: '可选的合并理由，会显示在给 owner 的审批申请里' },
       },
       output: {
         schema: {
@@ -295,9 +454,19 @@ export function buildS2ToolSpecs({ store, state, ctx }) {
           properties: {
             keepId: { type: 'string' },
             merged: { type: 'array', items: { type: 'string' } },
+            status: { type: 'string', enum: ['merged', 'owner-approval-required'] },
+            proposalId: { type: 'string' },
           },
         },
-        render: (_a, v) => [{ type: 'text', text: `已合并 ${v.merged.length + 1} 条到 ${v.keepId}` }],
+        render: (_a, v) => [
+          {
+            type: 'text',
+            text:
+              v.status === 'owner-approval-required'
+                ? `涉及 owner 人工记忆，未合并；已提交合并申请 ${v.proposalId}，等待 owner 在设置面板批准或拒绝`
+                : `已合并 ${v.merged.length + 1} 条到 ${v.keepId}`,
+          },
+        ],
       },
       async execute(args) {
         const keepId = String(args?.keep || '')
@@ -319,6 +488,25 @@ export function buildS2ToolSpecs({ store, state, ctx }) {
           floor = Math.min(floor, v.confidence)
           anyQuestioned = anyQuestioned || !!v.questioned
         }
+        const victimIds = [...new Set(mergeIds)].filter((id) => id !== keepId && store.getMemory(id))
+        const ownerInvolved =
+          keep.origin === 'owner' || victimIds.some((id) => store.getMemory(id)?.origin === 'owner')
+        if (ownerInvolved) {
+          if (!store.mergeproposals) {
+            throw new Error('owner manual memory cannot be merged by agents; a settings-panel merge proposal table is unavailable')
+          }
+          const proposals = createMergeProposalApi({ store })
+          const proposal = await proposals.request({
+            keepId,
+            mergeIds: victimIds,
+            content,
+            summary: args?.summary,
+            reason: String(args?.reason || '整理流程认为这些记忆应合并').slice(0, 300),
+            requestedBy: 's2-merge',
+          })
+          // 没有改任何记忆：不计入 changes、不结清 findings；等 owner 决定。
+          return { keepId, merged: [], status: 'owner-approval-required', proposalId: proposal.id }
+        }
         const r = await store.mergeMemories({
           keepId,
           mergeIds,
@@ -329,14 +517,17 @@ export function buildS2ToolSpecs({ store, state, ctx }) {
         if (anyQuestioned) {
           await store.questionMemory(keepId, { by: 's2-merge', note: '合并进来的条目原本被举旗' })
         }
-        bump()
-        return r
+        // 被合并掉的那些条目也挂在同一个结论上，一起结清。
+        await bump([keepId, ...mergeIds])
+        return { ...r, status: 'merged' }
       },
     },
 
     {
       name: 'memory_split',
-      description: '把一条装了几件不相干事情的记忆拆开。拆出的每条必须自身完整可行动。',
+      description:
+        '把一条装了几件不相干事情的记忆拆开。拆出的每条必须自身完整可行动。' +
+        '\nowner 人工记忆（origin=owner）不能被整理 agent 拆分；需留给未来设置面板由 owner 编辑或批准。',
       parameters: {
         memoryId: { type: 'string', required: true, description: '要拆的记忆 id' },
         parts: {
@@ -382,7 +573,7 @@ export function buildS2ToolSpecs({ store, state, ctx }) {
           sessionId: state.taskSessionId,
         })
         if (!r) throw new Error('memory not found: ' + sourceId)
-        bump()
+        await bump([sourceId, ...(r.created || [])])
         return r
       },
     },
@@ -408,7 +599,7 @@ export function buildS2ToolSpecs({ store, state, ctx }) {
         const id = String(args?.memoryId || '')
         const hit = await store.questionMemory(id, { by: 's2', note: String(args?.note || '').slice(0, 200) || null })
         if (!hit) throw new Error('memory not found: ' + id)
-        bump()
+        await bump([id])
         return { id, status: 'questioned' }
       },
     },
@@ -437,7 +628,7 @@ export function buildS2ToolSpecs({ store, state, ctx }) {
           note: String(args?.reason || '').slice(0, 200) || null,
         })
         if (!hit) throw new Error('memory not found: ' + id)
-        bump()
+        await bump([id])
         return { id, status: 'invalid' }
       },
     },
@@ -475,8 +666,102 @@ export function buildS2ToolSpecs({ store, state, ctx }) {
             questionedAt: null,
           })
         }
-        bump()
+        await bump([id])
         return { id, status: 'confirmed' }
+      },
+    },
+
+    {
+      name: 'memory_dismiss',
+      description:
+        '判掉一条审查结论：复核后确定它不成立，或它说的问题已经不存在。' +
+        '\n和"改了记忆"不是一回事——改过记忆的结论由系统自动结清（applied），只有**不需要任何改动**的结论才用这个工具判掉（dismissed）。' +
+        '\n必须写理由：判掉之后，同一类型、同一组记忆的结论不会再被报出来，理由要够后来的人复核你这个判断。',
+      parameters: {
+        ids: {
+          type: 'array',
+          items: { type: 'string' },
+          required: true,
+          description:
+            '结论 id 列表（提示里每条结论开头的 `f-…`）；也可以直接给记忆 id，' +
+            '工具会把它涉及的结论一并判掉（可一次判多条）',
+        },
+        reason: {
+          type: 'string',
+          required: true,
+          description: '为什么判它不成立（必填；不能只写"误报"）',
+        },
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: { dismissed: { type: 'number' } },
+        },
+        render: (_a, v) => [{ type: 'text', text: `已判掉 ${v.dismissed} 条审查结论` }],
+      },
+      async execute(args) {
+        const ids = Array.isArray(args?.ids) ? args.ids.map(String).filter(Boolean) : []
+        if (ids.length === 0) throw new Error('ids is required')
+        const n = await store.dismissFindingsByRefs(ids, { by: 's2', note: args?.reason })
+        return { dismissed: n }
+      },
+    },
+
+    {
+      name: 'memory_close_candidate',
+      description:
+        '把候选标记为已处理。**每条候选都要关**，否则下一轮它还会出现在积压清单里被重读一遍。' +
+        '\naccepted = 内容已写进记忆库；rejected = 不值得记；skipped = 信息不足，留待下次。' +
+        '\n这是记账，不是判断——判断已经在你写不写记忆时做完了。',
+      parameters: {
+        ids: {
+          type: 'array',
+          items: { type: 'string' },
+          required: true,
+          description: '候选 id 列表（可一次关多条）',
+        },
+        action: {
+          type: 'string',
+          required: true,
+          enum: ['accepted', 'rejected', 'skipped'],
+          description: '处理结论',
+        },
+        note: { type: 'string', description: '可选：一句话理由' },
+        memoryId: { type: 'string', description: '可选：accepted 时对应的记忆 id' },
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: { closed: { type: 'number' }, stage: { type: 'string' } },
+        },
+        render: (_a, v) => [{ type: 'text', text: `已关 ${v.closed} 条候选（${v.stage}）` }],
+      },
+      async execute(args) {
+        const ids = (Array.isArray(args?.ids) ? args.ids : [args?.id])
+          .map((x) => String(x || '').trim())
+          .filter(Boolean)
+        if (!ids.length) throw new Error('ids 不能为空')
+        const action = ['accepted', 'rejected', 'skipped'].includes(args?.action) ? args.action : 'skipped'
+        const stage = action === 'accepted' ? 'audited' : action
+        const note = String(args?.note || '').trim().slice(0, 300)
+        const memoryId = args?.memoryId ? String(args.memoryId) : null
+        let closed = 0
+        for (const id of ids) {
+          const cur = store.candidates.get(id)
+          if (!cur) continue
+          await store.patchCandidate(id, {
+            stage,
+            auditResult: note || stage,
+            auditedAt: Date.now(),
+            auditBy: 's2:' + (state.role || '?'),
+            memoryId: memoryId || cur.memoryId || null,
+          })
+          closed++
+        }
+        state.closed = Number(state.closed || 0) + closed
+        return { closed, stage }
       },
     },
 
@@ -506,7 +791,231 @@ export function buildS2ToolSpecs({ store, state, ctx }) {
         return { recorded: true, changes: state.changes }
       },
     },
+
+    {
+      name: 'memory_b_plan',
+      description:
+        '写「本会话的 B 名单」（慢判断）——只作用于本次 idle 整理的那个会话，整份替换上一次 idle 写的名单（主模型用 memory_use 自己点的条目不受影响）。' +
+        '\n每条给出记忆 id、score（0–1，越接近 1 越该在接下来几轮把全文放进 B 正文）和一句 reason。' +
+        '\n哪些值得进：接下来几轮会反复用到、光看摘要不够、需要细节的——当前目标与约束、技术路线取舍、验收口径、未决问题、用户定的临时规矩。' +
+        '\n已经标了 passive 档的记忆会自动进索引，不必在这里重复点名；把 items 传空数组表示清空本会话名单。',
+      parameters: {
+        items: {
+          type: 'array',
+          required: true,
+          description: '本会话的名单（整份替换）',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              memoryId: { type: 'string', description: '记忆 id' },
+              score: { type: 'number', description: '0–1，越接近 1 越该给全文' },
+              reason: { type: 'string', description: '可选：一句话理由' },
+              turns: { type: 'number', description: '可选：这笔热度维持几个用户回合（1–20，默认取配置）' },
+            },
+          },
+        },
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            sessionId: { type: 'string' },
+            count: { type: 'number' },
+            skipped: { type: 'array', items: { type: 'string' } },
+          },
+        },
+        render: (_a, v) => [{ type: 'text', text: `已记下本会话的 B 名单：${v.count} 条（跳过 ${v.skipped.length} 条）` }],
+      },
+      async execute(args) {
+        const sessionId = String(state.sessionIds?.[0] || '').trim()
+        if (!sessionId) throw new Error('memory_b_plan only works in an idle run with a target session')
+        const raw = Array.isArray(args?.items) ? args.items : null
+        if (!raw) throw new Error('items[] is required (empty array clears the plan)')
+        const cap = Math.max(0, Number(config.s2PlanMaxEntries ?? 20))
+        if (raw.length > cap) throw new Error(`too many items (${raw.length}); cap ${cap} per idle run`)
+        const defaultTurns = Math.max(1, Number(config.s2PlanTtlTurns ?? 10))
+        const now = Date.now()
+        const byId = new Map()
+        const skipped = []
+        for (const it of raw) {
+          const id = String(it?.memoryId || '').trim()
+          if (!id) continue
+          const m = store.memories.get(id)
+          const alive =
+            m &&
+            !m.mergedInto &&
+            !m.archivedAt &&
+            m.validity !== 'invalid' &&
+            m.validity !== 'stale' &&
+            m.recall !== 'active'
+          if (!alive) {
+            skipped.push(id)
+            continue
+          }
+          const turnsRaw = Number(it?.turns)
+          const ttlTurns = Number.isFinite(turnsRaw) && turnsRaw > 0 ? Math.min(20, Math.round(turnsRaw)) : defaultTurns
+          const score = Math.max(0, Math.min(1, Number(it?.score) || 0))
+          byId.set(id, {
+            id,
+            score,
+            reason: it?.reason ? String(it.reason).trim().slice(0, 200) || null : null,
+            source: 'idle',
+            ttlTurns,
+            createdAt: now,
+          })
+        }
+        const items = [...byId.values()]
+        await store.replaceBPlan(sessionId, 'idle', items)
+        return { sessionId, count: items.length, skipped }
+      },
+    },
+
+    {
+      name: 'memory_feedback',
+      description:
+        '⑥ 使用与反馈（只在 idle 整理时可用）：看完「本会话使用事实」与最近对话后，对本会话里被曝光/检索命中/点名过的记忆逐条判「这一次有没有帮上忙」，记录判定与依据。' +
+        '\nscore 为 0–1 连续分（大=有大用，小=有些助力）：1 关键 / 0.7 帮上忙 / 0.5 有些助力 / 0.3 没帮上忙 / 0 反作用。' +
+        '\n**判断不了也要调**，只是不传 score（会记为「判断不了」，不是 0 分）。每条本轮最多判一次；只写反馈事实，本工具不改 salience / confidence / validity / 档位。' +
+        '\n写下的 0–1 分会在每次整理收尾被 ⑦ 强化程序按规则折算成 salience 的正/负向调整，并可能自动举旗或自动晋升 unlisted→passive；不需要你另去改分。',
+      parameters: {
+        memoryId: { type: 'string', required: true, description: '记忆 id（本会话使用事实里列出的）' },
+        score: { type: 'number', description: '可选：0–1 有用性连续分；不传=判断不了（仍记录）' },
+        note: { type: 'string', description: '可选：判定依据（引用了哪句/帮在了哪一步）；判断不了也写明原因' },
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            memoryId: { type: 'string' },
+            recorded: { type: 'boolean' },
+            unknown: { type: 'boolean' },
+            score: { type: 'number' },
+          },
+        },
+        render: (_a, v) => [
+          {
+            type: 'text',
+            text: `已记录反馈：${v.memoryId} → ${v.unknown ? '判断不了' : 'score ' + v.score}`,
+          },
+        ],
+      },
+      async execute(args) {
+        const sessionId = String(state.sessionIds?.[0] || '').trim()
+        if (!sessionId) throw new Error('memory_feedback only works in an idle run with a target session')
+        const id = String(args?.memoryId || '').trim()
+        if (!id) throw new Error('memoryId is required')
+        const m = store.memories.get(id)
+        if (!m) throw new Error('memory not found: ' + id)
+        if (m.mergedInto) throw new Error(`memory ${id} was merged into ${m.mergedInto}`)
+        if (m.archivedAt) throw new Error(`memory ${id} is archived`)
+        if (m.validity === 'invalid' || m.validity === 'stale') throw new Error(`memory ${id} is ${m.validity}`)
+        let score = null
+        if (args?.score !== undefined && args?.score !== null) {
+          const n = Number(args.score)
+          if (!Number.isFinite(n) || n < 0 || n > 1) {
+            throw new Error('score must be a number 0–1 (omit it when you cannot tell)')
+          }
+          score = n
+        }
+        const note = args?.note ? String(args.note).trim().slice(0, 300) || null : null
+        const rec = await store.recordFeedbackEvent({
+          sessionId,
+          memoryId: id,
+          kind: 'judged',
+          source: 'idle',
+          score,
+          note,
+        })
+        if (!rec) throw new Error('feedback table is unavailable')
+        return { memoryId: id, recorded: true, unknown: score === null, score: score === null ? 0 : score }
+      },
+    },
+
   ]
+}
+
+/**
+ * 主对话快选工具 memory_use：把一条记忆点名进本会话的 B 名单（默认维持 3 个用户回合）。
+ * 只注册在主对话全局；S2 角色不拿它。
+ */
+export function buildMemoryUseSpec({ store, config = {} }) {
+  return {
+    name: 'memory_use',
+    description:
+      '把一条记忆点名加入本会话的 B 名单（快选）：接下来几个用户回合里它会以全文出现在「任务线记忆」的正文中，到期自动退回索引。' +
+      '\n当你在对话中发现某条记忆接下来会反复用到、需要记住细节时调用。memory_search 只给摘要，memory_get 看全文，memory_use 让它留在眼前。',
+    parameters: {
+      memoryId: { type: 'string', required: true, description: '记忆 id' },
+      score: { type: 'number', description: '可选：0–1 热度，默认 1' },
+      reason: { type: 'string', description: '可选：为什么接下来几轮要用它' },
+      turns: { type: 'number', description: '可选：维持几个用户回合（1–20，默认取配置）' },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          memoryId: { type: 'string' },
+          turns: { type: 'number' },
+          summary: { type: 'string' },
+        },
+      },
+      render: (_a, v) => [
+        {
+          type: 'text',
+          text: `已把 ${v.memoryId} 加入本会话的 B 名单：接下来 ${v.turns} 个用户回合以全文呈现。${v.summary ? '（' + v.summary + '）' : ''}`,
+        },
+      ],
+    },
+    async execute(args, exec) {
+      const session = exec?.agent?.session
+      const sessionId = session?.id
+      if (!sessionId) throw new Error('memory_use needs an active session')
+      const id = String(args?.memoryId || '').trim()
+      if (!id) throw new Error('memoryId is required')
+      const m = store.memories.get(id)
+      if (!m) throw new Error('memory not found: ' + id)
+      if (m.mergedInto) throw new Error(`memory ${id} was merged into ${m.mergedInto}`)
+      if (m.archivedAt) throw new Error(`memory ${id} is archived`)
+      if (m.validity === 'invalid' || m.validity === 'stale') throw new Error(`memory ${id} is ${m.validity}`)
+      const cwd = normalizePath(session?.header?.cwd || '')
+      const inScope =
+        m.domain === 'owner' ||
+        (m.domain === 'project' && cwd !== '' && normalizePath(m.domainKey) === cwd) ||
+        (m.domain === 'task' && String(m.domainKey) === sessionId)
+      if (!inScope) throw new Error(`memory ${id} is outside this session's B scope (${m.domain}:${m.domainKey})`)
+      const rawTurns = Number(args?.turns)
+      const ttlTurns =
+        Number.isFinite(rawTurns) && rawTurns > 0
+          ? Math.min(20, Math.round(rawTurns))
+          : Math.max(1, Number(config.s2ModelPickTtlTurns ?? 3))
+      const rawScore = Number(args?.score)
+      const score = Number.isFinite(rawScore) ? Math.max(0, Math.min(1, rawScore)) : 1
+      await store.upsertBPlanItem(sessionId, {
+        id,
+        score,
+        reason: args?.reason ? String(args.reason).trim().slice(0, 200) || null : null,
+        source: 'model',
+        ttlTurns,
+        createdAt: Date.now(),
+      })
+      await recordSignal(store, exec, id, 'picked')
+      return { memoryId: id, turns: ttlTurns, summary: String(m.summary || '').slice(0, 80) }
+    },
+  }
+}
+
+/**
+ * 主对话也要用的工具：memory_search / memory_get（只读）+ memory_use（快选进 B 名单）。
+ * 插件在全局注册这几个；S2 角色仍在自己作用域注册 search/get 同一实现（就近遮蔽），
+ * 因此两边看到的行为完全一致，不需要两套代码。
+ */
+export function buildRecallToolSpecs(deps) {
+  const specs = buildS2ToolSpecs(deps).filter((spec) => spec.name === 'memory_search' || spec.name === 'memory_get')
+  return [...specs, buildMemoryUseSpec({ store: deps.store, config: deps.config })]
 }
 
 /** 召回行：标记必须在文本里，模型看到的就是这段字符串。 */
@@ -538,11 +1047,18 @@ export function formatFull(m) {
   return rows.join('\n')
 }
 
-/** domainKey 兜底：project 没给就用当前工作区，task 没给就用本次主流程的会话 id。 */
-export function resolveKey(domain, key, cwd) {
+/**
+ * domainKey 兜底：project 没给就用当前工作区；task 没给时，只有本次运行恰好带一个会话
+ * 才能用它的 id。task 是会话级记忆，绝不能拿工作区路径当 domainKey（那样永远搜不到）。
+ */
+export function resolveKey(domain, key, cwd, sessionIds = []) {
   const k = String(key || '').trim()
   if (domain === 'owner') return 'owner'
   if (k) return k
   if (domain === 'project') return String(cwd || '')
-  return String(cwd || '')
+  if (domain === 'task') {
+    const ids = Array.isArray(sessionIds) ? sessionIds.map((x) => String(x || '').trim()).filter(Boolean) : []
+    return ids.length === 1 ? ids[0] : ''
+  }
+  return ''
 }

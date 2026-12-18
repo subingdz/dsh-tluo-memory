@@ -10,12 +10,15 @@
  * 运行：ELECTRON_RUN_AS_NODE=1 "<dsh exe>" --import ./test/asar-loader.mjs test/s2-run.mjs
  */
 import assert from 'node:assert/strict'
-import { runOnce, archiveTaskSession, pickSessions, buildTaskPrompt, classifyRunEnd, makeRunner } from '../src/s2/runner.js'
+import { runOnce, makeRunner } from '../src/s2/scheduler.js'
+import { archiveTaskSession, pickSessions, classifyRunEnd } from '../src/s2/runner.js'
+import { buildTaskPrompt } from '../src/s2/task.js'
+import { ROLES } from '../src/s2/roles.js'
 import { makeQueue, makeSingleton } from '../src/s2/queue.js'
 import { newTaskSessionId, isTaskSessionId, S2_TOOLS } from '../src/s2/mid.js'
 import { checkMergePlan, checkSplitPlan, mergeCandidates } from '../src/s2/merge.js'
 import { checkTidyPlan } from '../src/s2/tidy.js'
-import { normalizeFindings, buildScanUser } from '../src/s2/scan.js'
+import { normalizeFindings, buildScanUser, runScan, saveBacklogFindings } from '../src/s2/scan.js'
 import { buildS2ToolSpecs, lineOf, resolveKey } from '../src/s2/tools.js'
 import { collectWorkspaces } from '../src/s2/sources.js'
 // 用真的 defineTool，不用 `(spec) => spec` 的假货。
@@ -42,6 +45,7 @@ const tables = {
   findings: new FakeTable(),
   runs: new FakeTable(),
   s2state: new FakeTable(),
+  mergeproposals: new FakeTable(),
 }
 const { Store } = await import('../src/store.js')
 const store = new Store(tables)
@@ -126,6 +130,32 @@ const registry = {
   archiveSession: async (id) => archived.push(id),
 }
 
+/**
+ * 假审查模型。
+ *
+ * `runScan` 走 `ctx.llm.stream()`，所以只要在 ctx 上挂一个假的 llm 就能整条链路
+ * 跑通——不需要真模型、不需要网络。payload 由测试给定：审查报什么，
+ * 这里就返回什么。`resolveModelInfo` 也提供，否则 `resolveLowestEffort`
+ * 会静默返回 undefined，推理档位那条路径就测不到。
+ */
+function installScanLlm(target, payload) {
+  const calls = []
+  target.llm = {
+    async resolveModelInfo() {
+      return { reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] } }
+    },
+    async *stream(request) {
+      calls.push(request)
+      yield { type: 'text-delta', text: typeof payload === 'function' ? payload(request) : JSON.stringify(payload) }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  }
+  return {
+    calls,
+    uninstall() { delete target.llm },
+  }
+}
+
 const fakeCtx = {
   logger: { info: () => {}, warn: (...a) => console.log('WARN', ...a) },
   get(name) {
@@ -139,8 +169,12 @@ const fakeCtx = {
     get: (id) => created.find((a) => a.id === id),
     async create(opts) {
       const agent = makeFakeAgent(opts.sessionId)
+      // 每个 agent 的注册独立记账。captured 只指向"最近一个"，否则第二次
+      // runOnce 会把工具数累加成 55，末尾的 OK 行也跟着虚报。
+      const tools = []
+      const sections = []
       const agentCtx = {
-        systemPrompt: { section: (s) => { if (!captured.sections) captured.sections = []; captured.sections.push(s) }, getSectionOrder: () => 10 },
+        systemPrompt: { section: (s) => { sections.push(s) }, getSectionOrder: () => 10 },
         tools: {
           /**
            * 与真宿主同语义（@deepseek-ai/dsh-tools 的 view()/admits()）：
@@ -166,10 +200,12 @@ const fakeCtx = {
             captured.maskedInherited = new Set(fakeCtx.inheritedTools || [])
             return () => {}
           },
-          register: (t) => { if (!captured.tools) captured.tools = []; captured.tools.push(t.name); return () => {} },
+          register: (t) => { tools.push(t.name); return () => {} },
         },
       }
-      captured = captured || {}
+      captured = {}
+      captured.tools = tools
+      captured.sections = sections
       // 留存引用：dispose 之后 created 会被清空，断言还需要的现场得先抓住。
       captured.agent = agent
       // 真宿主在 create 解析之前就跑完 setup
@@ -216,18 +252,25 @@ assert.ok(
   'runOnce must have observed the turn/end, not returned early',
 )
 assert.ok(captured.presetMounted, 'setup must mount the preset')
+const secText = (s) => (typeof s.text === 'function' ? s.text() : s.text)
 assert.equal(captured.sections.length, 2, 'setup must inject two prompt sections')
-assert.equal(captured.sections[0].name, 'tluo-memory:s2-persona')
-assert.ok(captured.sections[0].text.length > 200, 'persona text looks empty')
-assert.equal(captured.sections[1].name, 'tluo-memory:s2-scope')
-assert.ok(captured.sections[1].text.includes('/proj'), 'scope section must name the workspace')
+assert.equal(captured.sections[0].name, 'tluo-memory:persona:idle')
+assert.ok(secText(captured.sections[0]).length > 200, 'persona text looks empty')
+assert.equal(captured.sections[1].name, 'tluo-memory:scope:idle')
+assert.ok(secText(captured.sections[1]).includes('/proj'), 'scope section must name the workspace')
 // 分权语义：allow 必须为空（遮蔽全部继承工具），真正可见的是自己注册的那批。
 // 写 `allow: S2_TOOLS` 是错的——那些名字不在继承层，真宿主直接抛 unknown global tools。
 assert.deepEqual(captured.restrict.allow, [], 'restrict must mask every inherited tool with an empty allow list')
-assert.equal(captured.tools.length, S2_TOOLS.length, 'every S2 tool must actually be registered')
-for (const name of S2_TOOLS) assert.ok(captured.tools.includes(name), 'missing tool: ' + name)
+const idleTools = ROLES.find((r) => r.id === 'idle').tools
+assert.equal(captured.tools.length, idleTools.length, 'the idle role registers exactly its own tools')
+for (const name of idleTools) assert.ok(captured.tools.includes(name), 'missing tool: ' + name)
+assert.ok(!captured.tools.includes('memory_merge'), 'idle must not get merge: that is backlog/timer work')
+assert.ok(
+  captured.tools.includes('memory_close_candidate'),
+  'every role must be able to close candidates, otherwise the same backlog is re-read on the next run',
+)
 assert.equal(captured.maskedInherited.size, fakeCtx.inheritedTools.length, 'allow:[] must mask every inherited tool')
-assert.deepEqual(captured.tools.slice().sort(), S2_TOOLS.slice().sort(), 'own registrations survive the mask')
+assert.deepEqual(captured.tools.slice().sort(), idleTools.slice().sort(), 'own registrations survive the mask')
 
 // 跑完必须 dispose + 归档，否则会话列表里会留下垃圾
 assert.equal(disposed.length, 1, 'handle.dispose must be called once')
@@ -253,6 +296,7 @@ assert.deepEqual(archived, [disposed[0]], 'the task session must be archived, an
     findings: new FakeTable(),
     runs: new FakeTable(),
     s2state: new FakeTable(),
+    mergeproposals: new FakeTable(),
   }
   const stuckStore = new Store(stuckTables)
   const started = Date.now()
@@ -352,6 +396,17 @@ assert.equal(await archiveTaskSession(fakeCtx, liveId, null), false, 'a live age
     setS2State: async () => {},
     startRun: async (r) => { runs2.push(r); return r },
     finishRun: async () => {},
+    // runOnce 现在无条件读一次 open 结论（scan 是低频的，但读数不是）。
+    // 假 store 少了这些方法会当场抛，躲不过去——这正是想要的：
+    // 线上第一次跑 timer 触发时才炸，远不如这里炸。
+    allMemories: () => [],
+    openFindings: () => [],
+  autoDismissMootFindings: async () => 0,
+    candidatesOfSession: () => [],
+    pendingCandidates: () => [],
+    findEquivalentOpenFinding: () => null,
+    addFinding: async (r) => r,
+    settleFindingsFor: async () => 0,
   }
   // 这一段会真的跑一次 runOnce（假 agent），先把前面收集的 captured 存起来，
   // 免得第二次运行的工具注册把它的计数翻倍、污染上面的断言。
@@ -388,7 +443,7 @@ assert.equal(await archiveTaskSession(fakeCtx, liveId, null), false, 'a live age
     },
   }
   const sink = { lastCollectError: null }
-  const ws = collectWorkspaces(fakeList, sink)
+  const ws = await collectWorkspaces(fakeList, sink)
   const ids = ws.flatMap((w) => w.sessions.map((s) => s.sessionId))
   assert.deepEqual(ids, ['real-user-session'], 'only genuine user sessions may enter the candidate pool: ' + ids)
   assert.equal(sink.lastCollectError, null)
@@ -492,12 +547,17 @@ assert.equal(await archiveTaskSession(fakeCtx, liveId, null), false, 'a live age
 
 // ── 9) 任务 prompt 与游标 ────────────────────────────────────────────
 {
-  const prompt = buildTaskPrompt({ state: { sessionIds: ['s1', 's2'] }, config, kind: 'idle' })
+  const prompt = buildTaskPrompt({
+    role: ROLES.find((r) => r.id === 'idle'),
+    state: { role: 'idle', cwd: '/proj', sessionIds: ['s1', 's2'], pending: [], findings: [], changes: 0 },
+    config,
+    material: '（测试材料）',
+  })
   assert.ok(prompt.includes('memory_report'), 'prompt must tell the agent how to finish')
-  assert.ok(prompt.includes('s1, s2'), 'prompt must name the sessions in scope')
-  assert.ok(prompt.includes('7 天'), 'prompt must carry the backlog threshold')
+  assert.ok(prompt.includes('s1') && prompt.includes('s2'), 'prompt must name the sessions in scope')
+  assert.ok(prompt.includes('范围：单个会话'), 'idle prompt must state its scope')
 
-  const picks = pickSessions({
+  const picks = await pickSessions({
     ctx: {
       sessions: {
         list: () => [
@@ -516,7 +576,7 @@ assert.equal(await archiveTaskSession(fakeCtx, liveId, null), false, 'a live age
   assert.equal(picks.done, false)
   assert.ok(picks.nextCursor)
 
-  const second = pickSessions({
+  const second = await pickSessions({
     ctx: {
       sessions: {
         list: () => [
@@ -575,6 +635,166 @@ assert.equal(await archiveTaskSession(fakeCtx, liveId, null), false, 'a live age
   })
   assert.ok(user.includes('m1'))
   assert.ok(user.includes('review-backlog'))
+}
+
+// ── 12) 存量审查（runScan）真的接进主流程了 ───────────────────────────
+// 这一段是 m11471 那条需求的验收：审查必须**由主流程自己触发**，
+// 而不是只存在于 scan.js 里等人调用。
+{
+  const freshTables = () => ({
+    memories: new FakeTable(),
+    candidates: new FakeTable(),
+    progress: new FakeTable(),
+    findings: new FakeTable(),
+    runs: new FakeTable(),
+    s2state: new FakeTable(),
+    mergeproposals: new FakeTable(),
+  })
+
+  // 12a) runScan 把模型报的问题入库；同一件事第二次不再重复入库
+  {
+    const t = freshTables()
+    const s = new Store(t)
+    await s.createMemory({ domain: 'project', domainKey: '/p', content: 'A 说用 pnpm', summary: 'pnpm', confidence: 0.7 })
+    await s.createMemory({ domain: 'project', domainKey: '/p', content: 'A 说用 npm', summary: 'npm', confidence: 0.7 })
+    const ids = s.allMemories().map((m) => m.id)
+
+    const scanCtx = {
+      get: () => undefined,
+      llm: {
+        async resolveModelInfo() { return { reasoning: { efforts: [{ id: 'low' }] } } },
+        async *stream() {
+          yield { type: 'text-delta', text: JSON.stringify({ findings: [
+            { type: 'conflict', memoryIds: ids, summary: '包管理器说法冲突', suggestedAction: 'memory_merge', confidence: 'high' },
+          ] }) }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        },
+      },
+    }
+    const cfg = { ...config, llmProvider: 'p', llmModel: 'm' }
+    const first = await runScan({ ctx: scanCtx, store: s, config: cfg, runId: 'r1', memories: s.allMemories() })
+    assert.equal(first.length, 1, 'runScan must persist the finding')
+    assert.equal(s.openFindings().length, 1)
+
+    const second = await runScan({ ctx: scanCtx, store: s, config: cfg, runId: 'r2', memories: s.allMemories() })
+    assert.equal(second.length, 0, 'the same open finding must not be stored twice')
+    assert.equal(s.openFindings().length, 1, 'dedup must not grow the findings table')
+  }
+
+  // 12b) 批数上限真的生效（8.4.7 的"整次体检有 token 上限"）
+  {
+    const t = freshTables()
+    const s = new Store(t)
+    for (let i = 0; i < 12; i++) {
+      await s.createMemory({ domain: 'project', domainKey: '/p', content: 'm' + i, summary: 'm' + i, confidence: 0.6 })
+    }
+    let calls = 0
+    const scanCtx = {
+      get: () => undefined,
+      llm: {
+        async resolveModelInfo() { return { reasoning: { efforts: [{ id: 'low' }] } } },
+        async *stream() { calls++; yield { type: 'text-delta', text: '{"findings":[]}' }; yield { type: 'finish', reason: { kind: 'stop' } } },
+      },
+    }
+    await runScan({
+      ctx: scanCtx,
+      store: s,
+      config: { ...config, llmProvider: 'p', llmModel: 'm', s2ScanBatchSize: 5, s2ScanMaxBatches: 2 },
+      runId: 'r3',
+      memories: s.allMemories(),
+    })
+    assert.equal(calls, 2, 'scan must stop at s2ScanMaxBatches, not loop the whole library; got ' + calls)
+  }
+
+  // 12c) review-backlog 是程序算的，且同样去重
+  {
+    const t = freshTables()
+    const s = new Store(t)
+    const old = Date.now() - 30 * 24 * 3600 * 1000
+    const rec = await s.createMemory({ domain: 'project', domainKey: '/p', content: 'x', summary: 'x', confidence: 0.5 })
+    // patchMemory 无条件把 updatedAt 刷成 now（这是对的：改过就是新的），
+    // 所以要造一条"挂了 30 天"的记录只能直接改表。
+    t.memories.m.set(rec.id, { ...s.getMemory(rec.id), needsReview: true, updatedAt: old })
+    const a = await saveBacklogFindings({ store: s, runId: 'r4', memories: s.allMemories(), backlogDays: 7 })
+    assert.equal(a.length, 1, 'an overdue memory must be reported')
+    const b = await saveBacklogFindings({ store: s, runId: 'r5', memories: s.allMemories(), backlogDays: 7 })
+    assert.equal(b.length, 0, 'the backlog finding must not pile up on every run')
+  }
+
+  // 12d) 触发入口：只有 timer / manual 才扫，idle / backlog 不扫
+  //      （idle 每轮对话都触发，在那里扫全库等于把低频批量变成高频全量）
+  {
+    const makeScanCounter = () => {
+      const t = freshTables()
+      const s = new Store(t)
+      let scans = 0
+      const ctx = {
+        ...fakeCtx,
+        get: (n) => (n === 'agentDefaultModel' ? { currentSelection: () => ({ provider: 'p', model: 'm' }) } : undefined),
+        llm: {
+          async resolveModelInfo() { return { reasoning: { efforts: [{ id: 'low' }] } } },
+          async *stream() { scans++; yield { type: 'text-delta', text: '{"findings":[]}' }; yield { type: 'finish', reason: { kind: 'stop' } } },
+        },
+      }
+      // 库里有货才会有审查调用：空库时 runScan 直接返回（没有可审的东西，
+      // 白花一次模型调用是没意义的）。所以这里必须先放一条。
+      return { s, ctx, count: () => scans, seed: () => s.createMemory({ domain: 'project', domainKey: '/proj', content: 'x', summary: 'x', confidence: 0.6 }) }
+    }
+
+    // 只有 timer 角色做存量审查：idle/backlog 不该花这个钱（manual 也不再无条件扫）。
+    for (const [trigger, expected] of [['timer', true], ['manual', false], ['idle', false], ['backlog', false]]) {
+      const h = makeScanCounter()
+      await h.seed()
+      await runOnce({
+        ctx: h.ctx,
+        store: h.s,
+        config: { ...config, llmProvider: 'p', llmModel: 'm' },
+        trigger,
+        scope: trigger + ':x',
+        cwd: '/proj',
+        sessionIds: ['x'],
+        defineTool,
+      })
+      assert.equal(h.count() > 0, expected, `trigger=${trigger} must ${expected ? '' : 'not '}run the scan (got ${h.count()} calls)`)
+    }
+  }
+
+  // 12e) 审出来的结论必须真的进提示词，否则 agent 根本不知道要修什么
+  {
+    const prompt = buildTaskPrompt({
+      role: ROLES.find((r) => r.id === 'timer'),
+      state: {
+        role: 'timer',
+        cwd: '/p',
+        sessionIds: [],
+        findings: [
+          { type: 'contradiction', memoryIds: ['m1', 'm2'], note: '包管理器说法冲突' },
+        ],
+        pending: [],
+        changes: 0,
+      },
+      config: { mode: 'default' },
+      material: '（测试材料）',
+    })
+    assert.ok(prompt.includes('包管理器说法冲突'), 'open findings must reach the task prompt')
+    assert.ok(prompt.includes('m1, m2'), 'the prompt must name the memories involved')
+    assert.ok(prompt.includes('只报不改') || prompt.includes('核实'), 'the prompt must tell the agent to verify before acting')
+  }
+
+  // 12f) 改动即结清：被改过的记忆名下 open 结论自动结清，没被碰的留着
+  {
+    const t = freshTables()
+    const s = new Store(t)
+    const a = await s.createMemory({ domain: 'project', domainKey: '/p', content: 'a', summary: 'a', confidence: 0.6 })
+    const b = await s.createMemory({ domain: 'project', domainKey: '/p', content: 'b', summary: 'b', confidence: 0.6 })
+    await s.addFinding({ id: 'f1', runId: 'r', type: 'vague', memoryIds: [a.id], summary: 'a 太模糊', suggestedAction: 'memory_update', confidence: 'high', status: 'open', createdAt: Date.now() })
+    await s.addFinding({ id: 'f2', runId: 'r', type: 'vague', memoryIds: [b.id], summary: 'b 太模糊', suggestedAction: 'memory_update', confidence: 'high', status: 'open', createdAt: Date.now() })
+
+    const tool = buildS2ToolSpecs({ store: s, state: { changes: 0 }, ctx: fakeCtx }).find((x) => x.name === 'memory_update')
+    await tool.execute({ memoryId: a.id, content: 'a 写清楚了' })
+    const open = s.openFindings().map((f) => f.id)
+    assert.deepEqual(open, ['f2'], 'only findings hung on the untouched memory may stay open; got ' + JSON.stringify(open))
+  }
 }
 
 console.log('S2 RUN OK', {

@@ -1,22 +1,39 @@
 /**
- * S2 元数据整理：刷新摘要、关键词、关联。
+ * S2 元数据整理：刷新摘要、补关键词。
  *
  * 为什么这一步单独存在：记忆的正文一旦写对，剩下的毛病都在元数据上——
- * 摘要太长/太泛、关键词缺失、相似的两条没建立关联。这些一次调用就能改完，
- * 不需要 agent 多步决策，所以走"单次调用 + 程序核对"的形态。
+ * 摘要太长/太泛、关键词缺失。这些一次调用就能改完，不需要 agent 多步决策，
+ * 所以走"单次调用 + 程序核对"的形态。
  *
- * 注意 `recall` 档位（active/passive/unlisted）**未实现**：它对应 ⑤ 召回机制，
- * 而那部分还没定（用户裁定暂时跳过）。这里只保留不涉及召回的三个操作。
+ * 2026-12-12 起 `relate`（关联）**已删除**：它需要 `related` 字段把关系指向另一条记忆，
+ * 而召回阶段裁决为"不做关系层"（ARCHITECTURE 8.1.1 第 4 条），字段不加、操作不留。
+ * `recall` 档位由 ⑤ 召回机制负责；tidy 只补摘要和关键词，不碰档位、不碰原文。
  */
 import { completeJson, describeFailure, resolveLowestEffort } from '../llm.js'
 import { loadTidy } from './prompts.js'
 import { resolveTidyRoute } from './merge.js'
+import { LIMITS } from '../schema.js'
 
-const TIDY_OPS = ['refresh', 'keywords', 'relate']
+const TIDY_OPS = ['refresh', 'keywords']
+
+/**
+ * 是否适合交给 tidy 自动整理元数据。
+ * 只处理仍有效的派生记忆；owner 手写原文、已归档和已退场的记录都不自动改写。
+ * 当前只挑缺关键词的记录，避免定时任务每轮都给全库重写摘要。
+ */
+export function needsTidy(m) {
+  if (!m || m.mergedInto || m.archivedAt) return false
+  if (m.origin === 'owner') return false
+  if (m.validity === 'invalid' || m.validity === 'stale') return false
+  return !Array.isArray(m.keywords) || m.keywords.length === 0
+}
+
+/** 单个关键词最长多少字符，超过就丢（正常关键词是 2-8 个字）。 */
+const MAX_KEYWORD_CHARS = 24
 
 /**
  * 核对模型给的整理方案。
- * 返回可执行动作列表；`recall` 一律拒绝——机制没定，落了也存不住。
+ * 返回可执行动作列表；`recall`/`relate` 一律拒绝——前者机制没定，后者字段已删。
  */
 export function checkTidyPlan(obj, byId) {
   const ops = Array.isArray(obj?.ops) ? obj.ops : []
@@ -24,33 +41,34 @@ export function checkTidyPlan(obj, byId) {
   for (const op of ops) {
     if (!op || typeof op !== 'object') continue
     const kind = String(op.op || '')
-    if (kind === 'recall') continue
     if (!TIDY_OPS.includes(kind)) continue
     const m = byId.get(String(op.id || ''))
     if (!m) continue
     if (kind === 'refresh') {
       const summary = String(op.summary || '').trim()
-      if (!summary || summary.length > 80) continue
+      if (!summary || summary.length > LIMITS.summaryChars) continue
       out.push({ op: 'refresh', id: m.id, summary })
     } else if (kind === 'keywords') {
-      const kws = (Array.isArray(op.keywords) ? op.keywords : []).map((x) => String(x).trim()).filter(Boolean).slice(0, 12)
+      const kws = [...new Set(
+        (Array.isArray(op.keywords) ? op.keywords : [])
+          .map((x) => String(x).trim())
+          .filter((x) => x && x.length <= MAX_KEYWORD_CHARS),
+      )].slice(0, LIMITS.keywords)
       if (kws.length === 0) continue
       out.push({ op: 'keywords', id: m.id, keywords: kws })
-    } else if (kind === 'relate') {
-      const other = byId.get(String(op.relatedId || ''))
-      if (!other || other.id === m.id) continue
-      out.push({ op: 'relate', id: m.id, relatedId: other.id })
     }
   }
   return out
 }
 
 /**
- * 跑一次整理。目前只落 `refresh`（摘要）——`keywords`/`relate` 需要
- * memories 表新增字段，等 ⑤ 一起加，这里先只收不落，避免写入 schema 不含的键。
+ * 跑一次整理。落 `refresh`（摘要）与 `keywords`（关键词）。
+ * 两者都是就地改已有记忆，只动元数据，不动正文、不动置信度。
  */
 export async function runTidy({ ctx, store, config, memories, signal }) {
-  if (!memories || memories.length === 0) return { applied: 0, skipped: 'empty' }
+  // 调用方可能直接传全库快照；在落笔前再筛一次，保证任何入口都不会整理已退场或 owner 人工记忆。
+  const work = (Array.isArray(memories) ? memories : []).filter(needsTidy)
+  if (work.length === 0) return { applied: 0, skipped: 'empty' }
   const route = resolveTidyRoute(ctx, config)
   if (!route) return { applied: 0, skipped: 'no-route' }
   let effort
@@ -58,9 +76,9 @@ export async function runTidy({ ctx, store, config, memories, signal }) {
 
   const batchSize = Math.max(5, Number(config.s2ScanBatchSize) || 40)
   let applied = 0
-  for (let i = 0; i < memories.length; i += batchSize) {
+  for (let i = 0; i < work.length; i += batchSize) {
     if (signal?.aborted) break
-    const slice = memories.slice(i, i + batchSize)
+    const slice = work.slice(i, i + batchSize)
     const byId = new Map(slice.map((m) => [m.id, m]))
     let obj
     try {
@@ -83,8 +101,10 @@ export async function runTidy({ ctx, store, config, memories, signal }) {
       if (op.op === 'refresh') {
         await store.patchMemory(op.id, { summary: op.summary })
         applied++
+      } else if (op.op === 'keywords') {
+        await store.patchMemory(op.id, { keywords: op.keywords })
+        applied++
       }
-      // keywords / relate 的写入字段还没进 schema，暂不落库（见文件头注释）。
     }
   }
   return { applied }
@@ -97,12 +117,14 @@ export function buildTidyUser(memories) {
     domainKey: m.domainKey,
     content: String(m.content || '').slice(0, 400),
     summary: m.summary,
+    keywords: m.keywords || [],
   }))
   return [
-    '这一批记忆的元数据需要整理。只做 refresh（重写摘要）这一类，其他操作暂不支持。',
+    '这一批记忆的元数据需要整理。可以做两类：refresh（重写摘要，不超过 200 字符）、keywords（补/改关键词，最多 10 个，每个不超过 24 个字符）。',
+    '**不要**输出 relate / relatedId：关联字段已删除，不会落库。',
     '',
     JSON.stringify(rows, null, 2),
     '',
-    '输出 {"ops":[{"op":"refresh","id":"...","summary":"..."}]}，没有要改的就输出空数组。',
+    '输出 {"ops":[{"op":"refresh","id":"...","summary":"..."},{"op":"keywords","id":"...","keywords":["..."]}]}，没有要改的就输出空数组。',
   ].join('\n')
 }

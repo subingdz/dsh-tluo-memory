@@ -9,13 +9,45 @@ export const VALIDITY = ['valid', 'questioned', 'invalid', 'stale']
 /** 候选料阶段（见 ARCHITECTURE 2.1）。 */
 export const CANDIDATE_STAGE = ['pending', 'audited', 'rejected', 'skipped']
 
+/** 单条记忆的硬上限（ARCHITECTURE 8.1.1 第 15 条）。写入侧校验，超限直接拒绝。 */
+export const LIMITS = {
+  /** 一条记忆正文最多多少字符。mnemon 的事故就是没有这个上限。 */
+  contentChars: 4000,
+  /** 摘要最多多少字符。召回列表里只显示摘要。 */
+  summaryChars: 200,
+  /** 一条记忆最多带几个关键词。 */
+  keywords: 10,
+  /** owner 人工置顶的一条文本最多多少字符（设置面板写入）。 */
+  pinnedChars: 1000,
+}
+
 /** 一条长期记忆。字段对应 ARCHITECTURE 2.0。 */
 export const memorySchema = z.object({
   id: z.string(),
   domain: z.enum(DOMAINS),
   domainKey: z.string(),
+  /**
+   * 来源（2026-12-16 用户纠正）：`derived` = 会话/整理流程产出的普通记忆（默认）；
+   * `owner` = owner 人工填写的**普通**记忆（由设置面板以后经 `ctx.memoryManual` 写入）。
+   * 人工记忆不等于 pinned：只有显式标了 pinned 的才进 `pins` 表（常驻层最高优先）；
+   * 这里 `origin === 'owner'` 的条目没有置顶特权，照常参与打分、档位与反馈。
+   */
+  origin: z.enum(['derived', 'owner']).default('derived'),
   content: z.string(),
   summary: z.string(),
+  /** 检索用关键词。只存原文，归一化在查询时现算（8.1.1 第 12 条）。 */
+  keywords: z.array(z.string()).default([]),
+  /**
+   * 注入档位（⑤ v1）：`active` 进常驻块、`passive` 留给 pre-step 接口、
+   * `unlisted` 只靠工具检索。默认 `unlisted`——新记忆先不占常驻预算，等 agent 判断。
+   */
+  recall: z.enum(['active', 'passive', 'unlisted']).default('unlisted'),
+  /**
+   * 常驻价值分 0–1。由 timer/backlog 的 agent 写，程序拿它排序（⑤ v1 决策）。
+   * 没打过分时 0.5 中性；`salienceNote` 是打分理由，可回滚、可解释。
+   */
+  salience: z.number().min(0).max(1).default(0.5),
+  salienceNote: z.string().nullable().default(null),
   confidence: z.number().min(0).max(1),
   validity: z.enum(VALIDITY),
   fingerprint: z.string(),
@@ -37,7 +69,39 @@ export const memorySchema = z.object({
   questionedBy: z.string().nullable().default(null),
   questionedNote: z.string().nullable().default(null),
   questionedAt: z.number().nullable().default(null),
-  embedding: z.array(z.number()).nullable(),
+  /**
+   * 向量。null = 没算过；对象形式把 model/dim/dtype 与向量绑在一起，
+   * 换模型时老数据仍能按自己的元信息解释（ARCHITECTURE 8.1.1 第 14 条）。
+   */
+  embedding: z
+    .object({
+      model: z.string(),
+      dim: z.number().int().positive(),
+      dtype: z.enum(['float32', 'float16', 'int8']),
+      /** base64 编码的定长向量。 */
+      data: z.string(),
+    })
+    .nullable(),
+  /**
+   * 存档（工作区关闭时触发）。与 validity 正交：存档不改变"这条记忆对不对"，
+   * 只表示"它的归属工作区已经不在了，先收起来"。存档的记忆默认不参与召回，
+   * 但可以被 `memory_migrate` 迁移到新工作区后恢复。
+   */
+  archivedAt: z.number().nullable().default(null),
+  /** 存档原因，例如 `workspace-closed:D:\old`。 */
+  archivedReason: z.string().nullable().default(null),
+  /** 迁移来源（工作区路径或 `session:<id>`），迁移后保留用于追溯。 */
+  migratedFrom: z.string().nullable().default(null),
+  migratedAt: z.number().nullable().default(null),
+  /**
+   * 存档标记：归属的工作区已关闭（ARCHITECTURE 12.2.2）。
+   * **不是失效**——validity 不变，只是默认不参与召回；迁到新工作区后清空。
+   */
+  archivedAt: z.number().nullable().default(null),
+  archivedReason: z.string().nullable().default(null),
+  /** 迁移痕迹：从哪个归属迁过来的（工作区路径或 `session:<id>`）。 */
+  migratedFrom: z.string().nullable().default(null),
+  migratedAt: z.number().nullable().default(null),
   createdAt: z.number(),
   updatedAt: z.number(),
 })
@@ -68,6 +132,12 @@ export const candidateSchema = z.object({
 export const progressSchema = z.object({
   lastProcessedSeq: z.number(),
   lastVerifiedTurn: z.number(),
+  /**
+   * 历史会话上次被整理时的 `sessionPersistence.stat().revision`（ARCHITECTURE §3 判据）。
+   * 活会话比 seq，历史会话比 revision；相同就说明没变，不必重读。
+   * 加字段走迁移纪律 F1（有默认值，不升 domain 版本）。
+   */
+  lastRevision: z.string().nullable().default(null),
   updatedAt: z.number(),
 })
 
@@ -86,6 +156,10 @@ export const findingSchema = z.object({
   /** open = 还没人处理；applied = 主流程已按它改了；dismissed = 复核后判定不成立。 */
   status: z.enum(['open', 'applied', 'dismissed']),
   createdAt: z.number(),
+  /** 判掉时留痕：谁判的、什么时候、为什么。dismissed 但没有理由是说不通的。 */
+  dismissedAt: z.number().nullable().default(null),
+  dismissedBy: z.string().nullable().default(null),
+  dismissNote: z.string().nullable().default(null),
 })
 
 /** 一次主流程运行的留痕，用于汇报与排查。 */
@@ -97,6 +171,43 @@ export const runSchema = z.object({
   detail: z.string().nullable(),
   findings: z.number(),
   changes: z.number(),
+  /**
+   * 存量审查的诊断。
+   *
+   * 为什么 findings 旁边还必须有这个：`runScan` 在「库为空」「解析不出路由」
+   * 「每批调用都失败」三种情形下都返回空数组，落到 findings 上与「审了没毛病」
+   * 一模一样。有这个字段，`scanned=0` 才说得清是「根本没审」。
+   *
+   * 允许 null 是因为 v2 之前的历史 run 没有这个字段（zod 的 default 补不上嵌套对象）。
+   */
+  scan: z
+    .object({
+      scanned: z.number().default(0),
+      batches: z.number().default(0),
+      failed: z.number().default(0),
+      // 被拆半重试的批数：失败但救回来了的，要能看出来，不然"没毛病"和
+      // "一直在拆半"在诊断里长得一样。
+      splits: z.number().default(0),
+      route: z.string().nullable().default(null),
+      error: z.string().nullable().default(null),
+    })
+    .nullable()
+    .default(null),
+  /**
+   * 程序侧附加计数（结构化字段，ARCHITECTURE 12.3）。
+   *
+   * 为什么不是拼进 `detail`：存档数、关键词数这类"程序知道、模型不知道"的计数
+   * 拼成自然语言会被渲染层的 `slice(0, 200)` 裁掉（2026-12-13 实测 detail 323 字符，
+   * 末尾计数丢失）。分字段存，UI/状态各自取，不再互相挤。
+   * 老 run 没有该字段 → null，渲染时跳过。
+   */
+  side: z
+    .object({
+      keywords: z.number().default(0),
+      archived: z.number().default(0),
+    })
+    .nullable()
+    .default(null),
   startedAt: z.number(),
   endedAt: z.number().nullable(),
 })
@@ -120,7 +231,171 @@ export const s2StateSchema = z.object({
   updatedAt: z.number(),
 })
 
-/** 四张新表接在原有三张之后；domain 版本随之上调（见 DOMAIN_VERSION）。 */
+/**
+ * B 通道的会话级名单（键 = 会话 id）。两个写入方：
+ * - idle 慢判断（source='idle'）：整理这个会话时，通读对话后给出「未来几轮值得给全文」的名单；
+ * - 主对话快选（source='model'）：模型自己调 memory_use 点名一条。
+ * 每条带 `ttlTurns`：从 `createdAt` 之后数 `turn/start`，超过这个轮数就过期（退回索引/退出 B）。
+ * 写在会话上而不是记忆上：同一条记忆在不同会话里的热度不同，不能被别的会话误用。
+ */
+export const bplanItemSchema = z.object({
+  id: z.string(),
+  score: z.number(),
+  reason: z.string().nullable().default(null),
+  source: z.enum(['idle', 'model']),
+  ttlTurns: z.number(),
+  createdAt: z.number(),
+})
+export const bplanSchema = z.object({
+  sessionId: z.string(),
+  items: z.array(bplanItemSchema).default([]),
+  updatedAt: z.number(),
+})
+
+/**
+ * pin（⑥ 用户拍板，2026-12-16；同日纠正）：**只有显式标记 pinned 的** owner 人工记忆
+ * 才在 `pins` 表里，不再是 memories 上的一个布尔位，也不等于全部人工记忆
+ * （未标记的走 `memories` + `origin='owner'`，见 `src/manual.js`）。
+ * 作用域三档：global / workspace / session；常驻层（A）预算优先级最高，占用后其余记忆相应减少。
+ */
+export const PIN_SCOPES = ['global', 'workspace', 'session']
+export const pinSchema = z.object({
+  id: z.string(),
+  scope: z.enum(PIN_SCOPES),
+  /** global 为空；workspace 归一化路径；session 为会话 id。 */
+  scopeKey: z.string().default(''),
+  content: z.string(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+})
+
+/**
+ * ⑥ 使用与反馈的事件表（事件型，append；曝光聚合成一行带 count）。
+ * - exposed：B 索引/常驻层把哪些记忆露给了会话（程序记，按 会话×记忆 聚合 count）。
+ * - read：memory_search 命中 / memory_get 取到（程序记，逐次事件）。
+ * - picked：主对话 memory_use 点名（程序记，逐次事件）。
+ * - judged：「这一次有没有帮上忙」的判定（idle 写 source='idle'；owner 面板预留 source='owner'）。
+ *   judged 的 score 为 0–1 连续分（1 关键 / 0.7 帮上忙 / 0.5 有些助力 / 0.3 没帮上忙 / 0 反作用）；
+ *   score === null 表示「判断不了」，也要记录，但不是 0 分。
+ */
+export const FEEDBACK_KINDS = ['exposed', 'read', 'picked', 'judged']
+export const FEEDBACK_SOURCES = ['program', 'idle', 'owner']
+export const feedbackSchema = z.object({
+  id: z.string(),
+  sessionId: z.string(),
+  memoryId: z.string(),
+  kind: z.enum(FEEDBACK_KINDS),
+  source: z.enum(FEEDBACK_SOURCES).default('program'),
+  /** 只有 exposed（按 会话×记忆 聚合）> 1；其余事件恒为 1。 */
+  count: z.number().int().positive().default(1),
+  /** 仅 judged 使用；null = 判断不了。 */
+  score: z.number().min(0).max(1).nullable().default(null),
+  note: z.string().nullable().default(null),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+})
+
+/**
+ * 反馈事件过期前折叠出的「每条记忆终身累计汇总」（键 = memoryId，永久保留）。
+ * 结构同 feedback 但只按记忆聚合，不会话化。
+ */
+export const feedbackStatsSchema = z.object({
+  memoryId: z.string(),
+  exposedCount: z.number().default(0),
+  readCount: z.number().default(0),
+  pickedCount: z.number().default(0),
+  judgedCount: z.number().default(0),
+  unknownCount: z.number().default(0),
+  usefulnessSum: z.number().default(0),
+  usefulnessCount: z.number().default(0),
+  /**
+   * ⑦ 加强用（2026-12-17）：终身累计的“正/负向证据”。
+   * 只统计 judged 且 score 非空的记录；score ≥ 0.5 记正向积分 +0.05×score，
+   * score < 0.5 记负向扣分 0.05×(1−score)。折进来的旧行没有这些字段 → default 0。
+   */
+  positiveCount: z.number().default(0),
+  positiveCredit: z.number().default(0),
+  negativeCount: z.number().default(0),
+  negativeScoreSum: z.number().default(0),
+  negativePenalty: z.number().default(0),
+  zeroCount: z.number().default(0),
+  minScore: z.number().min(0).max(1).nullable().default(null),
+  updatedAt: z.number(),
+})
+
+/**
+ * ⑦ 强化台账（键 = memoryId）：程序已经折算进 salience 的正向积分 / 负向扣分。
+ * 幂等的关键——每轮用终身累计（feedbackstats + 活跃 judged）减这里的已应用值，
+ * 同一批反馈只生效一次。`flaggedNegativeCount` / `flaggedZeroCount` 是上次自动举旗时
+ * 已覆盖的证据量：摘旗后只有新负向证据才会再次自动举旗。
+ */
+export const reinforceSchema = z.object({
+  memoryId: z.string(),
+  positiveApplied: z.number().default(0),
+  negativeApplied: z.number().default(0),
+  lastDelta: z.number().default(0),
+  lastSalience: z.number().default(0.5),
+  flaggedNegativeCount: z.number().default(0),
+  flaggedZeroCount: z.number().default(0),
+  flaggedAt: z.number().nullable().default(null),
+  lastAppliedAt: z.number().nullable().default(null),
+  updatedAt: z.number(),
+})
+
+/**
+ * ⑧ 遗忘墓碑（键 = 每次删除事件的 id）：只记录「哪条记忆被删、为何被删、清理了多少关联行」，
+ * **绝不保存**正文、摘要、关键词或会话原文。自动清理与 owner 显式遗忘各写一条。
+ */
+export const FORGET_MODES = ['auto', 'owner']
+export const forgetCountsSchema = z.object({
+  candidates: z.number().int().nonnegative().default(0),
+  findings: z.number().int().nonnegative().default(0),
+  findingsTrimmed: z.number().int().nonnegative().default(0),
+  bplanItems: z.number().int().nonnegative().default(0),
+  feedbackRows: z.number().int().nonnegative().default(0),
+  feedbackStats: z.number().int().nonnegative().default(0),
+  reinforce: z.number().int().nonnegative().default(0),
+  runsRedacted: z.number().int().nonnegative().default(0),
+  textFieldsRedacted: z.number().int().nonnegative().default(0),
+})
+export const forgetLogSchema = z.object({
+  id: z.string(),
+  memoryId: z.string(),
+  mode: z.enum(FORGET_MODES),
+  reason: z.string(),
+  origin: z.enum(['derived', 'owner']).default('derived'),
+  domain: z.string().default(''),
+  validity: z.string().nullable().default(null),
+  recall: z.string().nullable().default(null),
+  deletedAt: z.number(),
+  cleaned: forgetCountsSchema.default({}),
+})
+
+/**
+ * 人工记忆合并申请（v8，2026-12-18）。整理 agent 不能直接合并 owner 人工记忆：
+ * 当它认为系统记忆与人工记忆应当合并时，只能写一条 pending 申请，由 owner 在设置面板
+ * 查看、编辑合并后的正文并批准或拒绝；批准前不改动任何记忆。
+ */
+export const MERGE_PROPOSAL_STATUS = ['pending', 'approved', 'rejected']
+export const mergeProposalSchema = z.object({
+  id: z.string(),
+  keepId: z.string(),
+  mergeIds: z.array(z.string()),
+  /** 申请方拟的合并正文/摘要，owner 批准时可改。 */
+  content: z.string(),
+  summary: z.string(),
+  reason: z.string().default(''),
+  requestedBy: z.string().default('s2'),
+  status: z.enum(MERGE_PROPOSAL_STATUS),
+  createdAt: z.number(),
+  decidedAt: z.number().nullable().default(null),
+  decidedBy: z.string().nullable().default(null),
+  decideNote: z.string().nullable().default(null),
+  /** 批准后保留的那条记忆 id（目前恒为 keepId，留作以后调整保留项）。 */
+  resultMemoryId: z.string().nullable().default(null),
+})
+
+/** 新表接在原有表之后；domain 版本随之上调（见 DOMAIN_VERSION）。 */
 export const TABLES = {
   memories: { valueSchema: memorySchema },
   candidates: { valueSchema: candidateSchema },
@@ -128,9 +403,39 @@ export const TABLES = {
   findings: { valueSchema: findingSchema },
   runs: { valueSchema: runSchema },
   s2state: { valueSchema: s2StateSchema },
+  bplans: { valueSchema: bplanSchema },
+  pins: { valueSchema: pinSchema },
+  feedback: { valueSchema: feedbackSchema },
+  feedbackstats: { valueSchema: feedbackStatsSchema },
+  reinforce: { valueSchema: reinforceSchema },
+  forgetlog: { valueSchema: forgetLogSchema },
+  mergeproposals: { valueSchema: mergeProposalSchema },
 }
 
 export const DOMAIN_NAME = 'tluo_memory'
-/** v2 只新增表，不改旧表字段；compatibleVersions 声明可就地读 v1 的存量记录。 */
-export const DOMAIN_VERSION = 2
-export const DOMAIN_COMPATIBLE = [1]
+/**
+ * v7：新增 `forgetlog` 无正文墓碑表（⑧ 遗忘，2026-12-17）。追加式：读旧文件缺表当空表；
+ * 1–6 均可兼容读取。
+ *
+ * v6：新增 `reinforce` 台账表（⑦ 加强，2026-12-17）；`feedbackstats` 带默认值追加
+ * positiveCount / positiveCredit / negativeCount / negativeScoreSum / negativePenalty / zeroCount。
+ * 都是追加式，读旧文件缺表当空表、新字段由 zod default 补 0；1–5 均可兼容读取。
+ *
+ * v5：新增 `pins` / `feedback` / `feedbackstats` 三张表（⑥ 使用与反馈 + pinned 人工置顶，
+ * 2026-12-16）；同时 `memories.pinned` 布尔位退役改由 `pins` 表承载（仅显式置顶的
+ * owner 人工记忆）；`memories.origin` 字段带默认值 `derived`，不另升版本。
+ * 新表追加式：读旧文件缺表当空表、旧记录多出的 pinned 字段由 zod strip；
+ * 1–4 均可兼容读取，版本闸门抬到 5。
+ *
+ * v4：新增 `bplans` 表（B 通道的会话级名单，2026-12-15）。新表是追加式的：
+ * 读旧文件时 storage-json 把缺失的表当空表，不需要数据迁移；按既有做法
+ * （v2 追加 findings/runs/s2state 时同样升了版本）把版本闸门抬到 4，
+ * 并把 1–3 列进兼容列表。
+ *
+ * v8：新增 `mergeproposals` 人工/系统合并申请表（2026-12-18）。追加式：读旧文件缺表当空表；
+ * 1–7 均可兼容读取。
+ *
+ * 更早：v3 = `memories` 加 `keywords` + `embedding` 改对象（ARCHITECTURE 8.1.1）。
+ */
+export const DOMAIN_VERSION = 8
+export const DOMAIN_COMPATIBLE = [1, 2, 3, 4, 5, 6, 7]

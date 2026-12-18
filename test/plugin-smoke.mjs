@@ -14,6 +14,8 @@ class FakeTable {
   get(k) { return this.m.get(k) }
   put(k, v) { this.m.set(k, v); return Promise.resolve() }
   async update(k, fn) { if (!this.m.has(k)) throw new Error('missing-key'); const n = fn(this.m.get(k)); this.m.set(k, n); return n }
+  delete(k) { return Promise.resolve(this.m.delete(k)) }
+  async deleteMany(keys) { let n = 0; for (const k of keys) if (this.m.delete(k)) n++; return n }
   *entries() { yield* this.m.entries() }
   get size() { return this.m.size }
 }
@@ -25,12 +27,19 @@ const tables = {
   findings: new FakeTable(),
   runs: new FakeTable(),
   s2state: new FakeTable(),
+  bplans: new FakeTable(),
+  pins: new FakeTable(),
+  feedback: new FakeTable(),
+  feedbackstats: new FakeTable(),
+  reinforce: new FakeTable(),
+  forgetlog: new FakeTable(),
+  mergeproposals: new FakeTable(),
 }
 let closed = false
 const facility = {
   async open(spec) {
     assert.equal(spec.name, 'tluo_memory')
-    assert.deepEqual(Object.keys(spec.tables).sort(), ['candidates', 'findings', 'memories', 'progress', 'runs', 's2state'])
+    assert.deepEqual(Object.keys(spec.tables).sort(), ['bplans', 'candidates', 'feedback', 'feedbackstats', 'findings', 'forgetlog', 'memories', 'mergeproposals', 'pins', 'progress', 'reinforce', 'runs', 's2state'])
     return {
       table: (n) => {
         assert.ok(tables[n], 'unknown table ' + n)
@@ -95,11 +104,25 @@ const config = {
 await apply(ctx, config)
 assert.ok(listeners.has('agent/turn-stopping'), 'turn-stopping hook missing')
 assert.ok(listeners.has('agent/pre-step'), 'pre-step hook missing')
+// 自动触发默认关闭（s2AutoTriggers 未设置即 false）：非测试期加载插件也不注册 idle 触发。
+// 这是 2026-12-07「插件常态化运行」事故的回归护栏——没有这个断言，默认值被改回
+// true 时测试仍会全绿，问题会在用户机器上以「一直自动跑整理」的形式复发。
+assert.ok(!listeners.has('agent/status'), 'auto triggers must be OFF when s2AutoTriggers is not set')
 const registeredTool = tools.get('memory_write')
 assert.ok(registeredTool, 'memory_write tool not registered')
 assert.deepEqual(
   [...tools.keys()].sort(),
-  ['memory_s2_findings', 'memory_s2_run', 'memory_s2_status', 'memory_write'],
+  [
+    'memory_get',
+    'memory_migrate',
+    'memory_s2_archive',
+    'memory_s2_findings',
+    'memory_s2_run',
+    'memory_s2_status',
+    'memory_search',
+    'memory_use',
+    'memory_write',
+  ],
   'unexpected tool set',
 )
 
@@ -259,15 +282,19 @@ assert.deepEqual(runTool.parameters.properties.scope.enum, ['workspace', 'sessio
   assert.equal(clean.length, 0, '既非待复核也非被举旗的不该报')
 }
 
-// S2 的工具分权：整理 agent 只允许这十一个名字
+// S2 的工具分权：整理 agent 只允许这十五个名字
 {
   const { S2_TOOLS } = await import('../src/s2/mid.js')
-  assert.equal(S2_TOOLS.length, 11)
+  assert.equal(S2_TOOLS.length, 15)
+  assert.ok(S2_TOOLS.includes('memory_b_plan'), 'idle 需要写会话 B 名单')
+  assert.ok(S2_TOOLS.includes('memory_feedback'), 'idle 需要写使用反馈判定')
   assert.ok(S2_TOOLS.includes('memory_report'))
   assert.ok(S2_TOOLS.includes('memory_source'), '整理 agent 必须能回读原文')
   assert.ok(!S2_TOOLS.includes('pwsh'), 's2 must not be allowed shell access')
-  // 对话侧只有 memory_write + 三个 s2 管理工具，拿不到 memory_get / memory_forget
+  // 对话侧拿不到 memory_forget / memory_b_plan；memory_use 只写本会话 B 名单
   assert.ok(![...tools.keys()].includes('memory_forget'), 'conversation agent must not forget directly')
+  assert.ok(![...tools.keys()].includes('memory_b_plan'), 'memory_b_plan is idle-only')
+  assert.ok(![...tools.keys()].includes('memory_feedback'), 'memory_feedback is idle-only')
 }
 
 // 卸载：effect 清理应关闭 domain

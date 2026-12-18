@@ -11,7 +11,7 @@
 - `memory_merge` — 把几条并成一条
 - `memory_split` — 把一条拆成几条
 - `memory_question` — 给一条记忆举旗（标记待复查，记忆本身仍然有效）
-- `memory_forget` — 把一条记忆判为失效
+- `memory_forget` — 把一条记忆判为失效（逻辑退场，不是物理删除）
 - `memory_confirm` — 摘旗 / 把待复核转为已确认
 - `memory_report` — 结束本次维护，恰好调用一次
 

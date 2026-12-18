@@ -1,0 +1,534 @@
+/**
+ * 设置面板的后端桥（2026-12-18）。
+ *
+ * 只暴露经过白名单编排的 owner 级操作：人工记忆、置顶、合并申请、显式遗忘、
+ * 手动触发整理、总览，以及经宿主 configEditor 校验的配置修改。不会把任意 store
+ * 方法或宿主服务透传给浏览器；配置修改也只接受本插件声明的字段与面板护栏。
+ * 路由与 free-search 的设置桥同构：POST JSON、检查 Host/Origin/Sec-Fetch-Site、
+ * 并向 connection 服务做与宿主相同的准入检查；拿不到 connection 时失败关闭。
+ */
+import { DOMAIN_VERSION } from './schema.js'
+import { CONFIG_FIELDS, CONFIG_GROUPS, configSnapshot, validateConfigPatch } from './config-meta.js'
+
+export const UI_RPC_PATH = '/api/tluo-memory/rpc'
+const MAX_BODY_BYTES = 128 * 1024
+
+function text(value, max = 4000) {
+  return String(value ?? '').slice(0, max)
+}
+
+function publicMemory(m) {
+  if (!m) return null
+  return {
+    id: m.id,
+    domain: m.domain,
+    domainKey: m.domainKey || '',
+    content: m.content || '',
+    summary: m.summary || '',
+    keywords: Array.isArray(m.keywords) ? m.keywords : [],
+    confidence: m.confidence,
+    validity: m.validity || 'valid',
+    needsReview: !!m.needsReview,
+    questioned: !!m.questioned,
+    questionedBy: m.questionedBy || null,
+    questionedNote: m.questionedNote || null,
+    origin: m.origin === 'owner' ? 'owner' : 'derived',
+    recall: m.recall || 'unlisted',
+    salience: Number.isFinite(Number(m.salience)) ? Number(m.salience) : 0.5,
+    version: m.version || 1,
+    createdAt: m.createdAt || 0,
+    updatedAt: m.updatedAt || 0,
+    archivedAt: m.archivedAt || null,
+    mergedInto: m.mergedInto || null,
+  }
+}
+
+/** 把已合并/已失效/已归档的条目从可操作列表里分出去，面板仍能看到但不会误操作。 */
+function activeMemory(m) {
+  return m && !m.mergedInto && !m.archivedAt && m.validity !== 'invalid' && m.validity !== 'stale'
+}
+
+function countBy(list, keyFn) {
+  const out = {}
+  for (const item of list) {
+    const k = keyFn(item)
+    out[k] = (out[k] || 0) + 1
+  }
+  return out
+}
+
+export function createUiBridge({
+  store,
+  config = {},
+  manual,
+  pinned,
+  forget,
+  mergeProposals,
+  runner = null,
+  maintenance = null,
+  ctx = null,
+  configEditor = null,
+  configEntry = null,
+  getConfigEditor = null,
+}) {
+  function resolveConfigTarget() {
+    let editor = configEditor
+    if (typeof getConfigEditor === 'function') {
+      try {
+        editor = getConfigEditor()
+      } catch {
+        editor = null
+      }
+    }
+    const entry = configEntry || ctx?.fiber?.entry || null
+    if (!editor || typeof editor.edit !== 'function') {
+      return { writable: false, reason: '宿主未提供 configEditor 服务；配置只能通过 DSH 插件配置或 profile 修改。', editor: null, entry: null }
+    }
+    if (!entry) {
+      return { writable: false, reason: '当前插件实例没有可编辑的配置入口；请用 DSH 插件配置或 profile 修改。', editor, entry: null }
+    }
+    if (typeof editor.entries === 'function') {
+      try {
+        const entries = editor.entries()
+        if (Array.isArray(entries) && !entries.includes(entry)) {
+          return { writable: false, reason: '当前插件入口不在可编辑列表中（可能是继承或只读配置）；请用 DSH 插件配置或 profile 修改。', editor: null, entry: null }
+        }
+      } catch {
+        return { writable: false, reason: '无法确认插件配置入口；请用 DSH 插件配置或 profile 修改。', editor: null, entry: null }
+      }
+    }
+    return { writable: true, reason: '', editor, entry }
+  }
+
+  function recentRuns(limit = 20) {
+    const table = store?.runs
+    if (!table || typeof table.entries !== 'function') return []
+    return [...table.entries()]
+      .map(([, r]) => ({
+        id: r.id,
+        role: r.role,
+        status: r.status,
+        detail: text(r.detail, 300),
+        changes: r.changes || 0,
+        findings: r.findings || 0,
+        startedAt: r.startedAt || 0,
+        endedAt: r.endedAt || null,
+        scan: r.scan ? { scanned: r.scan.scanned || 0, error: text(r.scan.error, 200) || null } : null,
+      }))
+      .sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0))
+      .slice(0, Math.max(1, Math.min(100, limit)))
+  }
+
+  function feedbackSummary() {
+    const table = store?.feedback
+    if (!table || typeof table.entries !== 'function') {
+      return { total: 0, byKind: {}, judgedCount: 0, scoredJudgedCount: 0, scoredJudged: [], recentJudged: [] }
+    }
+    const all = [...table.entries()].map(([, r]) => r)
+    const judged = all.filter((r) => r.kind === 'judged').sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+    const scoredJudged = judged.filter((r) => typeof r.score === 'number' && Number.isFinite(r.score))
+    return {
+      total: all.length,
+      byKind: countBy(all, (r) => `${r.kind || 'unknown'}/${r.source || 'unknown'}`),
+      judgedCount: judged.length,
+      scoredJudgedCount: scoredJudged.length,
+      scoredJudged: scoredJudged
+        .slice(0, 20)
+        .map((r) => ({ memoryId: r.memoryId, score: r.score, note: text(r.note, 120), createdAt: r.createdAt || 0 })),
+      recentJudged: judged.slice(0, 12).map((r) => ({
+        memoryId: r.memoryId,
+        score: typeof r.score === 'number' ? r.score : null,
+        note: text(r.note, 120),
+        createdAt: r.createdAt || 0,
+      })),
+    }
+  }
+
+  async function proposalsWithMemories() {
+    if (!mergeProposals) return []
+    const list = mergeProposals.list()
+    return [...list]
+      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+      .map((p) => ({
+        ...p,
+        keep: publicMemory(store.getMemory(p.keepId)),
+        merge: (p.mergeIds || []).map((id) => publicMemory(store.getMemory(id)) || { id, missing: true }),
+        applicable: (() => {
+          const ms = [store.getMemory(p.keepId), ...(p.mergeIds || []).map((id) => store.getMemory(id))]
+          return p.status === 'pending' && ms.every((m) => activeMemory(m) && m.domain === ms[0].domain && m.domainKey === ms[0].domainKey)
+        })(),
+      }))
+  }
+
+  function workspaceList() {
+    let ws = []
+    try {
+      const registry = typeof ctx?.get === 'function' ? ctx.get('workspaceRegistry') : null
+      ws = registry?.list?.() || []
+    } catch {
+      ws = []
+    }
+    if (!Array.isArray(ws)) return []
+    return ws
+      .map((w) => ({ path: String(w?.path || ''), name: String(w?.name || w?.title || '') }))
+      .filter((w) => w.path)
+      .slice(0, 50)
+  }
+
+  async function dashboard() {
+    const stats = store.stats()
+    const flaggedAll = store.flaggedMemories()
+    const ownerAll = manual ? manual.list() : []
+    const ownerActive = ownerAll.filter(activeMemory)
+    const pins = pinned ? pinned.list() : []
+    const proposals = mergeProposals ? mergeProposals.list() : []
+    const forgetLogCount = (() => {
+      try {
+        return [...(store.forgetlog?.entries?.() || [])].length
+      } catch {
+        return 0
+      }
+    })()
+    let forgetPreview = { count: 0, ids: [], retentionDays: config.s2ForgetRetentionDays ?? 30 }
+    try {
+      if (forget) forgetPreview = await forget.preview({})
+    } catch {
+      /* preview is best-effort for the overview */
+    }
+    const lastRun = runner?.lastRun || null
+    const configTarget = resolveConfigTarget()
+    return {
+      version: DOMAIN_VERSION,
+      stats,
+      ownerManual: { total: ownerAll.length, active: ownerActive.length },
+      pins: { total: pins.length },
+      proposals: {
+        pending: proposals.filter((p) => p.status === 'pending').length,
+        approved: proposals.filter((p) => p.status === 'approved').length,
+        rejected: proposals.filter((p) => p.status === 'rejected').length,
+      },
+      forget: {
+        preview: forgetPreview,
+        logCount: forgetLogCount,
+        timer: forget?.timerStatus?.() || null,
+        retentionDays: config.s2ForgetRetentionDays ?? 30,
+      },
+      feedback: feedbackSummary(),
+      flagged: flaggedAll.map(publicMemory),
+      s2: {
+        enabled: config.s2Enabled !== false,
+        autoTriggers: config.s2AutoTriggers === true,
+        state: store.getS2State(),
+        running: runner?.snapshot?.() ?? null,
+        lastRun: lastRun
+          ? {
+              runId: lastRun.runId,
+              role: lastRun.role,
+              status: lastRun.status,
+              detail: text(lastRun.detail, 300),
+              changes: lastRun.changes || 0,
+              findings: lastRun.findings || 0,
+              startedAt: lastRun.startedAt,
+              endedAt: lastRun.endedAt || null,
+            }
+          : null,
+      },
+      config: configSnapshot(config),
+      configFields: CONFIG_FIELDS,
+      configGroups: CONFIG_GROUPS,
+      configEditable: configTarget.writable,
+      configEditReason: configTarget.reason,
+      workspaces: workspaceList(),
+      recentRuns: recentRuns(20),
+      maintenanceAvailable: !!maintenance,
+    }
+  }
+
+  const handlers = {
+    async dashboard() {
+      return dashboard()
+    },
+
+    // 轻量入口状态：客户端用来决定是否注册 DSH 侧边栏 / 设置页入口，不读 store、不返回业务数据。
+    async 'ui.entryState'() {
+      const snapshot = configSnapshot(config)
+      return {
+        sidebarEntry: snapshot.uiSidebarEntry !== false,
+        settingsEntry: snapshot.uiSettingsEntry === true,
+      }
+    },
+
+    async 'manual.list'({ scope, scopeKey } = {}) {
+      const items = manual ? manual.list({ scope, scopeKey }) : []
+      return [...items].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).map(publicMemory)
+    },
+
+    async 'manual.save'(args = {}) {
+      if (!manual) throw new Error('memoryManual service is unavailable')
+      const saved = await manual.save({
+        id: args.id || undefined,
+        scope: args.scope,
+        scopeKey: args.scopeKey,
+        content: args.content,
+        summary: args.summary,
+        keywords: args.keywords,
+        confidence: args.confidence,
+      })
+      return publicMemory(saved)
+    },
+
+    async 'manual.delete'({ id, confirm } = {}) {
+      if (!manual || !forget) throw new Error('owner memory services are unavailable')
+      if (confirm !== true) throw new Error('explicit forget requires confirm: true (this cannot be undone)')
+      const cur = manual.get(id)
+      if (!cur) throw new Error(`owner manual memory not found: ${id}`)
+      const res = await forget.forget(id, { confirm: true, reason: 'owner-panel-delete' })
+      if (!res.forgotten) throw new Error(`memory not deleted: ${id}`)
+      return { id, forgotten: true, cleaned: res.cleaned || {} }
+    },
+
+    async 'pinned.list'({ scope, scopeKey } = {}) {
+      return (pinned ? pinned.list({ scope, scopeKey }) : []).map((p) => ({
+        id: p.id,
+        scope: p.scope,
+        scopeKey: p.scopeKey || '',
+        content: p.content,
+        createdAt: p.createdAt || 0,
+        updatedAt: p.updatedAt || 0,
+      }))
+    },
+
+    async 'pinned.set'({ id, scope, scopeKey, content } = {}) {
+      if (!pinned) throw new Error('memoryPinned service is unavailable')
+      return pinned.set({ id: id || undefined, scope, scopeKey, content })
+    },
+
+    async 'pinned.remove'({ id } = {}) {
+      if (!pinned) throw new Error('memoryPinned service is unavailable')
+      if (!id) throw new Error('pinned id is required')
+      return { id, removed: !!(await pinned.remove(id)) }
+    },
+
+    async 'proposals.list'() {
+      return proposalsWithMemories()
+    },
+
+    async 'proposals.approve'({ id, content, summary, note } = {}) {
+      if (!mergeProposals) throw new Error('merge proposals service is unavailable')
+      const r = await mergeProposals.approve(id, { content, summary, note, decidedBy: 'owner' })
+      return { memoryId: r.keepId, origin: r.origin, proposal: r.proposal }
+    },
+
+    async 'proposals.reject'({ id, note } = {}) {
+      if (!mergeProposals) throw new Error('merge proposals service is unavailable')
+      return mergeProposals.reject(id, { note, decidedBy: 'owner' })
+    },
+
+    async 'forget.preview'() {
+      if (!forget) return { count: 0, ids: [], retentionDays: config.s2ForgetRetentionDays ?? 30 }
+      return forget.preview({})
+    },
+
+    async 'forget.sweep'() {
+      if (!forget) throw new Error('memoryForget service is unavailable')
+      return forget.sweep({})
+    },
+
+    async 'forget.log'({ limit } = {}) {
+      if (!forget) return []
+      return forget.log({ limit: Math.max(1, Math.min(200, Number(limit) || 50)) })
+    },
+
+    async 'runs.list'({ limit } = {}) {
+      return recentRuns(Number(limit) || 20)
+    },
+
+    async 'run.start'({ scope = 'workspace', sessionId = '', cwd = '' } = {}) {
+      if (!maintenance || typeof maintenance.trigger !== 'function') throw new Error('memoryMaintenance service is unavailable')
+      if (!['session', 'workspace', 'all'].includes(scope)) throw new Error('scope must be session, workspace or all')
+      if (scope === 'session' && !String(sessionId || '').trim()) throw new Error('sessionId is required for scope=session')
+      if (scope === 'workspace' && !String(cwd || '').trim()) throw new Error('cwd is required for scope=workspace')
+      return maintenance.trigger({
+        scope,
+        sessionId: String(sessionId || '').trim(),
+        cwd: String(cwd || '').trim(),
+        source: 'owner',
+      })
+    },
+
+    async 'feedback.summary'() {
+      return feedbackSummary()
+    },
+
+    async 'config.save'({ patch } = {}) {
+      const target = resolveConfigTarget()
+      if (!target.writable) throw new Error(target.reason || 'config editing is unavailable')
+      const checked = validateConfigPatch(patch, config)
+      if (!checked.ok) throw new Error(checked.error)
+      const changed = Object.keys(checked.patch)
+      if (!changed.length) return { status: 'unchanged', changed: [] }
+      try {
+        await target.editor.edit(target.entry, (current) => ({ ...(current || {}), ...checked.patch }))
+      } catch (err) {
+        const reason = text(err?.message || String(err), 500)
+        throw new Error(`配置保存失败（宿主拒绝或回滚）：${reason}`)
+      }
+      return { status: 'saved', changed }
+    },
+  }
+
+  async function dispatch(action, payload) {
+    const fn = Object.prototype.hasOwnProperty.call(handlers, action) ? handlers[action] : null
+    if (!fn) return { ok: false, status: 404, error: `unknown action: ${text(action, 80)}` }
+    if (payload != null && (typeof payload !== 'object' || Array.isArray(payload))) {
+      return { ok: false, status: 400, error: 'payload must be a JSON object' }
+    }
+    try {
+      const value = await fn(payload || {})
+      return { ok: true, status: 200, value }
+    } catch (err) {
+      return { ok: false, status: 400, error: text(err?.message || String(err), 1000) }
+    }
+  }
+
+  return { handlers, dispatch, publicMemory, activeMemory, dashboard }
+}
+
+/** 与 free-search 相同的宿主准入检查；拿不到 connection 时返回 503（失败关闭）。 */
+export function bridgeAuthRejection(request, connection) {
+  if (connection === undefined || connection === null) return 503
+  const admit = connection.admit
+  if (typeof admit === 'function') {
+    try {
+      const admission = admit.call(connection, request)
+      if (admission && typeof admission === 'object' && 'rejection' in admission) return admission.rejection
+      if (admission && typeof admission === 'object' && 'peer' in admission) return undefined
+      return 503
+    } catch {
+      return 503
+    }
+  }
+  const reject = connection.requestRejection
+  if (typeof reject !== 'function') return 503
+  try {
+    return reject.call(connection, request) ?? undefined
+  } catch {
+    return 503
+  }
+}
+
+function writeJson(res, status, body) {
+  const payload = JSON.stringify(body)
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'referrer-policy': 'no-referrer',
+  })
+  res.end(payload)
+}
+
+function isSameOriginRequest(request) {
+  const headers = request?.headers || {}
+  const host = headers.host
+  if (typeof host !== 'string' || !host.trim()) return false
+  let hostUrl
+  try {
+    hostUrl = new URL('http://' + host)
+  } catch {
+    return false
+  }
+  if (headers['sec-fetch-site'] === 'cross-site') return false
+  const origin = headers.origin
+  if (origin !== undefined) {
+    try {
+      if (new URL(origin).host !== hostUrl.host) return false
+    } catch {
+      return false
+    }
+  }
+  return true
+}
+
+async function readBody(req, maxBytes = MAX_BODY_BYTES) {
+  const chunks = []
+  let size = 0
+  for await (const chunk of req) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    size += buffer.length
+    if (size > maxBytes) return { tooLarge: true }
+    chunks.push(buffer)
+  }
+  try {
+    return { value: JSON.parse(Buffer.concat(chunks).toString('utf8')) }
+  } catch {
+    return { invalid: true }
+  }
+}
+
+/**
+ * 生成精确路由对象；handler 内自行做准入、方法、同源与 JSON 体积检查。
+ * getConnection 在每次请求时读取，以便 connection 服务热替换后仍能取到新实例。
+ */
+export function createUiRoute(bridge, getConnection) {
+  return {
+    kind: 'exact',
+    path: UI_RPC_PATH,
+    handler: async (req, res) => {
+      const rejection = bridgeAuthRejection(req, getConnection())
+      if (rejection !== undefined) {
+        writeJson(res, rejection || 503, { ok: false, error: 'host authentication required' })
+        return
+      }
+      if (!isSameOriginRequest(req)) {
+        writeJson(res, 403, { ok: false, error: 'requests must come from the same origin' })
+        return
+      }
+      if (req.method !== 'POST') {
+        writeJson(res, 405, { ok: false, error: 'method not allowed: use POST' })
+        return
+      }
+      const body = await readBody(req)
+      if (body.tooLarge) {
+        writeJson(res, 413, { ok: false, error: 'request body too large' })
+        return
+      }
+      if (body.invalid || !body.value || typeof body.value !== 'object' || typeof body.value.action !== 'string') {
+        writeJson(res, 400, { ok: false, error: 'malformed JSON body: expected { action, payload }' })
+        return
+      }
+      const result = await bridge.dispatch(body.value.action, body.value.payload ?? {})
+      if (result.ok) writeJson(res, 200, { ok: true, value: result.value })
+      else writeJson(res, result.status || 400, { ok: false, error: result.error || 'request failed' })
+    },
+  }
+}
+
+/**
+ * 把面板路由挂到宿主的 webServer 上。宿主没有 webServer 或没有 connection 时
+ * 路由仍可注册但所有请求都返回 503（失败关闭），不会暴露无鉴权接口。
+ */
+export function registerUiBridge(ctx, bridge) {
+  if (typeof ctx?.inject !== 'function') return
+  ctx.inject(['webServer'], (sctx) => {
+    let connectionContext = sctx
+    const injectAuth = typeof sctx.inject === 'function' ? sctx.inject.bind(sctx) : ctx.inject.bind(ctx)
+    injectAuth(['connection.authentication'], (actx) => {
+      connectionContext = actx
+      actx.effect(() => () => {
+        if (connectionContext === actx) connectionContext = sctx
+      })
+    })
+    sctx.effect(() => {
+      const webServer = sctx.get('webServer')
+      if (!webServer || typeof webServer.register !== 'function') return () => {}
+      const route = createUiRoute(bridge, () => {
+        try {
+          return typeof connectionContext.get === 'function' ? connectionContext.get('connection') : undefined
+        } catch {
+          return undefined
+        }
+      })
+      return webServer.register(route)
+    })
+  })
+}

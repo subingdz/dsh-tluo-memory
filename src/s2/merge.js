@@ -5,7 +5,7 @@
  * 合并/拆分的输出是结构化 JSON，程序逐条核对约束后再落库。
  * 约束核对必须在程序里做——模型说"可以合并"不算数，跨域、变长、降低置信度都要拦。
  */
-import { completeJson, describeFailure, resolveLowestEffort } from '../llm.js'
+import { completeJson, describeFailure, resolveAuxRoute, resolveLowestEffort } from '../llm.js'
 import { loadMerge } from './prompts.js'
 import { digest } from './tools.js'
 
@@ -177,15 +177,5 @@ export function buildMergeUser(group) {
 
 /** 合并/整理用的路由（与审查同一套解析）。 */
 export function resolveTidyRoute(ctx, config) {
-  if (config.llmProvider && config.llmModel) return { provider: config.llmProvider, model: config.llmModel }
-  try {
-    const el = ctx.get?.('agentDefaultModel')
-    if (el && typeof el.currentSelection === 'function') {
-      const sel = el.currentSelection()
-      if (sel?.provider && sel?.model) return { provider: sel.provider, model: sel.model }
-    }
-  } catch {
-    /* fall through */
-  }
-  return null
+  return resolveAuxRoute(ctx, config)
 }

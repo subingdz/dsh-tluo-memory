@@ -10,6 +10,7 @@ import { resolveRoute, completeJson, describeFailure, resolveLowestEffort } from
 import { DETECT_SYSTEM, buildDetectUser, normalizeDetect } from './detect.js'
 import { AUDIT_SYSTEM, buildAuditUser, normalizeAudit } from './audit.js'
 import { VERIFY_SYSTEM, buildVerifyUserFromCandidates, buildVerifyUserFromMaterial, normalizeVerify } from './verify.js'
+import { LIMITS } from './schema.js'
 
 function warn(ctx, tag, err) {
   try {
@@ -218,18 +219,40 @@ export async function runAudit({ ctx, store, config, agent, session, candidates 
     const c = candidates[i]
     const d = decisions[i]
     if (d.action === 'pass') {
+      const content = c.summary + (c.rationale ? '\n\n' + c.rationale : '')
+      // ③ 的"超长先拆"（ARCHITECTURE 8.1.1 第 15 条）：正文超 4,000 字符不进库，
+      // 记成 rejected 而不是硬截断——硬截断会丢后半段，且调用方看不出丢了。
+      if (content.length > LIMITS.contentChars) {
+        await store.patchCandidate(c.id, {
+          stage: 'rejected',
+          skipReason: 'audit:too-long',
+          auditResult: `reject:too-long(${content.length}>${LIMITS.contentChars})，应先拆成多条`,
+        })
+        continue
+      }
       const confidence = c.verifyVerdict === 'likely' ? 0.6 : 0.5
-      const mem = await store.createMemory({
-        domain: 'project',
-        domainKey: cwd,
-        content: c.summary + (c.rationale ? '\n\n' + c.rationale : ''),
-        summary: c.topic + '：' + c.summary.slice(0, 60),
-        confidence,
-        validity: 'valid',
-        needsReview: false,
-        provenance: { sessionId: c.sessionId, seqStart: c.seqStart, seqEnd: c.seqEnd },
-        sessionId: c.sessionId,
-      })
+      let mem
+      try {
+        mem = await store.createMemory({
+          domain: 'project',
+          domainKey: cwd,
+          content,
+          summary: c.topic + '：' + c.summary.slice(0, 60),
+          confidence,
+          validity: 'valid',
+          needsReview: false,
+          provenance: { sessionId: c.sessionId, seqStart: c.seqStart, seqEnd: c.seqEnd },
+          sessionId: c.sessionId,
+        })
+      } catch (err) {
+        // 长度闸门或其他写入校验失败：把候选标成 rejected 留痕，不吞成"什么都没发生"。
+        await store.patchCandidate(c.id, {
+          stage: 'rejected',
+          skipReason: 'audit:rejected-by-store',
+          auditResult: 'reject:' + (err?.message || 'store error').slice(0, 400),
+        })
+        continue
+      }
       await store.patchCandidate(c.id, { stage: 'audited', auditResult: 'pass:' + d.reason, memoryId: mem.id })
     } else {
       await store.patchCandidate(c.id, { stage: 'rejected', skipReason: 'audit:reject', auditResult: 'reject:' + d.reason })

@@ -8,7 +8,7 @@
  * 为什么用裸 LLM 而不是 agent：审查是只读诊断，不需要工具决策，
  * 出诊断之后由主流程 agent 拿工具去改（见 s2-scan.md 的"只出诊断不改"）。
  */
-import { completeJson, describeFailure, resolveLowestEffort } from '../llm.js'
+import { completeJson, describeFailure, resolveAuxRoute, resolveLowestEffort } from '../llm.js'
 import { FINDING_TYPES } from '../schema.js'
 import { loadScan } from './prompts.js'
 import { digest } from './tools.js'
@@ -74,39 +74,92 @@ export function normalizeFindings(obj, allowedIds) {
  * 跑一次审查。返回入库后的 finding 记录。
  * @param deps { ctx, store, config, runId, memories, signal }
  */
-export async function runScan({ ctx, store, config, runId, memories, signal }) {
-  if (!memories || memories.length === 0) return []
-  const route = resolveScanRoute(ctx, config)
-  if (!route) return []
+export async function runScan({ ctx, store, config, runId, memories, signal, stats }) {
+  // 诊断计数。审查是"跑完了但一条没报"最容易骗人的环节：没有这组数字，
+  // 就无法区分「查了、没毛病」「路由没解析出来」「每批都调用失败」。
+  const diag = stats || {}
+  diag.scanned = 0
+  diag.batches = 0
+  diag.failed = 0
+  diag.error = null
+
+  // 只审"活着的"知识。已经判失效/过时、已并入别处、或已存档（归属工作区关闭）的条目
+  // 不再是知识库的一部分；拿它们去比重复，只会产出"和一条 invalid 条目重复"这种
+  // 既不该执行、也无法执行的结论——2026-12-10 第 5 次真机，7 条 open 结论里有 6 条正是这种。
+  const live = (memories || []).filter(
+    (m) => m && !m.mergedInto && !m.archivedAt && m.validity !== 'invalid' && m.validity !== 'stale',
+  )
+  if (live.length === 0) {
+    diag.error = memories && memories.length ? 'no-live-memories' : 'empty-library'
+    return []
+  }
+  const route = resolveAuxRoute(ctx, config)
+  if (!route) {
+    diag.error = 'no-route'
+    return []
+  }
+  diag.route = route.provider + '/' + route.model
 
   let effort
   if (config.preferLowestReasoning !== false) {
     effort = await resolveLowestEffort(ctx, route.provider, route.model, signal)
   }
-  const batch = Math.max(5, Number(config.s2ScanBatchSize) || 40)
+  const batch = Math.max(3, Number(config.s2ScanBatchSize) || 12)
+  // 8.4.7 的"整次体检有 token 上限"：审查是低频批量任务，读不完留到下次。
+  const maxBatches = Math.max(1, Number(config.s2ScanMaxBatches) || 5)
+  const maxTokens = Math.max(2000, Number(config.s2ScanMaxTokens) || 8000)
   const collected = []
-  for (let i = 0; i < memories.length; i += batch) {
-    if (signal?.aborted) break
-    const slice = memories.slice(i, i + batch)
+
+  /** 真正发一次调用。计数放在这里，拆半重试时才数得准。 */
+  const callSlice = async (slice) => {
+    diag.batches++
+    return completeJson({
+      ctx,
+      provider: route.provider,
+      model: route.model,
+      system: loadScan(),
+      user: buildScanUser(slice, { backlogDays: config.s2BacklogDays }),
+      sessionId: 'tluo-memory-scan-' + (runId || 'run'),
+      maxTokens,
+      timeoutMs: Number(config.auditTimeoutMs) || 60000,
+      reasoningEffort: effort,
+    })
+  }
+
+  /**
+   * 审一小批，失败就拆半再试一次。
+   *
+   * 拆半而不是原样重试：这一层最常见的失败是输出被 maxTokens 截断（JSON 不完整），
+   * 原样重试会得到同样的截断；把批拆小，产出才收得住。只拆一层——再拆下去单批太小，
+   * 跨条目的 conflict / redundant 反而看不出来。
+   */
+  const scanSlice = async (slice, depth = 0) => {
+    if (signal?.aborted) return
     let obj
     try {
-      obj = await completeJson({
-        ctx,
-        provider: route.provider,
-        model: route.model,
-        system: loadScan(),
-        user: buildScanUser(slice, { backlogDays: config.s2BacklogDays }),
-        sessionId: 'tluo-memory-scan-' + (runId || 'run'),
-        maxTokens: Math.max(2000, Number(config.s2AuditMaxTokens) || 3000),
-        timeoutMs: Number(config.auditTimeoutMs) || 60000,
-        reasoningEffort: effort,
-      })
+      obj = await callSlice(slice)
     } catch (err) {
+      if (depth < 1 && slice.length > 4) {
+        const mid = Math.ceil(slice.length / 2)
+        diag.splits = (Number(diag.splits) || 0) + 1
+        ctx?.logger?.info?.(`[tluo-memory] s2 scan split ${slice.length} -> ${mid}+${slice.length - mid}`)
+        await scanSlice(slice.slice(0, mid), depth + 1)
+        await scanSlice(slice.slice(mid), depth + 1)
+        return
+      }
       // 一批失败不影响其他批（审查是增量诊断，丢一批只丢那批的发现）。
-      ctx?.logger?.warn?.(`[tluo-memory] s2 scan batch failed: ${describeFailure(err)}`)
-      continue
+      const reason = describeFailure(err)
+      diag.failed++
+      // 只留第一条失败原因：同一轮里通常全是同一个原因，全部拼起来反而看不动。
+      if (!diag.error) diag.error = reason
+      ctx?.logger?.warn?.(`[tluo-memory] s2 scan batch failed: ${reason}`)
+      return
     }
+    diag.scanned += slice.length
     for (const f of normalizeFindings(obj, slice.map((m) => m.id))) {
+      // 同一件问题已经有 open 的结论就不再报一遍。审查是周期性的，
+      // 没有这道闸，同一个冲突每周都会以新 id 重新入库一次。
+      if (store.findEquivalentOpenFinding(f.type, f.memoryIds)) continue
       const rec = {
         id: shortId('fnd', (runId || '') + ':' + f.type + ':' + f.memoryIds.join(',') + ':' + Date.now()),
         runId: runId || '',
@@ -122,22 +175,19 @@ export async function runScan({ ctx, store, config, runId, memories, signal }) {
       collected.push(rec)
     }
   }
+
+  for (let i = 0, n = 0; i < live.length && n < maxBatches; i += batch, n++) {
+    await scanSlice(live.slice(i, i + batch))
+  }
   return collected
 }
 
-/** 审查用的路由：优先 agentDefaultModel，其次配置覆写。审查不绑定任何会话。 */
+/**
+ * 审查用的路由。保留这个导出是为了兼容既有测试与调用方，
+ * 实现统一走 `resolveAuxRoute`（三层回退，见 llm.js 里的说明）。
+ */
 export function resolveScanRoute(ctx, config) {
-  if (config.llmProvider && config.llmModel) return { provider: config.llmProvider, model: config.llmModel }
-  try {
-    const el = ctx.get?.('agentDefaultModel')
-    if (el && typeof el.currentSelection === 'function') {
-      const sel = el.currentSelection()
-      if (sel?.provider && sel?.model) return { provider: sel.provider, model: sel.model }
-    }
-  } catch {
-    /* fall through */
-  }
-  return null
+  return resolveAuxRoute(ctx, config)
 }
 
 /**
@@ -150,6 +200,9 @@ export function detectBacklog(memories, { backlogDays, now = Date.now() }) {
   const out = []
   for (const m of memories) {
     if (m.mergedInto) continue
+    // 退场的条目（已归档 / 已失效 / 已过时）不再可处理，不能生成「待复核」积压；
+    // 否则它们会永远挂在 open findings 里，成为只增不减的脏数据。
+    if (m.archivedAt || m.validity === 'invalid' || m.validity === 'stale') continue
     if (!m.needsReview && !m.questioned) continue
     const since = typeof m.questionedAt === 'number' ? m.questionedAt : m.updatedAt
     if (!Number.isFinite(since)) continue
@@ -175,8 +228,7 @@ export async function saveBacklogFindings({ store, runId, memories, backlogDays 
   const saved = []
   for (const h of hits) {
     // 同一条记忆同一类问题只留一条 open，避免每次运行都堆一条。
-    const dup = store.openFindings().find((f) => f.type === 'review-backlog' && f.memoryIds[0] === h.memoryIds[0])
-    if (dup) continue
+    if (store.findEquivalentOpenFinding(h.type, h.memoryIds)) continue
     const rec = {
       id: shortId('fnd', 'backlog:' + h.memoryIds[0] + ':' + Date.now()),
       runId: runId || '',
@@ -193,4 +245,3 @@ export async function saveBacklogFindings({ store, runId, memories, backlogDays 
   }
   return saved
 }
-

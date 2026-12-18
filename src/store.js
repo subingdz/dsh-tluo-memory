@@ -1,18 +1,108 @@
 import { fingerprintOf, shortId } from './util/fingerprint.js'
 import { withKey, upsert } from './util/cas.js'
+import { LIMITS } from './schema.js'
+import { FEEDBACK_LOCK_KEY, creditOfScore, penaltyOfScore, round4 } from './reinforce.js'
+import { emptyForgetCounts, forgetTokens, redactText } from './forget.js'
+
+/**
+ * owner 亲手录入的记忆（origin='owner'）：原文与归属只能由 owner 自己改。
+ *
+ * 程序与整理 agent 仍可改打分、档位、置信度、有效性与举旗等派生字段
+ * （因此这些字段不在此列表里）；但正文、摘要、关键词、作用域与身份字段一旦被
+ * 程序改写，就不再是 owner 当初写的那条记忆。合并/拆分另有整条禁令。
+ */
+export const OWNER_PROTECTED_FIELDS = Object.freeze([
+  'content',
+  'summary',
+  'keywords',
+  'domain',
+  'domainKey',
+  'fingerprint',
+  'origin',
+  'provenance',
+  'duplicateOf',
+  'mergedInto',
+])
+
+/** 返回本次 patch 中不允许程序改动的 owner 原文/归属字段。 */
+export function protectedOwnerFields(memory, patch, actor = 'system') {
+  if (!memory || memory.origin !== 'owner' || actor === 'owner' || !patch || typeof patch !== 'object') return []
+  return Object.keys(patch).filter((k) => OWNER_PROTECTED_FIELDS.includes(k))
+}
+
+function assertOwnerPatchAllowed(memory, patch, actor) {
+  const blocked = protectedOwnerFields(memory, patch, actor)
+  if (blocked.length) {
+    throw new Error(
+      `owner manual memory ${memory.id} is read-only for agents: cannot change ${blocked.join(', ')}; only the owner may edit its original text, summary, keywords or scope`,
+    )
+  }
+}
+
+/**
+ * 写入侧的长度闸门（ARCHITECTURE 8.1.1 第 15 条）。
+ *
+ * 为什么在这里而不是在提示词里：mnemon 的事故就是"只有提示词、没有代码兜底"，
+ * 于是整段回答被当成一条记忆写进去，占掉 78% 的常驻预算。超限时**拒绝写入并报错**，
+ * 让写者去拆，而不是静默截断——静默截断会让调用方以为写成功了。
+ */
+function assertLengths({ content, summary }) {
+  if (typeof content === 'string' && content.length > LIMITS.contentChars) {
+    throw new Error(
+      `memory content too long: ${content.length} chars > ${LIMITS.contentChars}; split it into several memories`,
+    )
+  }
+  if (typeof summary === 'string' && summary.length > LIMITS.summaryChars) {
+    throw new Error(`memory summary too long: ${summary.length} chars > ${LIMITS.summaryChars}`)
+  }
+}
+
+/** 关键词入库前的清洗：去空白、去空串、去重、截断到上限。只存原文，不归一化。 */
+function cleanKeywords(input) {
+  if (!Array.isArray(input)) return []
+  const seen = new Set()
+  const out = []
+  for (const raw of input) {
+    const kw = String(raw ?? '').trim()
+    if (!kw) continue
+    if (seen.has(kw)) continue
+    seen.add(kw)
+    out.push(kw)
+    if (out.length >= LIMITS.keywords) break
+  }
+  return out
+}
+
+/** 写入前对 patch 做同样的长度/关键词校验，返回可以安全落盘的副本。 */
+function sanitizePatch(patch) {
+  if (!patch || typeof patch !== 'object') return {}
+  const out = { ...patch }
+  if ('content' in out || 'summary' in out || 'keywords' in out) {
+    assertLengths({ content: out.content, summary: out.summary })
+  }
+  if ('keywords' in out) out.keywords = cleanKeywords(out.keywords)
+  return out
+}
 
 /**
  * 记忆库读写层：两张业务表 + 一张水位表。所有写都在 withKey(会话/记忆) 内做，
  * 保证与 DSH 的"每 domain 一条写入链"叠加后，get→判→put/update 无竞态。
  */
 export class Store {
-  constructor({ memories, candidates, progress, findings, runs, s2state }) {
+  constructor({ memories, candidates, progress, findings, runs, s2state, bplans, pins, feedback, feedbackstats, reinforce, forgetlog, mergeproposals }) {
     this.memories = memories
     this.candidates = candidates
     this.progress = progress
     this.findings = findings
     this.runs = runs
     this.s2state = s2state
+    this.bplans = bplans
+    this.pins = pins
+    this.feedback = feedback
+    this.feedbackstats = feedbackstats
+    this.reinforce = reinforce
+    this.forgetlog = forgetlog
+    this.mergeproposals = mergeproposals
   }
 
   getProgress(sessionId) {
@@ -90,6 +180,17 @@ export class Store {
     return out
   }
 
+  /** 某会话的全部候选（idle 角色的阅读材料与"待处理"清单都从这里来）。 */
+  candidatesOfSession(sessionId) {
+    const out = []
+    for (const [id, c] of this.candidates.entries()) {
+      if (c.sessionId !== sessionId) continue
+      out.push({ id, ...c })
+    }
+    out.sort((a, b) => (a.turn || 0) - (b.turn || 0) || (a.createdAt || 0) - (b.createdAt || 0))
+    return out
+  }
+
   /** 存在则更新候选，不存在则忽略。 */
   async patchCandidate(id, patch) {
     await withKey('cand:' + id, async () => {
@@ -109,8 +210,11 @@ export class Store {
    * 由一条内容生成记忆（带指纹、版本 1、需求复核标记）。
    * 撞同指纹时仍写，但标 duplicateOf（见 ARCHITECTURE 5 / fig11 裁决表）。
    */
-  async createMemory({ domain, domainKey, content, summary, confidence, validity, needsReview, provenance, sessionId }) {
-    const fp = fingerprintOf(content)
+  async createMemory({ domain, domainKey, content, summary, keywords, confidence, validity, needsReview, provenance, sessionId, origin = 'derived', recall, salience }) {
+    const text = String(content ?? '')
+    const sum = String(summary ?? '')
+    assertLengths({ content: text, summary: sum, keywords })
+    const fp = fingerprintOf(text)
     const now = Date.now()
     // id 必须全局唯一：不能只用 fp 派生，否则两个会话产出同指纹内容时会互相覆盖（本表是 append 型，重复靠 duplicateOf 标）。
     const id = shortId('mem', sessionId + ':' + fp + ':' + now + ':' + Math.random())
@@ -119,8 +223,12 @@ export class Store {
       id,
       domain,
       domainKey: domainKey || '',
-      content,
-      summary: summary || content.slice(0, 120),
+      origin: origin === 'owner' ? 'owner' : 'derived',
+      content: text,
+      summary: sum || text.slice(0, 120),
+      keywords: cleanKeywords(keywords),
+      ...(recall ? { recall } : {}),
+      ...(typeof salience === 'number' ? { salience } : {}),
       confidence: Math.max(0, Math.min(1, confidence)),
       validity: validity || 'valid',
       fingerprint: fp,
@@ -145,11 +253,48 @@ export class Store {
     return rec
   }
 
-  async patchMemory(id, patch) {
+  async patchMemory(id, patch, { actor = 'system' } = {}) {
+    const safe = sanitizePatch(patch)
     await withKey('mem:' + id, async () => {
       const cur = this.memories.get(id)
       if (!cur) return
-      await this.memories.update(id, () => ({ ...cur, ...patch, version: cur.version + 1, updatedAt: Date.now() }))
+      assertOwnerPatchAllowed(cur, safe, actor)
+      await this.memories.update(id, () => ({ ...cur, ...safe, version: cur.version + 1, updatedAt: Date.now() }))
+    })
+  }
+
+  /**
+   * 带版本校验的改：给"我读完到我要写"之间可能被别人插队的地方用。
+   *
+   * `expectVersion` 是调用方读到的那一版；写的时候如果已经不是这一版，
+   * 说明有另一条流程先改了它。这时**不覆盖**，而是把这条标成「被质疑」，
+   * 把最新内容留给下一个读它的人判断——这正是"不一致就举旗"的落点。
+   */
+  async applyMemoryPatch(id, patch, { expectVersion, by, note, actor = 'system' } = {}) {
+    const safe = sanitizePatch(patch)
+    return withKey('mem:' + id, async () => {
+      const cur = this.memories.get(id)
+      if (!cur) return { status: 'missing' }
+      assertOwnerPatchAllowed(cur, safe, actor)
+      if (typeof expectVersion === 'number' && cur.version !== expectVersion) {
+        await this.memories.update(id, () => ({
+          ...cur,
+          questioned: true,
+          questionedBy: by || 'conflict',
+          questionedNote: note || '两条流程同时改这一条，保留后写入的内容并标为被质疑',
+          questionedAt: Date.now(),
+          version: cur.version + 1,
+          updatedAt: Date.now(),
+        }))
+        return { status: 'conflicted', memory: this.memories.get(id) }
+      }
+      await this.memories.update(id, () => ({
+        ...cur,
+        ...safe,
+        version: cur.version + 1,
+        updatedAt: Date.now(),
+      }))
+      return { status: 'updated', memory: this.memories.get(id) }
     })
   }
 
@@ -162,6 +307,8 @@ export class Store {
     return withKey('mem:' + id, async () => {
       const cur = this.memories.get(id)
       if (!cur) return null
+      // 迟到举旗只写 questioned 元数据，不能刷新退场时间，否则会无限推迟 ⑧ 的保留期。
+      const retired = !!(cur.mergedInto || cur.archivedAt || cur.validity === 'invalid' || cur.validity === 'stale')
       await this.memories.update(id, () => ({
         ...cur,
         questioned: true,
@@ -169,7 +316,7 @@ export class Store {
         questionedNote: note || null,
         questionedAt: Date.now(),
         version: cur.version + 1,
-        updatedAt: Date.now(),
+        updatedAt: retired ? cur.updatedAt : Date.now(),
       }))
       return this.memories.get(id)
     })
@@ -315,13 +462,15 @@ export class Store {
   flaggedMemories() {
     const out = []
     for (const [id, m] of this.memories.entries()) {
+      // 只统计仍可处理的条目：已合并/归档/失效/过时的条目即使残留旧旗标，也不再是待办。
+      if (m.mergedInto || m.archivedAt || m.validity === 'invalid' || m.validity === 'stale') continue
       if (m.needsReview || m.questioned) out.push({ id, ...m })
     }
     return out
   }
 
   /** 合并：保留 keep，其余并入并标 mergedInto。 */
-  async mergeMemories({ keepId, mergeIds, content, summary, confidence, confidenceFloor }) {
+  async mergeMemories({ keepId, mergeIds, content, summary, confidence, confidenceFloor, actor = 'system' }) {
     const keep = this.memories.get(keepId)
     if (!keep) return null
     const merged = []
@@ -329,6 +478,11 @@ export class Store {
       const victim = this.memories.get(id)
       if (!victim || id === keepId) continue
       merged.push(id)
+    }
+    if (actor !== 'owner' && (keep.origin === 'owner' || merged.some((id) => this.memories.get(id)?.origin === 'owner'))) {
+      throw new Error(
+        `owner manual memory cannot be merged or split by agents; ask the owner to edit or approve the merge in the settings panel (${keepId})`,
+      )
     }
     for (const id of merged) {
       await withKey('mem:' + id, async () => {
@@ -348,14 +502,19 @@ export class Store {
       // 合并不能提高可信度：取被合并各条里最低的那个。
       confidence: typeof confidenceFloor === 'number' ? Math.min(confidenceFloor, confidence ?? confidenceFloor) : confidence,
       fingerprint: fingerprintOf(content),
-    })
+    }, { actor })
     return { keepId, merged }
   }
 
   /** 拆分：原条标 mergedInto 指向第一条拆出的，拆出的各条独立。 */
-  async splitMemory({ sourceId, parts, sessionId }) {
+  async splitMemory({ sourceId, parts, sessionId, actor = 'system' }) {
     const src = this.memories.get(sourceId)
     if (!src) return null
+    if (actor !== 'owner' && src.origin === 'owner') {
+      throw new Error(
+        `owner manual memory cannot be merged or split by agents; ask the owner to edit or approve the split in the settings panel (${sourceId})`,
+      )
+    }
     const created = []
     for (const p of parts) {
       const rec = await this.createMemory({
@@ -368,13 +527,39 @@ export class Store {
         needsReview: src.needsReview,
         provenance: src.provenance,
         sessionId,
+        // 拆分不得洗掉来源身份：未来仅 owner 授权的拆分也应继续标为人工记忆。
+        origin: src.origin === 'owner' ? 'owner' : 'derived',
       })
       created.push(rec)
     }
     if (created.length > 0) {
-      await this.patchMemory(sourceId, { mergedInto: created[0].id })
+      await this.patchMemory(sourceId, { mergedInto: created[0].id }, { actor })
     }
     return { sourceId, created: created.map((r) => r.id) }
+  }
+
+  /** 列出合并申请；可按状态过滤。表缺失（旧库/旧单测）时当作空表。 */
+  listMergeProposals({ status } = {}) {
+    if (!this.mergeproposals || typeof this.mergeproposals.entries !== 'function') return []
+    const out = []
+    for (const [, rec] of this.mergeproposals.entries()) {
+      if (status && rec.status !== status) continue
+      out.push({ ...rec })
+    }
+    out.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0) || String(a.id).localeCompare(String(b.id)))
+    return out
+  }
+
+  getMergeProposal(id) {
+    if (!this.mergeproposals || typeof this.mergeproposals.get !== 'function') return null
+    const rec = this.mergeproposals.get(id)
+    return rec ? { ...rec } : null
+  }
+
+  async saveMergeProposal(rec) {
+    if (!this.mergeproposals) return null
+    await withKey('mergeproposal:' + rec.id, () => this.mergeproposals.put(rec.id, rec))
+    return rec
   }
 
   // ---------------- findings / runs / 主流程状态 ----------------
@@ -398,6 +583,290 @@ export class Store {
     return out
   }
 
+  /**
+   * 找一条"同一类问题 + 同一组记忆"的未处理结论。
+   *
+   * 没有这个判据，审查每跑一次就把同样的冲突再报一遍——`runScan` 生成的
+   * finding id 带 `Date.now()`，同一件事每次都是新 id，`findings` 表会
+   * 无界增长，`memory_s2_findings` 也就退化成噪音列表。
+   *
+   * 比较用排序后的 id 集合：审查报 [a,b] 还是 [b,a] 是同一件事。
+   */
+  findEquivalentOpenFinding(type, memoryIds) {
+    const want = [...memoryIds].map(String).sort().join('\u0000')
+    for (const [, f] of this.findings.entries()) {
+      if (f.status !== 'open' || f.type !== type) continue
+      const got = [...(f.memoryIds || [])].map(String).sort().join('\u0000')
+      if (got === want) return f
+    }
+    return null
+  }
+
+  /**
+   * 结清挂在某些记忆名下的 open 结论。
+   *
+   * 改动本身就是"处理过了"的证据——`memory_update` 改过、`memory_forget` 判死、
+   * `memory_confirm` 确认，这三种动作只要落在某条记忆上，挂在它名下的结论就该
+   * 结清。没被碰过的结论保持 open，下一轮还会出现在提示词里，这正是我们要的
+   * "旧账不会被悄悄丢掉"。
+   *
+   * 只有"不需要任何改动"的结论才走 `dismissFindings`（另一条路径，必须带理由）。
+   * 两条路径分开：applied 证明有人动过手，dismissed 证明有人看过并说不用动。
+   * 全是 dismissed、从不 applied，说明审查在报噪音。
+   *
+   * @returns 结清的条数
+   */
+  async settleFindingsFor(memoryIds, status = 'applied') {
+    const touched = new Set((memoryIds || []).map(String))
+    if (touched.size === 0) return 0
+    let n = 0
+    for (const [id, f] of this.findings.entries()) {
+      if (f.status !== 'open') continue
+      if (!(f.memoryIds || []).some((x) => touched.has(String(x)))) continue
+      await this.patchFinding(id, { status })
+      n++
+    }
+    return n
+  }
+
+  /**
+   * 判掉一条审查结论：复核后确定它不成立、或问题已经不存在。
+   *
+   * 为什么需要这个动作：`settleFindingsFor` 只在记忆被改动时结清结论，可有些
+   * 结论根本不需要改动——审查误报、或它报的重复关系其实早就处理完了。这类结论
+   * 会一直 open：每轮重新塞进提示词（上限 40 条），还会靠
+   * `findEquivalentOpenFinding` 把将来同类型的真问题永久压住。
+   * 2026-12-10 第 5 次真机就撞上了这个死角：7 条结论里 6 条是"和一条已判失效的
+   * 条目重复"，agent 判断得对，却没有任何工具能把它们关掉。
+   *
+   * 与 `settleFindingsFor` 的分工：改动了记忆 → applied；没改动也不需要改动 → dismissed。
+   * 两个都要留痕，理由不一样。
+   */
+  async dismissFindings(ids, { by = 's2', note = '' } = {}) {
+    const reason = String(note || '').trim()
+    if (!reason) throw new Error('dismissFindings: a reason is required')
+    let n = 0
+    for (const raw of ids || []) {
+      const id = String(raw)
+      const cur = this.findings.get(id)
+      if (!cur || cur.status !== 'open') continue
+      await this.patchFinding(id, {
+        status: 'dismissed',
+        dismissedAt: Date.now(),
+        dismissedBy: by,
+        dismissNote: reason.slice(0, 300),
+      })
+      n++
+    }
+    return n
+  }
+
+  /**
+   * 程序判掉"指控对象已经不在知识库里"的结论。
+   *
+   * 这一类不需要模型判断：结论涉及的记忆全都已 `invalid` / `stale` / 已合并，
+   * 问题本身就不存在了——删一条已经失效的重复条目没有意义，报告"它和一条
+   * 失效条目重复"也没有意义。2026-12-10 第 6 次真机：agent 逐条核完 8 组，
+   * 报告里写得清清楚楚"被指控的那条都已为 invalid 且带已并入标记"，却没有
+   * 调 `memory_dismiss` 逐条判掉（模型天然不把"记账"当动作），于是这 8 条继续
+   * open。机械可判的事不该指望模型去做。
+   *
+   * 与 `dismissFindings` 的分工：那个是"看过、判断不成立"，要理由；这个是
+   * "对象已经没了"，纯结构判断。两者都留痕，`dismissedBy` 区分。
+   */
+  async autoDismissMootFindings() {
+    let n = 0
+    for (const [id, f] of this.findings.entries()) {
+      if (f.status !== 'open') continue
+      const ids = f.memoryIds || []
+      if (ids.length === 0) continue
+      const dead = (mid) => {
+        const m = this.memories.get(String(mid))
+        if (!m) return true
+        return !!m.mergedInto || m.validity === 'invalid' || m.validity === 'stale'
+      }
+      // 两种"问题已经不存在"：
+      //   ① 全部对象都没了（结论失去了指控对象）；
+      //   ② 这是一条 redundant（"这几条重复"），而其中至少一条已经失效/并入——
+      //      重复关系早就处理完了，再合并只能合到一条失效条目上。
+      //
+      // ② 是 2026-12-10 第 7 次真机补的：5 条 open 里 4 条是 redundant，每组都是
+      // "活的保留条目 + 已 invalid 的重复条目"，① 判不出来（保留那条是活的），
+      // agent 也每轮只能判"不成立"却关不掉。类型本身就是判据，不必问模型。
+      const moot =
+        ids.every(dead) || (f.type === 'redundant' && ids.some(dead))
+      if (!moot) continue
+      await this.patchFinding(id, {
+        status: 'dismissed',
+        dismissedAt: Date.now(),
+        dismissedBy: 'auto',
+        dismissNote:
+          f.type === 'redundant' && !ids.every(dead)
+            ? '重复对里的另一方已失效/已合并，重复关系已经处理完毕'
+            : '涉及的记忆都已失效/过时/已合并，问题不再存在',
+      })
+      n++
+    }
+    return n
+  }
+
+  /**
+   * 按"任意引用"判掉结论：既接受结论 id，也接受结论涉及的记忆 id。
+   *
+   * 为什么需要这层：第 7 次真机里 agent **十次**调 `memory_dismiss`，每次都被
+   * 判掉 0 条——它照着提示词里唯一能看见的东西（记忆 id）去拼，拼出了记忆 id、
+   * 成对记忆 id、构造的 `redundant:mem-a,mem-b`、序号 1..5，甚至空串，全都不命中。
+   * 它最后的 report 写着"tool keys on finding ids that this material renders as blank"。
+   *
+   * 两头都得补：提示词把结论 id 渲染出来（`renderFindings`），工具也得接受记忆 id
+   * 这种"模型自然会用的引用"。按结论 id 精确命中优先，剩下的引用再按 memoryIds 匹配。
+   */
+  async dismissFindingsByRefs(refs, { by = 's2', note = '' } = {}) {
+    const list = (refs || []).map((x) => String(x).trim()).filter(Boolean)
+    if (list.length === 0) return 0
+    const targets = new Set()
+    const leftovers = []
+    for (const ref of list) {
+      const cur = this.findings.get(ref)
+      if (cur && cur.status === 'open') targets.add(ref)
+      else leftovers.push(ref)
+    }
+    if (leftovers.length > 0) {
+      const set = new Set(leftovers)
+      for (const [id, f] of this.findings.entries()) {
+        if (f.status !== 'open') continue
+        if ((f.memoryIds || []).some((m) => set.has(String(m)))) targets.add(id)
+      }
+    }
+    return this.dismissFindings([...targets], { by, note })
+  }
+
+
+  /**
+   * 清理增长型表（ARCHITECTURE 8.1.1 第 16 条）。
+   *
+   * 为什么必须有：这个 domain 是**单 JSON、每次写全量重写**（见 8.1.1 第 11 条），
+   * 表越大每次写越慢；而候选料、runs、已结 findings 都是只增不减的。实测 candidates
+   * 已经涨到 376 条 / 335KB，仅次于 memories。
+   *
+   * 规则（2026-12-12 拍板）：候选留 90 天且总量 ≤2,000；runs 留最近 200 次；
+   * findings 只清已结（applied/dismissed）且超 90 天的，**open 的永远留着**。
+   * `stage === 'pending'` 的候选不按年龄清——它还在等审。
+   */
+  async prune({
+    now = Date.now(),
+    candidatesMaxAgeMs = 90 * 864e5,
+    candidatesMax = 2000,
+    runsMax = 200,
+    findingsMaxAgeMs = 90 * 864e5,
+  } = {}) {
+    const removed = { candidates: 0, runs: 0, findings: 0 }
+
+    const cands = [...this.candidates.entries()].map(([id, c]) => ({ id, c }))
+    const drop = new Set(
+      cands.filter((x) => x.c.stage !== 'pending' && now - (x.c.createdAt || 0) > candidatesMaxAgeMs).map((x) => x.id),
+    )
+    const remain = cands.filter((x) => !drop.has(x.id))
+    if (remain.length > candidatesMax) {
+      remain.sort((a, b) => (a.c.createdAt || 0) - (b.c.createdAt || 0))
+      for (const x of remain.slice(0, remain.length - candidatesMax)) drop.add(x.id)
+    }
+    if (drop.size > 0) {
+      await this.candidates.deleteMany([...drop])
+      removed.candidates = drop.size
+    }
+
+    const runs = [...this.runs.entries()].map(([id, r]) => ({ id, r }))
+    if (runs.length > runsMax) {
+      runs.sort((a, b) => (b.r.startedAt || 0) - (a.r.startedAt || 0))
+      const ids = runs.slice(runsMax).map((x) => x.id)
+      await this.runs.deleteMany(ids)
+      removed.runs = ids.length
+    }
+
+    const oldFindings = [...this.findings.entries()]
+      .filter(([, f]) => f.status !== 'open' && now - (f.createdAt || 0) > findingsMaxAgeMs)
+      .map(([id]) => id)
+    if (oldFindings.length > 0) {
+      await this.findings.deleteMany(oldFindings)
+      removed.findings = oldFindings.length
+    }
+
+    return removed
+  }
+
+  /**
+   * 存档一条记忆：工作区关闭时由 timer 调用。**不改 validity**——存档只表示
+   * "归属的工作区没了，先收起来"，不表示这条记忆是错的。存档后默认不参与召回，
+   * 但 `memory_migrate` 可以把它迁到新工作区并恢复。
+   */
+  async archiveMemory(id, reason, { actor = 'system' } = {}) {
+    return withKey('mem:' + id, async () => {
+      const cur = this.memories.get(id)
+      if (!cur || cur.archivedAt) return null
+      if (actor !== 'owner' && cur.origin === 'owner') {
+        throw new Error(`owner manual memory ${id} is archived only by the owner; agents cannot archive or move it`)
+      }
+      await this.memories.update(id, () => ({
+        ...cur,
+        archivedAt: Date.now(),
+        archivedReason: reason || null,
+        version: cur.version + 1,
+        updatedAt: Date.now(),
+      }))
+      return this.memories.get(id)
+    })
+  }
+
+  /** 迁移一条记忆到新工作区：改归属、清存档、留迁移痕迹。 */
+  async migrateMemory(id, { domainKey, from }, { actor = 'system' } = {}) {
+    return withKey('mem:' + id, async () => {
+      const cur = this.memories.get(id)
+      if (!cur) return null
+      if (actor !== 'owner' && cur.origin === 'owner') {
+        throw new Error(`owner manual memory ${id} is migrated only by the owner; agents cannot archive or move it`)
+      }
+      await this.memories.update(id, () => ({
+        ...cur,
+        domain: 'project',
+        domainKey,
+        archivedAt: null,
+        archivedReason: null,
+        migratedFrom: from || cur.migratedFrom || null,
+        migratedAt: Date.now(),
+        version: cur.version + 1,
+        updatedAt: Date.now(),
+      }))
+      return this.memories.get(id)
+    })
+  }
+
+  /**
+   * 撤销一次迁移：把记忆还原到 `migratedFrom` 记录的原始归属。
+   * **仅供调测**（由 `s2AllowRevert` 开关把关），正常使用不应出现。
+   */
+  async revertMemory(id, { domain, domainKey }, { actor = 'system' } = {}) {
+    return withKey('mem:' + id, async () => {
+      const cur = this.memories.get(id)
+      if (!cur) return null
+      if (actor !== 'owner' && cur.origin === 'owner') {
+        throw new Error(`owner manual memory ${id} is migrated only by the owner; agents cannot archive or move it`)
+      }
+      await this.memories.update(id, () => ({
+        ...cur,
+        domain,
+        domainKey,
+        archivedAt: null,
+        archivedReason: null,
+        migratedFrom: null,
+        migratedAt: null,
+        version: cur.version + 1,
+        updatedAt: Date.now(),
+      }))
+      return this.memories.get(id)
+    })
+  }
+
   async startRun(rec) {
     await withKey('run:' + rec.id, () => this.runs.put(rec.id, rec))
     return rec
@@ -407,7 +876,9 @@ export class Store {
     await withKey('run:' + id, async () => {
       const cur = this.runs.get(id)
       if (!cur) return
-      await this.runs.update(id, () => ({ ...cur, ...patch, endedAt: Date.now() }))
+      // 收尾耗时可能远晚于 agent 收工（tidy / 存档都在 report 之后），
+      // 调用方给了 endedAt 就用它，否则取当前时间（ARCHITECTURE 12.3）。
+      await this.runs.update(id, () => ({ ...cur, ...patch, endedAt: typeof patch?.endedAt === 'number' ? patch.endedAt : Date.now() }))
     })
   }
 
@@ -472,5 +943,659 @@ export class Store {
       }
       await this.s2state.update('global', () => ({ ...cur, ...patch, updatedAt: now }))
     })
+  }
+
+  /**
+   * B 通道的会话级名单（`bplans` 表，键 = 会话 id）。
+   *
+   * 两个写入方各写自己那部分：idle 慢判断整份替换 `source='idle'` 的条目；
+   * 主对话的 memory_use 按 id 增改 `source='model'` 的条目。互不覆盖。
+   * 没有该表（老的单测/精简 Store）时当作空名单。
+   */
+  getBPlan(sessionId) {
+    const empty = { sessionId: String(sessionId || ''), items: [], updatedAt: 0 }
+    if (!this.bplans || !sessionId) return empty
+    const rec = this.bplans.get(sessionId)
+    if (!rec) return empty
+    return { ...rec, items: Array.isArray(rec.items) ? rec.items.map((x) => ({ ...x })) : [] }
+  }
+
+  /** 用一份新名单替换某个写入方的全部条目（另一方保留）。条目由调用方组好：{id, score, reason, source, ttlTurns, createdAt}。 */
+  async replaceBPlan(sessionId, source, items) {
+    if (!this.bplans || !sessionId) return
+    await withKey('bplan:' + sessionId, async () => {
+      const cur = this.bplans.get(sessionId)
+      // ⑧：已遗忘的记忆不得借名单写回；顺手清掉旧名单里指向已不存在记忆的条目。
+      const alive = (x) => Boolean(x?.id && this.memories?.get(x.id))
+      const kept = (cur?.items || []).filter((x) => x.source !== source && alive(x))
+      const fresh = (Array.isArray(items) ? items : []).filter(alive)
+      const all = [...kept, ...fresh]
+      if (all.length === 0) {
+        if (cur) await this.bplans.deleteMany([sessionId])
+        return
+      }
+      const record = { sessionId, items: all, updatedAt: Date.now() }
+      if (cur) await this.bplans.update(sessionId, () => record)
+      else await this.bplans.put(sessionId, record)
+    })
+  }
+
+  /** 加/改一条名单条目（同 source 同 id 覆盖）。 */
+  async upsertBPlanItem(sessionId, item) {
+    if (!this.bplans || !sessionId || !item?.id) return
+    if (!this.memories?.get(item.id)) return
+    await withKey('bplan:' + sessionId, async () => {
+      const cur = this.bplans.get(sessionId)
+      // ⑧：写名单前在锁内复核记忆仍存在；同时剔除指向已遗忘记忆的旧条目。
+      if (!this.memories?.get(item.id)) return
+      const kept = (cur?.items || []).filter(
+        (x) => x.id !== item.id && Boolean(this.memories?.get(x.id)),
+      )
+      const record = { sessionId, items: [...kept, item], updatedAt: Date.now() }
+      if (cur) await this.bplans.update(sessionId, () => record)
+      else await this.bplans.put(sessionId, record)
+    })
+  }
+
+  // ─────────────────────────── ⑥ 人工置顶 pins ───────────────────────────
+
+  /** 全部人工置顶文本（无表→[]）。作用域解析在 pinned.js 做。 */
+  listPins() {
+    if (!this.pins) return []
+    return [...this.pins.entries()].map(([, rec]) => ({ ...rec }))
+  }
+
+  getPin(id) {
+    if (!this.pins || !id) return null
+    const rec = this.pins.get(id)
+    return rec ? { ...rec } : null
+  }
+
+  /** 新增或更新（保留 createdAt，刷新 updatedAt）。返回落盘后的记录。 */
+  async savePin(pin) {
+    if (!this.pins || !pin?.id) return null
+    let saved = null
+    await withKey('pin:' + pin.id, async () => {
+      const now = Date.now()
+      const cur = this.pins.get(pin.id)
+      if (cur) {
+        const next = {
+          ...cur,
+          scope: pin.scope,
+          scopeKey: pin.scopeKey ?? '',
+          content: pin.content,
+          updatedAt: now,
+        }
+        await this.pins.update(pin.id, () => next)
+        saved = next
+      } else {
+        const rec = {
+          id: pin.id,
+          scope: pin.scope,
+          scopeKey: pin.scopeKey ?? '',
+          content: pin.content,
+          createdAt: now,
+          updatedAt: now,
+        }
+        await this.pins.put(pin.id, rec)
+        saved = rec
+      }
+    })
+    return saved ? { ...saved } : null
+  }
+
+  async removePin(id) {
+    if (!this.pins || !id) return false
+    let existed = false
+    await withKey('pin:' + id, async () => {
+      existed = Boolean(this.pins.get(id))
+      if (existed) await this.pins.deleteMany([id])
+    })
+    return existed
+  }
+
+  // ─────────────────────────── ⑥ 使用与反馈 ───────────────────────────
+
+  /**
+   * 曝光事实（B 索引注入 / A 常驻块）：按 会话×记忆 聚合一行、count 递增。
+   * 返回本次实际写入的条数（0 表示无表或缺参）。
+   */
+  async recordExposure(sessionId, memoryIds) {
+    if (!this.feedback || !sessionId) return 0
+    const ids = [...new Set((Array.isArray(memoryIds) ? memoryIds : []).filter(Boolean).map(String))]
+    if (ids.length === 0) return 0
+    let written = 0
+    // 与 foldFeedback / ⑦ 强化 / ⑧ 遗忘共用一把账本锁：既不能在折叠按旧快照删行时吞掉
+    // 并发新增的次数，也不能给已被遗忘的记忆重新写出一条幽灵曝光。
+    await withKey(FEEDBACK_LOCK_KEY, async () => {
+      const now = Date.now()
+      for (const memoryId of ids) {
+        if (!this.memories?.get(memoryId)) continue
+        const key = 'exp:' + sessionId + ':' + memoryId
+        const cur = this.feedback.get(key)
+        if (cur) {
+          const next = { ...cur, count: (cur.count || 1) + 1, updatedAt: now }
+          await this.feedback.update(key, () => next)
+        } else {
+          const rec = {
+            id: key,
+            sessionId,
+            memoryId,
+            kind: 'exposed',
+            source: 'program',
+            count: 1,
+            score: null,
+            note: null,
+            createdAt: now,
+            updatedAt: now,
+          }
+          await this.feedback.put(key, rec)
+        }
+        written++
+      }
+    })
+    return written
+  }
+
+  /** 单条反馈事件（read / picked / judged）。返回落盘记录或 null。 */
+  async recordFeedbackEvent({
+    sessionId,
+    memoryId,
+    kind,
+    source = 'program',
+    score = null,
+    note = null,
+  } = {}) {
+    if (!this.feedback || !sessionId || !memoryId || !kind) return null
+    const now = Date.now()
+    const id = shortId('fb', sessionId + ':' + kind + ':' + memoryId)
+    const rec = {
+      id,
+      sessionId: String(sessionId),
+      memoryId: String(memoryId),
+      kind,
+      source,
+      count: 1,
+      score: kind === 'judged' && typeof score === 'number' && Number.isFinite(score) ? score : null,
+      note: note == null ? null : String(note),
+      createdAt: now,
+      updatedAt: now,
+    }
+    // 与折叠、强化、⑧ 遗忘共用账本锁；锁内复核记忆仍存在，已遗忘的记忆不再产生新反馈。
+    let stored = false
+    await withKey(FEEDBACK_LOCK_KEY, async () => {
+      if (!this.memories?.get(rec.memoryId)) return
+      await this.feedback.put(id, rec)
+      stored = true
+    })
+    return stored ? rec : null
+  }
+
+  // ─────────────────────────── ⑦ 加强（强化台账） ───────────────────────────
+
+  /** 强化台账默认值（无表/未记过都返回 0 值对象，绝不返回 null 给规则层）。 */
+  reinforceDefault(memoryId) {
+    return {
+      memoryId: String(memoryId || ''),
+      positiveApplied: 0,
+      negativeApplied: 0,
+      lastDelta: 0,
+      lastSalience: 0.5,
+      flaggedNegativeCount: 0,
+      flaggedZeroCount: 0,
+      flaggedAt: null,
+      lastAppliedAt: null,
+      updatedAt: 0,
+    }
+  }
+
+  getReinforce(memoryId) {
+    const base = this.reinforceDefault(memoryId)
+    if (!this.reinforce || !memoryId) return base
+    const rec = this.reinforce.get(memoryId)
+    return rec ? { ...base, ...rec } : base
+  }
+
+  /**
+   * 把终身累计的正/负向积分按差额折算进 salience（同一把 mem 锁内完成，幂等）。
+   * - positiveTarget / negativeTarget 是终身累计值（不是本次增量）；
+   * - 被举旗的条目：正向挂起（positiveApplied 不推进，摘旗后补），负向照常扣；
+   * - 到达上/下限时积分仍算已折算（不会在之后再重复补发/补扣）；
+   * - 只改 salience + version/updatedAt；不动 confidence / validity / salienceNote。
+   */
+  async reinforceMemory(memoryId, { positiveTarget = 0, negativeTarget = 0, now = Date.now() } = {}) {
+    if (!this.reinforce || !this.memories || !memoryId) return { applied: false, changed: false }
+    return withKey('mem:' + memoryId, async () => {
+      const cur = this.memories.get(memoryId)
+      if (!cur || cur.mergedInto || cur.archivedAt || cur.validity === 'invalid' || cur.validity === 'stale') {
+        return { applied: false, changed: false, skipped: true }
+      }
+      const ledger = this.getReinforce(memoryId)
+      const posTotal = Math.max(0, Number(positiveTarget) || 0)
+      const negTotal = Math.max(0, Number(negativeTarget) || 0)
+      const posDue = round4(Math.max(0, posTotal - (ledger.positiveApplied || 0)))
+      const negDue = round4(Math.max(0, negTotal - (ledger.negativeApplied || 0)))
+      const questioned = Boolean(cur.questioned || cur.validity === 'questioned')
+      const posApply = questioned ? 0 : posDue
+      const negApply = negDue
+      if (posApply <= 0 && negApply <= 0) {
+        return { applied: false, changed: false, blockedPositive: questioned && posDue > 0 }
+      }
+      const curSal = typeof cur.salience === 'number' && Number.isFinite(cur.salience) ? cur.salience : 0.5
+      const nextSal = round4(Math.min(0.95, Math.max(0.05, curSal + posApply - negApply)))
+      const actualDelta = round4(nextSal - curSal)
+      const changed = Math.abs(actualDelta) > 1e-9
+      if (changed) {
+        await this.memories.update(memoryId, () => ({
+          ...cur,
+          salience: nextSal,
+          version: (cur.version || 0) + 1,
+          updatedAt: now,
+        }))
+      }
+      const nextLedger = {
+        ...ledger,
+        memoryId,
+        // 被举旗时正向积分挂起（保持原值）；其余情况消费到目标值（单调不回退）。
+        positiveApplied: questioned ? ledger.positiveApplied || 0 : Math.max(ledger.positiveApplied || 0, posTotal),
+        negativeApplied: Math.max(ledger.negativeApplied || 0, negTotal),
+        lastDelta: actualDelta,
+        lastSalience: nextSal,
+        lastAppliedAt: now,
+        updatedAt: now,
+      }
+      const oldLedger = this.reinforce.get(memoryId)
+      if (oldLedger) await this.reinforce.update(memoryId, () => nextLedger)
+      else await this.reinforce.put(memoryId, nextLedger)
+      return { applied: true, changed, delta: actualDelta, salience: nextSal, questioned }
+    })
+  }
+
+  /**
+   * ⑦ 自动举旗（严格阈值，任一满足即触发）：
+   *   - 出现 score = 0（反作用）；或
+   *   - 累计负向判定 ≥ 2 次且负向平均分 ≤ 0.3。
+   * 只挂 questioned（questionedBy='reinforce'），绝不改 validity。
+   * 已举旗的条目不重复改写；摘旗后只有新增的负向证据超过上次覆盖量才会再举。
+   */
+  async applyAutoFlag(memoryId, { negativeCount = 0, zeroCount = 0, negativeScoreSum = 0, minScore = null, now = Date.now() } = {}) {
+    if (!this.reinforce || !this.memories || !memoryId) return { flagged: false }
+    return withKey('mem:' + memoryId, async () => {
+      const cur = this.memories.get(memoryId)
+      if (!cur || cur.mergedInto || cur.archivedAt || cur.validity === 'invalid' || cur.validity === 'stale') {
+        return { flagged: false, skipped: true }
+      }
+      const ledger = this.getReinforce(memoryId)
+      const negCount = Math.max(0, Math.round(Number(negativeCount) || 0))
+      const zeros = Math.max(0, Math.round(Number(zeroCount) || 0))
+      const negSum = Number(negativeScoreSum) || 0
+      const flaggedNeg = Number(ledger.flaggedNegativeCount) || 0
+      const flaggedZero = Number(ledger.flaggedZeroCount) || 0
+      const already = Boolean(cur.questioned || cur.validity === 'questioned')
+      if (already) {
+        // 别人已经举旗 / 此前已自动举旗：把这批证据记为“已覆盖”，避免摘旗后拿旧证据再举。
+        if (negCount > flaggedNeg || zeros > flaggedZero) {
+          const synced = {
+            ...ledger,
+            memoryId,
+            flaggedNegativeCount: Math.max(flaggedNeg, negCount),
+            flaggedZeroCount: Math.max(flaggedZero, zeros),
+            updatedAt: now,
+          }
+          const old = this.reinforce.get(memoryId)
+          if (old) await this.reinforce.update(memoryId, () => synced)
+          else await this.reinforce.put(memoryId, synced)
+        }
+        return { flagged: false, already: true }
+      }
+      const newZero = zeros > 0 && zeros > flaggedZero
+      const avg = negCount > 0 ? negSum / negCount : 1
+      const avgRule = negCount >= 2 && avg <= 0.3 + 1e-9 && negCount > flaggedNeg
+      if (!newZero && !avgRule) return { flagged: false }
+      const reasons = []
+      if (newZero) reasons.push(`出现 ${zeros} 次 score=0（反作用）`)
+      if (avgRule) {
+        const low = typeof minScore === 'number' && Number.isFinite(minScore) ? `，最低分 ${minScore}` : ''
+        reasons.push(`负向判定 ${negCount} 次，均值 ${round4(avg)}${low}`)
+      }
+      const note = ('⑦ 强化规则：' + reasons.join('；')).slice(0, 200)
+      await this.memories.update(memoryId, () => ({
+        ...cur,
+        questioned: true,
+        questionedBy: 'reinforce',
+        questionedNote: note,
+        questionedAt: now,
+        version: (cur.version || 0) + 1,
+        updatedAt: now,
+      }))
+      const nextLedger = {
+        ...ledger,
+        memoryId,
+        flaggedNegativeCount: Math.max(flaggedNeg, negCount),
+        flaggedZeroCount: Math.max(flaggedZero, zeros),
+        flaggedAt: now,
+        updatedAt: now,
+      }
+      const old = this.reinforce.get(memoryId)
+      if (old) await this.reinforce.update(memoryId, () => nextLedger)
+      else await this.reinforce.put(memoryId, nextLedger)
+      return { flagged: true, note }
+    })
+  }
+
+  /**
+   * 过期反馈折叠：把 updatedAt < now - retentionMs 的行按 memoryId 累计进
+   * feedbackstats（终身汇总），再从 feedback 表删除这些旧行。活跃行永远不删。
+   * 返回 {folded, memories}（folded=删除的事件行数，memories=涉及的记忆数）。
+   */
+  async foldFeedback({ now = Date.now(), retentionMs = 30 * 864e5 } = {}) {
+    if (!this.feedback || !this.feedbackstats) return { folded: 0, memories: 0 }
+    let folded = 0
+    let memories = 0
+    await withKey(FEEDBACK_LOCK_KEY, async () => {
+      const cutoff = now - retentionMs
+      const oldKeys = []
+      const byMemory = new Map()
+      for (const [key, row] of this.feedback.entries()) {
+        if (!row) continue
+        const ts = row.updatedAt ?? row.createdAt ?? 0
+        if (ts >= cutoff) continue
+        oldKeys.push(key)
+        const id = row.memoryId
+        let agg = byMemory.get(id)
+        if (!agg) {
+          agg = {
+            exposed: 0,
+            read: 0,
+            picked: 0,
+            judged: 0,
+            unknown: 0,
+            sum: 0,
+            useful: 0,
+            positiveCount: 0,
+            positiveCredit: 0,
+            negativeCount: 0,
+            negativeScoreSum: 0,
+            negativePenalty: 0,
+            zeroCount: 0,
+            minScore: null,
+          }
+          byMemory.set(id, agg)
+        }
+        const n = Number(row.count) > 0 ? Number(row.count) : 1
+        if (row.kind === 'exposed') agg.exposed += n
+        else if (row.kind === 'read') agg.read += n
+        else if (row.kind === 'picked') agg.picked += n
+        else if (row.kind === 'judged') {
+          agg.judged += 1
+          if (typeof row.score === 'number' && Number.isFinite(row.score)) {
+            agg.sum += row.score
+            agg.useful += 1
+            agg.minScore = agg.minScore === null ? row.score : Math.min(agg.minScore, row.score)
+            if (row.score >= 0.5) {
+              agg.positiveCount += 1
+              agg.positiveCredit += creditOfScore(row.score)
+            } else {
+              agg.negativeCount += 1
+              agg.negativeScoreSum += row.score
+              agg.negativePenalty += penaltyOfScore(row.score)
+              if (row.score === 0) agg.zeroCount += 1
+            }
+          } else {
+            agg.unknown += 1
+          }
+        }
+      }
+      if (oldKeys.length === 0) return
+      for (const [memoryId, agg] of byMemory) {
+        const cur = this.feedbackstats.get(memoryId)
+        const base = cur || {
+          memoryId,
+          exposedCount: 0,
+          readCount: 0,
+          pickedCount: 0,
+          judgedCount: 0,
+          unknownCount: 0,
+          usefulnessSum: 0,
+          usefulnessCount: 0,
+          positiveCount: 0,
+          positiveCredit: 0,
+          negativeCount: 0,
+          negativeScoreSum: 0,
+          negativePenalty: 0,
+          zeroCount: 0,
+          minScore: null,
+          updatedAt: 0,
+        }
+        const prevMin = typeof base.minScore === 'number' && Number.isFinite(base.minScore) ? base.minScore : null
+        const nextMin =
+          agg.minScore === null ? prevMin : prevMin === null ? agg.minScore : Math.min(prevMin, agg.minScore)
+        const next = {
+          ...base,
+          memoryId,
+          exposedCount: (base.exposedCount || 0) + agg.exposed,
+          readCount: (base.readCount || 0) + agg.read,
+          pickedCount: (base.pickedCount || 0) + agg.picked,
+          judgedCount: (base.judgedCount || 0) + agg.judged,
+          unknownCount: (base.unknownCount || 0) + agg.unknown,
+          usefulnessSum: (base.usefulnessSum || 0) + agg.sum,
+          usefulnessCount: (base.usefulnessCount || 0) + agg.useful,
+          positiveCount: (base.positiveCount || 0) + agg.positiveCount,
+          positiveCredit: round4((base.positiveCredit || 0) + agg.positiveCredit),
+          negativeCount: (base.negativeCount || 0) + agg.negativeCount,
+          negativeScoreSum: round4((base.negativeScoreSum || 0) + agg.negativeScoreSum),
+          negativePenalty: round4((base.negativePenalty || 0) + agg.negativePenalty),
+          zeroCount: (base.zeroCount || 0) + agg.zeroCount,
+          minScore: nextMin,
+          updatedAt: now,
+        }
+        if (cur) await this.feedbackstats.update(memoryId, () => next)
+        else await this.feedbackstats.put(memoryId, next)
+      }
+      await this.feedback.deleteMany(oldKeys)
+      folded = oldKeys.length
+      memories = byMemory.size
+    })
+    return { folded, memories }
+  }
+
+  // ─────────────────────────── ⑧ 遗忘（物理删除 + 关联清理 + 无正文墓碑） ───────────────────────────
+
+  /**
+   * 删除一批记忆并清理指向它们的活跃状态/衍生文本。仅由 ⑧ 的自动清理与 owner API 调用；
+   * 不对模型开工具。返回实际删除的 id、各类清理计数与墓碑。
+   *
+   * 并发：整个操作持有反馈账本锁 FEEDBACK_LOCK_KEY，再按 `mem:<id>` → `bplan:*` /
+   * `cand:*` / `finding:*` / `run:*` 的顺序取锁；其他写入方要么只拿后面的单锁，
+   * 要么先拿 FEEDBACK_LOCK_KEY（recordExposure / recordFeedbackEvent / fold / reinforce），
+   * 不会形成反向等待。锁内对每条关联记录都重读后再判断，避免删掉刚写入的其他记忆数据。
+   */
+  async forgetMemories(rawIds, { mode = 'owner', reason = '', now = Date.now(), guard = null } = {}) {
+    const ids = [...new Set((Array.isArray(rawIds) ? rawIds : [rawIds]).filter(Boolean).map(String))]
+    const totals = emptyForgetCounts()
+    const forgottenIds = []
+    const tombstones = []
+    if (!this.memories || ids.length === 0) {
+      return { forgotten: 0, ids: [], cleaned: totals, tombstones }
+    }
+
+    await withKey(FEEDBACK_LOCK_KEY, async () => {
+      for (const id of ids) {
+        // 1) 在记忆锁内复核资格并删除本体；删除后其他写反馈的路径（锁内查 memories）会拒绝新写入。
+        let removed = null
+        await withKey('mem:' + id, async () => {
+          const cur = this.memories.get(id)
+          if (!cur) return
+          if (typeof guard === 'function' && !(await guard({ ...cur, id }))) return
+          await this.memories.deleteMany([id])
+          removed = { ...cur, id }
+        })
+        if (!removed) continue
+
+        const counts = emptyForgetCounts()
+        const tokens = forgetTokens([removed])
+        let textFields = 0
+
+        // 2) 纯反馈派生的表：整行属于这条记忆，直接删。
+        if (this.feedback) {
+          const keys = []
+          for (const [key, row] of this.feedback.entries()) {
+            if (row && String(row.memoryId) === id) keys.push(key)
+          }
+          if (keys.length > 0) {
+            await this.feedback.deleteMany(keys)
+            counts.feedbackRows += keys.length
+          }
+        }
+        if (this.feedbackstats) {
+          const keys = []
+          for (const [key, row] of this.feedbackstats.entries()) {
+            if (key === id || String(row?.memoryId) === id) keys.push(key)
+          }
+          if (keys.length > 0) {
+            await this.feedbackstats.deleteMany(keys)
+            counts.feedbackStats += keys.length
+          }
+        }
+        if (this.reinforce) {
+          const keys = []
+          for (const [key, row] of this.reinforce.entries()) {
+            if (key === id || String(row?.memoryId) === id) keys.push(key)
+          }
+          if (keys.length > 0) {
+            await this.reinforce.deleteMany(keys)
+            counts.reinforce += keys.length
+          }
+        }
+
+        // 3) 会话级 B 名单：删掉指向它的条目，空名单整行清掉；在 bplan 锁内重读。
+        if (this.bplans) {
+          for (const [sessionId, plan] of [...this.bplans.entries()]) {
+            if (!(plan?.items || []).some((x) => String(x.id) === id)) continue
+            await withKey('bplan:' + sessionId, async () => {
+              const cur = this.bplans.get(sessionId)
+              if (!cur) return
+              const before = Array.isArray(cur.items) ? cur.items : []
+              const after = before.filter((x) => String(x.id) !== id)
+              const dropped = before.length - after.length
+              if (dropped <= 0) return
+              counts.bplanItems += dropped
+              if (after.length === 0) await this.bplans.deleteMany([sessionId])
+              else await this.bplans.update(sessionId, () => ({ ...cur, items: after, updatedAt: now }))
+            })
+          }
+        }
+
+        // 4) 由它生成的那条候选料：整行属于该记忆，删。其他候选料（包括其他记忆的）不碰。
+        if (this.candidates) {
+          for (const [candId, c] of [...this.candidates.entries()]) {
+            if (String(c?.memoryId ?? '') !== id) continue
+            await withKey('cand:' + candId, async () => {
+              const cur = this.candidates.get(candId)
+              if (!cur || String(cur.memoryId ?? '') !== id) return
+              await this.candidates.deleteMany([candId])
+              counts.candidates++
+            })
+          }
+        }
+
+        // 5) findings：全部对象都被遗忘 → 删整条；仍涉及其他记忆 → 摘掉被遗忘的 id，
+        //    open 的结论因失去一方而作废（dismissedBy='forget'），并脱敏文本中的目标原文。
+        if (this.findings) {
+          for (const [findingId] of [...this.findings.entries()]) {
+            await withKey('finding:' + findingId, async () => {
+              const cur = this.findings.get(findingId)
+              if (!cur) return
+              const mids = Array.isArray(cur.memoryIds) ? cur.memoryIds.map(String) : []
+              if (!mids.includes(id)) return
+              const remaining = [...new Set(mids.filter((x) => x !== id))]
+              if (remaining.length === 0) {
+                await this.findings.deleteMany([findingId])
+                counts.findings++
+                return
+              }
+              const next = { ...cur, memoryIds: remaining }
+              let changed = remaining.length !== mids.length
+              for (const key of ['summary', 'suggestedAction', 'confidence', 'dismissNote']) {
+                if (typeof cur[key] !== 'string') continue
+                const r = redactText(cur[key], tokens)
+                if (r.changed) {
+                  next[key] = r.value
+                  changed = true
+                  textFields++
+                }
+              }
+              if (cur.status === 'open') {
+                next.status = 'dismissed'
+                next.dismissedAt = now
+                next.dismissedBy = 'forget'
+                next.dismissNote = '相关记忆已遗忘，原结论不再适用'
+                changed = true
+              }
+              if (!changed) return
+              await this.findings.update(findingId, () => next)
+              counts.findingsTrimmed++
+            })
+          }
+        }
+
+        // 6) runs 是跨记忆的全局审计：绝不整行删；只在 detail / scan.route / scan.error
+        //    中把目标记忆的 id 与原文片段替换为「[已遗忘]」，其他记忆的审计文本原样保留。
+        if (this.runs) {
+          for (const [runId] of [...this.runs.entries()]) {
+            await withKey('run:' + runId, async () => {
+              const cur = this.runs.get(runId)
+              if (!cur) return
+              const next = { ...cur }
+              let changed = false
+              const scrub = (value) => {
+                if (typeof value !== 'string') return value
+                const r = redactText(value, tokens)
+                if (r.changed) {
+                  changed = true
+                  textFields++
+                }
+                return r.value
+              }
+              if (typeof cur.detail === 'string') next.detail = scrub(cur.detail)
+              if (cur.scan && typeof cur.scan === 'object') {
+                const scan = { ...cur.scan }
+                let scanChanged = false
+                for (const key of ['route', 'error']) {
+                  if (typeof scan[key] !== 'string') continue
+                  const before = scan[key]
+                  scan[key] = scrub(scan[key])
+                  if (scan[key] !== before) scanChanged = true
+                }
+                if (scanChanged) next.scan = scan
+              }
+              if (!changed) return
+              await this.runs.update(runId, () => next)
+              counts.runsRedacted++
+            })
+          }
+        }
+        counts.textFieldsRedacted += textFields
+
+        // 7) 无正文墓碑：只有元数据与清理计数，绝不写回正文/摘要/关键词。
+        const tombstone = {
+          id: shortId('fg', `${id}:${mode}:${now}:${Math.random()}`),
+          memoryId: id,
+          mode: mode === 'auto' ? 'auto' : 'owner',
+          reason: String(reason || (mode === 'auto' ? 'retention-expired' : 'owner-explicit')).slice(0, 200),
+          origin: removed.origin === 'owner' ? 'owner' : 'derived',
+          domain: removed.domain || '',
+          validity: removed.validity ?? null,
+          recall: removed.recall ?? null,
+          deletedAt: now,
+          cleaned: { ...counts },
+        }
+        if (this.forgetlog) await this.forgetlog.put(tombstone.id, tombstone)
+        tombstones.push(tombstone)
+        forgottenIds.push(id)
+        for (const key of Object.keys(totals)) totals[key] += counts[key]
+      }
+    })
+    return { forgotten: forgottenIds.length, ids: forgottenIds, cleaned: totals, tombstones }
   }
 }

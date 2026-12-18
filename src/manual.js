@@ -1,0 +1,148 @@
+import { LIMITS, PIN_SCOPES } from './schema.js'
+import { normalizeScopeKey } from './pinned.js'
+import { fingerprintOf } from './util/fingerprint.js'
+
+/**
+ * ⑥ owner 人工记忆（普通档，2026-12-16 用户纠正后拆出）。
+ *
+ * owner 在设置面板人工填写 ≠ pinned：
+ * - 本文件处理**未显式标记 pinned** 的条目：它们是普通记忆，写进 `memories`，
+ *   `origin = 'owner'`，初始 `recall = 'unlisted'`、`salience = 0.5`，之后照常参与
+ *   A/B/C 打分、档位与反馈；原文/摘要/关键词/归属只有 owner 经本接口能改，
+ *   整理 agent 最多打分、举旗、复核，不能合并或拆分人工记忆；
+ * - 显式标记 pinned 的条目走 `memoryPinned`（`src/pinned.js` / `pins` 表），
+ *   是常驻层最高优先的人工文本，不参与打分。
+ *
+ * 作用域映射沿用记忆库的 domain 语义：
+ * - global    → domain `owner`，domainKey 空串；
+ * - workspace → domain `project`，domainKey 为归一化 cwd；
+ * - session   → domain `task`，domainKey 为会话 id。
+ *
+ * 设置面板以后接这个程序接口 `ctx.get('memoryManual')`；当前不开放给任何 agent 工具。
+ */
+
+const SCOPE_DOMAIN = { global: 'owner', workspace: 'project', session: 'task' }
+
+function targetOf(scope, scopeKey) {
+  if (!PIN_SCOPES.includes(scope)) {
+    throw new Error(`scope must be one of ${PIN_SCOPES.join('|')}`)
+  }
+  const key = normalizeScopeKey(scope, scopeKey)
+  if (scope !== 'global' && !key) {
+    throw new Error(`scopeKey is required for scope=${scope}`)
+  }
+  return { domain: SCOPE_DOMAIN[scope], domainKey: key }
+}
+
+function cleanContent(input) {
+  const text = String(input ?? '').trim()
+  if (!text) throw new Error('owner manual memory content is required')
+  if (text.length > LIMITS.contentChars) {
+    throw new Error(
+      `owner manual memory content too long (${text.length} > ${LIMITS.contentChars} chars)`,
+    )
+  }
+  return text
+}
+
+function cleanConfidence(input) {
+  if (typeof input !== 'number' || !Number.isFinite(input) || input < 0 || input > 1) {
+    throw new Error('confidence must be a number 0–1')
+  }
+  return input
+}
+
+/** 默认摘要：压空白后取前 120 字（与 memories 的默认摘要口径一致）。 */
+function defaultSummary(text) {
+  return text.replace(/\s+/g, ' ').trim().slice(0, 120)
+}
+
+export function createManualMemoryApi({ store }) {
+  /** 列出 owner 人工填写的**普通**记忆（不包含 pins 表中的置顶文本）。 */
+  function list({ scope, scopeKey } = {}) {
+    const out = []
+    for (const m of store.allMemories()) {
+      if (m.origin !== 'owner') continue
+      if (scope) {
+        if (!PIN_SCOPES.includes(scope)) {
+          throw new Error(`scope must be one of ${PIN_SCOPES.join('|')}`)
+        }
+        if (m.domain !== SCOPE_DOMAIN[scope]) continue
+        if (scope !== 'global' && scopeKey != null) {
+          if (m.domainKey !== normalizeScopeKey(scope, scopeKey)) continue
+        }
+      }
+      out.push(m)
+    }
+    out.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0) || String(a.id).localeCompare(String(b.id)))
+    return out
+  }
+
+  /** 取一条 owner 人工普通记忆；非人工或不存在返回 null。 */
+  function get(id) {
+    const m = id ? store.getMemory(id) : null
+    return m && m.origin === 'owner' ? m : null
+  }
+
+  /**
+   * 新建或修改一条 owner 人工的普通记忆。
+   * - 无 id：新建；scope 必填，content 必填，summary 缺省取压空白后的前 120 字，
+   *   keywords 缺省 []，confidence 缺省 0.6，recall='unlisted'、salience=0.5。
+   * - 有 id：只能改本接口建的（origin='owner'）；可改 content / summary / keywords /
+   *   confidence，或传 scope（+ scopeKey）改作用域。改 content 未传 summary 时摘要自动跟随。
+   * 置顶不在这里：要 pinned 请另调 `memoryPinned.set`（显式标记）。
+   */
+  async function save({ id, scope, scopeKey, content, summary, keywords, confidence } = {}) {
+    if (id) {
+      const cur = get(id)
+      if (!cur) throw new Error(`owner manual memory not found: ${id}`)
+      const patch = {}
+      if (scope !== undefined) {
+        const target = targetOf(scope, scopeKey)
+        patch.domain = target.domain
+        patch.domainKey = target.domainKey
+      } else if (scopeKey !== undefined) {
+        throw new Error('scope is required when updating scopeKey')
+      }
+      if (content !== undefined) {
+        const text = cleanContent(content)
+        patch.content = text
+        patch.fingerprint = fingerprintOf(text)
+        const dup = store.findByFingerprint?.(patch.fingerprint)
+        patch.duplicateOf = dup && dup.id !== id ? dup.id : null
+        if (summary === undefined) patch.summary = defaultSummary(text)
+      }
+      if (summary !== undefined) patch.summary = String(summary ?? '').trim()
+      if (keywords !== undefined) {
+        if (!Array.isArray(keywords)) throw new Error('keywords must be an array of strings')
+        patch.keywords = keywords.map((k) => String(k))
+      }
+      if (confidence !== undefined) patch.confidence = cleanConfidence(confidence)
+      if (Object.keys(patch).length > 0) await store.patchMemory(id, patch, { actor: 'owner' })
+      return store.getMemory(id)
+    }
+
+    const target = targetOf(scope, scopeKey)
+    const text = cleanContent(content)
+    if (keywords !== undefined && !Array.isArray(keywords)) {
+      throw new Error('keywords must be an array of strings')
+    }
+    return store.createMemory({
+      domain: target.domain,
+      domainKey: target.domainKey,
+      content: text,
+      summary: summary === undefined ? defaultSummary(text) : String(summary ?? '').trim(),
+      keywords: keywords === undefined ? [] : keywords.map((k) => String(k)),
+      confidence: confidence === undefined ? 0.6 : cleanConfidence(confidence),
+      validity: 'valid',
+      needsReview: false,
+      provenance: { sessionId: 'owner:' + scope, seqStart: 0, seqEnd: 0 },
+      sessionId: 'owner:' + scope,
+      origin: 'owner',
+      recall: 'unlisted',
+      salience: 0.5,
+    })
+  }
+
+  return { list, get, save }
+}

@@ -3,14 +3,16 @@
   "version": "0.1.0",
   "description": "Tluo Memory: layered agent memory for DeepSeek Harness with candidate-first write judging, audited promotion, and workspace-level consolidation.",
   "type": "module",
-  "license": "MIT",
+  "license": "UNLICENSED",
   "main": "src/index.js",
   "exports": {
     ".": "./src/index.js",
+    "./client": "./client.js",
     "./package.json": "./package.json"
   },
   "files": [
     "src",
+    "client.js",
     "cordis.patch.yml",
     "README.md"
   ],
@@ -45,6 +47,13 @@
     "node": ">=20"
   },
   "dsh": {
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-plugin-manager",
+        "@deepseek-ai/dsh-client-ui-renderer"
+      ]
+    },
     "engines": {
       "dsh": ">=0.2.0-rc.1 <0.3.0-0"
     },

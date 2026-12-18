@@ -21,6 +21,41 @@ export function resolveRoute(agent, config) {
   return { provider, model }
 }
 
+/**
+ * 旁挂调用（审查/合并/整理）的路由，三层依次回退：
+ *   1) 配置里显式覆写的 provider+model；
+ *   2) `agentDefaultModel` 的当前选择（宿主设置里的默认模型）；
+ *   3) 任意活会话的 requestHeader 里的 config —— 兜底。
+ *
+ * 为什么必须有第 3 层：这三个模块原先各自抄了一份只有前两层的实现，
+ * 结果在"用户没设默认模型、但当前会话跑在某个模型上"的常见情形下全部
+ * 静默 `return null` → 审查直接返回空数组。症状是"扫描跑完了，0 条问题"，
+ * 与"真的没问题"完全无法区分。路由解析是同一件事，只该有一份实现。
+ */
+export function resolveAuxRoute(ctx, config) {
+  if (config?.llmProvider && config?.llmModel) {
+    return { provider: config.llmProvider, model: config.llmModel }
+  }
+  try {
+    const el = ctx?.get?.('agentDefaultModel')
+    if (el && typeof el.currentSelection === 'function') {
+      const sel = el.currentSelection()
+      if (sel?.provider && sel?.model) return { provider: sel.provider, model: sel.model }
+    }
+  } catch {
+    /* fall through */
+  }
+  try {
+    for (const a of ctx?.agents?.list?.() || []) {
+      const cfg = a?.session?.requestHeader?.()?.config
+      if (cfg?.provider && cfg?.model) return { provider: cfg.provider, model: cfg.model }
+    }
+  } catch {
+    /* fall through */
+  }
+  return null
+}
+
 /** 宽松 JSON 解析：剥 ```json 围栏，再取第一个 { 到最后一个 }。 */
 export function parseJsonLoose(text) {
   let s = String(text || '').trim()

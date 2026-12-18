@@ -1,0 +1,732 @@
+import { makeSingleton } from './queue.js'
+import { ROLES } from './roles.js'
+import { createState, resetState, buildTaskPrompt } from './task.js'
+
+/** 把 pickSessions 结果里的 revision 收成 `{ sessionId: revision }`，交给材料层判"没变就不重读"。 */
+function revisionMap(list) {
+  const out = {}
+  for (const s of list || []) if (s && s.sessionId && s.revision) out[s.sessionId] = String(s.revision)
+  return out
+}
+import { buildMaterial } from './material.js'
+import {
+  archiveTaskSession,
+  classifyRunEnd,
+  lastTurnEnd,
+  makeSetup,
+  pickSessions,
+  resolveRouteForTask,
+  waitIdle,
+} from './runner.js'
+import { makeTaskSessionId, taskTitleOf } from './mid.js'
+import { resolveLowestEffort } from '../llm.js'
+import { backlogWorkspaces } from './sources.js'
+import { runScan, saveBacklogFindings } from './scan.js'
+import { needsTidy, runTidy } from './tidy.js'
+import { archiveClosedWorkspaceMemories } from './archive.js'
+import { runReinforce, reinforceSummaryLine } from '../reinforce.js'
+import { runAutoForget, forgetSummaryLine } from '../forget.js'
+
+function warn(ctx, tag, err) {
+  try {
+    ctx?.logger?.warn?.(`[tluo-memory] s2 ${tag}: ${err?.stack || err}`)
+  } catch {
+    /* never throw from logging */
+  }
+}
+
+/**
+ * 一个角色 = 一个常驻 agent + 一条自己的队列。
+ *
+ * 三个角色之间可以并发（这正是用户要的"各干各的"）；同一个角色内部严格串行，
+ * 因为一次任务里"读一批 → 判断 → 改"整段不能被第二次任务插进来。
+ */
+class RoleSlot {
+  constructor({ ctx, store, config, defineTool, role }) {
+    this.ctx = ctx
+    this.store = store
+    this.config = config
+    this.defineTool = defineTool
+    this.role = role
+
+    this.state = createState()
+    this.state.role = role.id
+
+    this.handle = null
+    this.sessionId = null
+    this.taskCount = 0
+    this.runs = 0
+    this.lastRun = null
+    this.running = false
+    this.lastError = null
+    this.pendingKeys = new Set()
+    this.singleton = makeSingleton()
+  }
+
+  get busy() {
+    return this.running
+  }
+
+  get depth() {
+    return this.singleton.depth
+  }
+
+  /** 懒创建常驻 agent。会话带 `origin:"subagent"`，不出现在会话列表。 */
+  async ensure() {
+    if (this.handle) return this.handle
+    const sessionId = makeTaskSessionId()
+    this.sessionId = sessionId
+    this.state.taskSessionId = sessionId
+
+    const route = resolveRouteForTask(this.ctx, this.config)
+
+    // 任务 agent 的思考档。
+    //
+    // 实测（2026-12-09 第三次真机）：默认思考档下，模型每一步都把全部 8000 输出
+    // token 烧在 reasoning 上——usage `outputTokens:8000`，content 块只有一个
+    // reasoning、没有任何 tool-call，于是连续三段 turn 全被 maxTokens 截断，
+    // 一次库都没写。治理判断是"照着清单核对、动手或不动"，不需要长篇推演，
+    // 取模型给的最低档即可；`preferLowestReasoning` 与 scan/merge/tidy 共用同一个开关。
+    let reasoningEffort
+    if (this.config.preferLowestReasoning !== false) {
+      try {
+        reasoningEffort = await resolveLowestEffort(this.ctx, route.provider, route.model)
+      } catch {
+        reasoningEffort = undefined
+      }
+    }
+
+    const handle = await this.ctx.agents.create({
+      sessionId,
+      meta: { cwd: this.state.cwd || process.cwd(), origin: 'subagent' },
+      agentOptions: {
+        ...(route.provider ? { provider: route.provider } : {}),
+        ...(route.model ? { model: route.model } : {}),
+        ...(reasoningEffort ? { reasoningEffort } : {}),
+        maxTokens: this.config.s2AgentMaxOutputTokens,
+      },
+      setup: makeSetup({
+        ctx: this.ctx,
+        store: this.store,
+        config: this.config,
+        defineTool: this.defineTool,
+        role: this.role,
+        state: this.state,
+      }),
+    })
+    this.handle = handle
+    try {
+      handle.agent?.session?.append?.('session/title', {
+        title: taskTitleOf(this.role.id),
+        source: { kind: 'user' },
+      })
+    } catch {
+      /* 标题只是便利 */
+    }
+    return handle
+  }
+
+  /** 销毁常驻 agent（重建 / 出错 / 插件卸载都走这里），然后归档它的会话。 */
+  async dispose() {
+    const handle = this.handle
+    const sessionId = this.sessionId
+    this.handle = null
+    this.sessionId = null
+    this.state.taskSessionId = ''
+    if (handle) {
+      try {
+        if (typeof handle.dispose === 'function') await handle.dispose()
+      } catch (err) {
+        warn(this.ctx, 'dispose failed (' + this.role.id + ')', err)
+      }
+    }
+    if (sessionId) await archiveTaskSession(this.ctx, sessionId)
+  }
+
+  /** 这个角色槽是否已有一个同 scope 的任务在排队/在跑（用于同步判重）。 */
+  hasPending(scope) {
+    return this.pendingKeys.has(this.role.id + ':' + (scope || ''))
+  }
+
+  async submit(task) {
+    const key = this.role.id + ':' + (task.scope || '')
+    if (this.pendingKeys.has(key)) return { status: 'skipped', detail: 'duplicate ' + key }
+    this.pendingKeys.add(key)
+    // owner 显式请求排在自动触发之前（同一角色槽内）；不抢占正在跑的那一轮。
+    const priority = task.priority === 'owner' ? 1 : 0
+    return this.singleton.run(async () => {
+      try {
+        return await this.run(task)
+      } finally {
+        this.pendingKeys.delete(key)
+      }
+    }, { priority })
+  }
+
+  async run(task) {
+    const { ctx, store, config, role } = this
+    const startedAt = Date.now()
+    const runId = 'run-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8)
+    const timeoutMs = Math.max(60000, Number(config.s2RunTimeoutMs) || 600000)
+    const stallMs = Math.max(60000, Number(config.s2TaskStallMs) || 1200000)
+    const recreateEvery = Math.max(1, Number(config.s2RoleRecreateEvery) || 20)
+
+    this.running = true
+    this.state.cwd = task.cwd || ''
+    this.state.archived = 0
+
+    const scanDiag = { scanned: 0, batches: 0, failed: 0, splits: 0, error: null, route: null }
+    let status = 'completed'
+    let detail = null
+
+    try {
+      await store.startRun({
+        id: runId,
+        role: role.id,
+        trigger: role.id,
+        scope: task.scope || '',
+        status: 'running',
+        detail: null,
+        findings: 0,
+        changes: 0,
+        startedAt,
+        endedAt: null,
+      })
+    } catch (err) {
+      warn(ctx, 'startRun failed', err)
+    }
+
+    const ctl = new AbortController()
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      ctl.abort(new Error(`s2 ${role.id} task timeout after ${Math.round(timeoutMs / 1000)}s`))
+    }, timeoutMs)
+    // 触发方（例如测试或手动取消）也能打断这次任务。
+    const onOuterAbort = () => ctl.abort(task.signal?.reason || new Error('s2 task cancelled'))
+    if (task.signal) {
+      if (task.signal.aborted) onOuterAbort()
+      else task.signal.addEventListener('abort', onOuterAbort, { once: true })
+    }
+
+    try {
+      const handle = await this.ensure()
+      const agent = handle.agent
+
+      resetState(this.state, {
+        role: role.id,
+        taskSessionId: this.sessionId,
+        cwd: task.cwd,
+        sessionIds: task.sessionIds,
+        pending: task.pending,
+        findings: store.openFindings().slice(0, 40),
+      })
+
+      // 先由程序判掉"指控对象已经不在了"的结论（涉及的记忆全已失效/已合并）。
+      // 这类结论不该进提示词浪费模型的注意力，也不该指望模型去点"判掉"。
+      const moot = await store.autoDismissMootFindings()
+      if (moot > 0) this.state.findings = store.openFindings().slice(0, 40)
+
+      // 全库治理先做只读存量审查（不动数据，结论交给 agent 处理）。
+      if (role.id === 'timer' && config.auditEnabled !== false) {
+        try {
+          await runScan({
+            ctx,
+            store,
+            config,
+            runId,
+            memories: store.allMemories(),
+            signal: ctl.signal,
+            stats: scanDiag,
+          })
+          await saveBacklogFindings({
+            store,
+            runId,
+            memories: store.allMemories(),
+            backlogDays: config.s2BacklogDays,
+          })
+          this.state.findings = store.openFindings().slice(0, 40)
+        } catch (err) {
+          scanDiag.error = String(err?.message || err).slice(0, 200)
+          warn(ctx, 'scan failed (task continues)', err)
+        }
+      }
+
+      // 工作区关闭 → 存档它的记忆（ARCHITECTURE 12.2.2）。放在建材料之前：
+      // 存档后的记忆不该再进这一轮的材料与召回。
+      if (role.id === 'timer') {
+        try {
+          const arc = await archiveClosedWorkspaceMemories({ ctx, store })
+          if (arc.archived) {
+            this.state.archived = arc.archived
+            ctx?.logger?.info?.(`[tluo-memory] archived ${arc.archived} memories from closed workspaces`)
+          }
+        } catch (err) {
+          warn(ctx, 'archive closed workspaces failed', err)
+        }
+      }
+
+      const material = await buildMaterial({ ctx, store, config, role, task })
+      const prompt = buildTaskPrompt({ role, state: this.state, config, material })
+      const startSeq = agent.session?.seq ?? 0
+
+      agent.followup({ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: prompt }] })
+      await waitIdle({ agent, startSeq, signal: ctl.signal, stallMs })
+
+      // 收尾补推。
+      //
+      // 实测两种收不了尾的情况：① 模型把"没发现问题"当成可以直接结束，忘了
+      // memory_report；② 一个 turn 里读得太多，输出撞上 maxTokens 被硬截断
+      // （2026-12-09 首次真机：连续 19 次 memory_get 后 turn/end=max-tokens）。
+      // 两种都不是失败，只是"这一轮被切断了"，正确反应是接着推它做完，
+      // 而不是记一句"没调 report"就当完成。最多推 3 次：再推下去就是模型的问题。
+      let nudges = 0
+      let lastKind = lastTurnEnd(agent.session, startSeq)?.data?.reason?.kind
+      while (!this.state.reported && nudges < 3 && !ctl.signal.aborted) {
+        if (lastKind === 'error' || lastKind === 'aborted') break
+        nudges++
+        const nudgeStart = agent.session?.seq ?? 0
+        const text =
+          lastKind === 'max-tokens'
+            ? '上一条回复被输出上限截断了，工作没做完。接着做：不要重复已经读过的记忆，直接处理剩下的，做完调用 memory_report 收尾。'
+            : '你还没有调用 memory_report。本轮结束的唯一方式是调用一次 memory_report：即使什么都没改，也用一句话说明本轮无改动的原因。现在调用它，然后结束。'
+        agent.followup({ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] })
+        // 补推的那一轮也得跑完才能判。实测一次 turn 要 100~300s，原来 120s 的
+        // 窗口会让刚发出去的补推被判成"没回应"（2026-12-09 只记了"补推 1 次"，
+        // 其实后面两轮都在跑）。上限取 stallMs，另封顶 10 分钟。
+        const deadline = Date.now() + Math.min(600_000, Math.max(60_000, stallMs))
+        while (Date.now() < deadline && !this.state.reported && !ctl.signal.aborted) {
+          const e = lastTurnEnd(agent.session, nudgeStart)
+          if (e && agent.status === 'idle') break
+          await new Promise((r) => setTimeout(r, 500))
+        }
+        const done = lastTurnEnd(agent.session, nudgeStart)
+        if (!done) break
+        lastKind = done?.data?.reason?.kind
+      }
+      if (!this.state.reported) warn(ctx, 'agent never called memory_report', new Error('no report'))
+
+      const end = lastTurnEnd(agent.session, startSeq)
+      const reason = end?.data?.reason
+      if (reason?.kind === 'error') {
+        status = 'failed'
+        detail = 'turn ended with error: ' + String(reason.error?.message || '').slice(0, 300)
+      } else if (reason?.kind === 'aborted') {
+        status = 'skipped'
+        detail = 'turn aborted'
+      } else if (!this.state.reported) {
+        status = 'completed'
+        detail =
+          reason?.kind === 'max-tokens'
+            ? `agent 输出撞上 maxTokens 被截断，补推 ${nudges} 次仍未调用 memory_report`
+            : 'agent finished without calling memory_report'
+      }
+    } catch (err) {
+      const aborted = ctl.signal.aborted
+      const stalled = !!err?.stalled
+      status = classifyRunEnd({
+        reported: this.state.reported,
+        timedOut,
+        aborted: aborted && !timedOut,
+        changes: this.state.changes,
+      })
+      if (stalled) detail = 'task stalled; agent cancelled and will be rebuilt'
+      else if (aborted) detail = `task timeout after ${Math.round((Date.now() - startedAt) / 1000)}s`
+      else detail = String(err?.message || err)
+      this.lastError = detail
+      // 卡死兜底：取消当前 turn 并丢弃这个 agent，下一次任务重建。
+      try {
+        this.handle?.agent?.cancel?.(new Error('s2 task stopped'))
+      } catch {
+        /* ignore */
+      }
+      await this.dispose()
+      warn(ctx, 'task ended: ' + status + ' (' + role.id + ')', err)
+    } finally {
+      clearTimeout(timer)
+      this.running = false
+    }
+
+    this.taskCount++
+    this.runs++
+
+    // 每 N 次任务重建一次：把常驻会话的历史清零，避免上下文无限变长。
+    if (this.handle && this.taskCount >= recreateEvery) {
+      await this.dispose()
+      this.taskCount = 0
+    }
+
+    const report = {
+      runId,
+      role: role.id,
+      status,
+      detail: this.state.report?.summary || detail || '（无报告）',
+      changes: this.state.changes,
+      findings: this.state.findings.length,
+      scan: scanDiag,
+      startedAt,
+      endedAt: Date.now(),
+      taskCount: this.taskCount,
+    }
+    // 存档是这轮开头做的，模型不知道，所以由程序记进 `side`（结构化字段，见 runSchema）：
+    // 2026-12-13 首轮 archivedAt 落了 6 条而 detail 一个字没提；之后把计数拼进 detail
+    // 才又被 200 字符渲染上限裁掉。2026-12-14 用户裁定改成结构化字段。
+    this.lastRun = report
+    // 关键词整理（tidy）：只给 timer（全库治理）做，且只补 keywords 为空的活记忆。
+    // 放在 finishRun 之前，好让"关键词 N 条"进 run 的 detail，事后排查看得见。
+    let tidyApplied = 0
+    const tidyBatch = Math.max(0, Number(config.s2TidyBatchSize ?? 40))
+    if (role.id === 'timer' && tidyBatch > 0 && typeof store.allMemories === 'function') {
+      try {
+        const need = store.allMemories().filter(needsTidy)
+        if (need.length > 0) {
+          const r = await runTidy({ ctx, store, config, memories: need.slice(0, tidyBatch), signal: ctl.signal })
+          tidyApplied = r.applied || 0
+        }
+      } catch (err) {
+        warn(ctx, 'tidy failed', err)
+      }
+    }
+    if (tidyApplied > 0) {
+      // 计数进结构化字段，不拼 detail（ARCHITECTURE 12.3）。
+      report.side = { ...(report.side || {}), keywords: tidyApplied, archived: this.state.archived || 0 }
+    } else if (this.state.archived) {
+      report.side = { ...(report.side || {}), keywords: 0, archived: this.state.archived }
+    }
+    // 收尾（tidy/存档）可能又花掉几分钟；report.endedAt 必须在这之后再取，
+    // 否则状态页显示 433s、存储里却是 550s（2026-12-14 实测）。
+    report.endedAt = Date.now()
+    // 记下本次读过的历史会话 revision，下次日志没变就不重读（ARCHITECTURE §3）。
+    if (status === 'completed' || status === 'partial') {
+      try {
+        for (const sid of task.sessionIds || []) {
+          const rev = task.revisions?.[sid]
+          if (rev && typeof store.setProgress === 'function') await store.setProgress(sid, { lastRevision: String(rev) })
+        }
+      } catch (err) {
+        warn(ctx, 'record revision failed', err)
+      }
+    }
+    try {
+      await store.finishRun(runId, {
+        status,
+        detail: report.detail,
+        findings: report.findings,
+        changes: report.changes,
+        scan: scanDiag,
+        side: report.side || null,
+        endedAt: report.endedAt,
+      })
+    } catch (err) {
+      warn(ctx, 'finishRun failed', err)
+    }
+    // 语义按用户裁定（2026-12-14）：`lastFullScanAt` = 上次**全量整理**，手动 all 也推进。
+    // 自动 timer 在 tickTimer 里按圈写（避免分页中途误标完成），手动 all 是整圈一次跑完。
+    if (task.scope === 'manual:all' && status === 'completed') {
+      try {
+        await store.setS2State({ lastFullScanAt: Date.now(), lastScanCursor: null })
+      } catch (err) {
+        warn(ctx, 'advance lastFullScanAt failed', err)
+      }
+    }
+    // 每次运行收尾顺手清一次增长型表（ARCHITECTURE 8.1.1 第 16 条）。
+    // 放在 finishRun 之后：清理失败不影响这次运行的结论。
+    try {
+      if (typeof store.prune === 'function') {
+        const purged = await store.prune()
+        if (purged.candidates || purged.runs || purged.findings) {
+          ctx?.logger?.info?.(
+            `[tluo-memory] pruned candidates=${purged.candidates} runs=${purged.runs} findings=${purged.findings}`,
+          )
+        }
+      }
+    } catch (err) {
+      warn(ctx, 'prune failed', err)
+    }
+    // ⑦ 加强（强化闭环）：每次 run 收尾按终身累计反馈折算 salience（正/负向双向）、
+    // 自动举旗（只挂 questioned）、自动晋升 unlisted→passive。纯程序、幂等、不调 LLM。
+    // 放在 foldFeedback 之前或之后都等价（折叠只搬行，不改变累计数）；先做强化再折叠。
+    try {
+      const reinforced = await runReinforce({ store, config: this.config || config })
+      const line = reinforceSummaryLine(reinforced)
+      if (line) ctx?.logger?.info?.(`[tluo-memory] ${line}`)
+    } catch (err) {
+      warn(ctx, 'reinforce failed', err)
+    }
+    // ⑥ 使用与反馈：过保留期的反馈事件先折叠成每条记忆终身汇总（feedbackstats）再删除。
+    try {
+      if (typeof store.foldFeedback === 'function') {
+        const days = Number(this.config?.s2FeedbackRetentionDays)
+        const retentionMs = (Number.isFinite(days) && days > 0 ? days : 30) * 864e5
+        const folded = await store.foldFeedback({ retentionMs })
+        if (folded?.folded) {
+          ctx?.logger?.info?.(
+            `[tluo-memory] folded feedback events=${folded.folded} memories=${folded.memories}`,
+          )
+        }
+      }
+    } catch (err) {
+      warn(ctx, 'fold feedback failed', err)
+    }
+    // ⑧ 遗忘：每次 run 收尾自动清理到期退场记忆（只动 derived 且未存档者）。
+    // 放在强化与反馈折叠之后：清理会连带删掉目标的反馈/台账行；失败只告警不影响本次运行。
+    try {
+      const forgotten = await runAutoForget({ store, config: this.config || config })
+      const line = forgetSummaryLine(forgotten)
+      if (line) ctx?.logger?.info?.(`[tluo-memory] ${line}`)
+    } catch (err) {
+      warn(ctx, 'auto forget failed', err)
+    }
+    return report
+  }
+}
+
+/**
+ * 调度器：三个槽 + 三个触发入口。
+ *
+ * 触发端只负责"这件事该谁做、范围是什么"，材料与并发都在这里收口。
+ */
+export function makeScheduler({ ctx, store, config, defineTool }) {
+  const slots = new Map()
+  for (const role of ROLES) slots.set(role.id, new RoleSlot({ ctx, store, config, defineTool, role }))
+
+  const lastIdleAt = new Map()
+
+  function slotOf(roleId) {
+    const s = slots.get(roleId)
+    if (!s) throw new Error('unknown memory role: ' + String(roleId))
+    return s
+  }
+
+  async function submit(roleId, task) {
+    if (!config.s2Enabled) return { status: 'skipped', detail: 's2 disabled' }
+    return slotOf(roleId).submit({ ...task, role: roleId })
+  }
+
+  /** idle：某个会话刚安静下来。材料固定为候选料 + 记忆库。 */
+  async function tickIdle(sessionId, cwd) {
+    if (!config.s2Enabled) return null
+    const last = lastIdleAt.get(sessionId) || 0
+    const cooldown = Math.max(0, Number(config.s2IdleCooldownMs) || 0)
+    if (cooldown > 0 && Date.now() - last < cooldown) {
+      return { status: 'skipped', detail: 'idle cooldown' }
+    }
+    lastIdleAt.set(sessionId, Date.now())
+    await store.setS2State({ lastIdleScanAt: Date.now() })
+    return submit('idle', { scope: 'idle:' + sessionId, cwd: cwd || '', sessionIds: [sessionId] })
+  }
+
+  /** backlog：某工作区积压超过阈值。范围 = 该工作区全部会话 + 卡住的候选。 */
+  async function tickBacklog() {
+    if (!config.s2Enabled) return null
+    const st = store.getS2State()
+    if (Date.now() - st.lastBacklogScanAt < config.s2BacklogCooldownMs) return null
+
+    const hot = backlogWorkspaces({ store, threshold: config.s2BacklogThreshold })
+    if (!hot.length) {
+      await store.setS2State({ lastBacklogScanAt: Date.now() })
+      return null
+    }
+    const target = hot[0]
+    const picked = await pickSessions({ ctx, config, cwd: target.cwd, limit: 0 })
+    if (picked.error) {
+      await store.setS2State({ lastCollectError: picked.error })
+      warn(ctx, 'backlog scan', picked.error)
+      return null
+    }
+    const r = await submit('backlog', {
+      scope: 'backlog:' + target.cwd,
+      cwd: target.cwd,
+      sessionIds: picked.list.map((s) => s.sessionId),
+      revisions: revisionMap(picked.list),
+      pending: store.pendingCandidates(target.cwd),
+    })
+    await store.setS2State({ lastBacklogScanAt: Date.now(), lastCollectError: null })
+    return r
+  }
+
+  /**
+   * timer：全工作区 / 全会话 / 全记忆库。
+   *
+   * 经济模式读的是候选料（很小），一次可以把全部会话都带上；默认与增强要读
+   * 会话正文，按 `s2MaxSessionsPerRun` 分页，游标推到 null 时记一次整圈完成。
+   */
+  async function tickTimer() {
+    if (!config.s2Enabled) return null
+    const st = store.getS2State()
+    const now = Date.now()
+    if (now - st.lastFullScanAt < config.s2FullScanIntervalMs) return null
+
+    const eco = config.mode === 'eco'
+    const picked = await pickSessions({
+      ctx,
+      config,
+      cursor: st.lastScanCursor,
+      limit: eco ? 0 : Number(config.s2MaxSessionsPerRun) || 8,
+    })
+    if (picked.error) {
+      await store.setS2State({ lastCollectError: picked.error })
+      warn(ctx, 'timer scan', picked.error)
+      return null
+    }
+    if (!picked.list.length) {
+      await store.setS2State({ lastFullScanAt: now, lastScanCursor: null, lastCollectError: null })
+      return null
+    }
+
+    const r = await submit('timer', {
+      scope: 'timer',
+      cwd: '',
+      sessionIds: picked.list.map((s) => s.sessionId),
+      revisions: revisionMap(picked.list),
+    })
+    // 同一角色槽已有本批任务在跑时 submit 会 skipped；失败/部分完成同样不能把这一批记成已扫，
+    // 否则游标越过了没处理完的会话，下次也就是 7 天后了。只有完整 completed 才推进。
+    if (!r || r.status !== 'completed') return r
+    await store.setS2State({
+      lastScanCursor: picked.nextCursor,
+      ...(picked.done ? { lastFullScanAt: now } : {}),
+      lastCollectError: null,
+    })
+    return r
+  }
+
+  async function disposeAll() {
+    for (const s of slots.values()) await s.dispose()
+  }
+
+  /**
+   * 中央触发接口（ARCHITECTURE 12.2）：主对话工具与设置面板共用同一入口。
+   *
+   * 与自动触发的区别：不看冷却、owner 显式下发、排到该角色队列最前（不抢占正在跑的一轮）。
+   * `scope` 用对外名字：`session` / `workspace` / `all`，分别交给 idle / backlog / timer。
+   */
+  /**
+   * 维护接口的触发入口（ARCHITECTURE 12.2）：**立即返回**，不等整轮跑完。
+   *
+   * 2026-12-14 实测：`memory_s2_run` 工具调一次 `all` 阻塞了 9 分钟（550s 的 run），
+   * 因为 `manual()` 一路 await 到底。工具描述写的是"立即返回、用 status 看进度"，
+   * 行为却相反。这里只做同步判重 + 入队，返回 `{accepted, status}`。
+   */
+  function trigger({ scope = 'session', sessionId = '', cwd = '', priority = 'owner' } = {}) {
+    const kind = ['session', 'workspace', 'all'].includes(scope) ? scope : 'session'
+    if (kind === 'session' && !sessionId) {
+      return { accepted: false, status: 'invalid', detail: 'sessionId is required for scope=session' }
+    }
+    const roleId = kind === 'session' ? 'idle' : kind === 'all' ? 'timer' : 'backlog'
+    const key = kind === 'session' ? 'manual:session:' + sessionId : kind === 'all' ? 'manual:all' : 'manual:ws:' + cwd
+    if (slotOf(roleId).hasPending(key)) {
+      return { accepted: false, status: 'skipped', detail: 'already queued: ' + key }
+    }
+    // 不 await：入队后就返回，跑完由 status/run 记录体现。
+    manual({ kind, sessionId, cwd, priority }).catch((err) => warn(ctx, 'manual trigger', err))
+    return { accepted: true, status: 'queued', detail: '' }
+  }
+
+  /**
+   * 手动入口：把"整理一次"翻译成对应角色的任务。
+   * 与自动触发的区别只有一点——不看冷却，owner 点了就排，且优先级最高。
+   */
+  async function manual({ kind = 'workspace', sessionId = '', cwd = '', priority = 'owner' } = {}) {
+    if (kind === 'session' && sessionId) {
+      return submit('idle', { scope: 'manual:session:' + sessionId, cwd, sessionIds: [sessionId], priority })
+    }
+    if (kind === 'all') {
+      const picked = await pickSessions({ ctx, config, limit: 0 })
+      return submit('timer', {
+        scope: 'manual:all',
+        cwd: '',
+        sessionIds: picked.list.map((s) => s.sessionId),
+        revisions: revisionMap(picked.list),
+        priority,
+      })
+    }
+    const picked = await pickSessions({ ctx, config, cwd, limit: 0 })
+    return submit('backlog', {
+      scope: 'manual:ws:' + cwd,
+      cwd,
+      sessionIds: picked.list.map((s) => s.sessionId),
+      revisions: revisionMap(picked.list),
+      pending: store.pendingCandidates(cwd),
+      priority,
+    })
+  }
+
+  function isBusy() {
+    for (const s of slots.values()) if (s.busy || s.depth > 0) return true
+    return false
+  }
+
+  function latestRun() {
+    let last = null
+    for (const s of slots.values()) {
+      if (s.lastRun && (!last || s.lastRun.endedAt > last.endedAt)) last = s.lastRun
+    }
+    return last
+  }
+
+  function snapshot() {
+    const out = {}
+    for (const [id, s] of slots) {
+      out[id] = {
+        busy: s.busy,
+        queued: s.depth,
+        runs: s.runs,
+        taskCount: s.taskCount,
+        sessionId: s.sessionId,
+        lastRun: s.lastRun,
+        lastError: s.lastError,
+      }
+    }
+    return out
+  }
+
+  return {
+    submit,
+    manual,
+    trigger,
+    tickIdle,
+    tickBacklog,
+    tickTimer,
+    disposeAll,
+    snapshot,
+    slots,
+    get busy() {
+      return isBusy()
+    },
+    get lastRun() {
+      return latestRun()
+    },
+  }
+}
+
+/**
+ * 兼容入口：跑**一次**就收工，不常驻。
+ *
+ * 用途只有两个：手动/测试时确认整条链路还活着，以及给老测试保留一个
+ * "跑一次看结果"的入口。平时三个角色走 `makeScheduler` 的常驻路径。
+ */
+export async function runOnce({
+  ctx,
+  store,
+  config,
+  defineTool,
+  trigger = 'idle',
+  scope = '',
+  cwd = '',
+  sessionIds = [],
+  pending = [],
+  signal,
+}) {
+  const roleId = ROLES.some((r) => r.id === trigger) ? trigger : 'idle'
+  const scheduler = makeScheduler({ ctx, store, config, defineTool: defineTool || ((spec) => spec) })
+  try {
+    // 显式调用不受 `s2Enabled` 闸门约束（闸门只挡自动触发）。
+    return await scheduler.slots.get(roleId).submit({ scope, cwd, sessionIds, pending, signal })
+  } finally {
+    await scheduler.disposeAll().catch(() => {})
+  }
+}
+
+/** 旧名字的别名，避免外部脚本一次性全坏。 */
+export const makeRunner = makeScheduler
