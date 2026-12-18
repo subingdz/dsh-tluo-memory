@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 ![Status: Beta](https://img.shields.io/badge/status-beta-orange.svg)
-![Version](https://img.shields.io/badge/version-0.1.0-blue.svg)
+![Version](https://img.shields.io/badge/version-0.1.0--beta.1-blue.svg)
 
 **给 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的长期记忆插件：记住该记住的，需要时想得起来。**
 
@@ -18,21 +18,22 @@ Tluo Memory 会从日常对话里提炼候选记忆，复核后才收下；之�
 
 ## 快速开始
 
-**环境**：DeepSeek Harness `0.2.x`。无需构建，运行时只依赖宿主提供的 `zod`。
+**环境**：DeepSeek Harness `0.3.x`（已在 `0.3.0-rc.4` 验证），Node.js `>=20`。无需构建，运行时只依赖宿主提供的 `zod`。
 
-1. 获取代码：
+1. 安装 npm 包 `dsh-tluo-memory`：
 
-   ```bash
-   git clone https://github.com/subingdz/dsh-tluo-memory.git
-   ```
+   - 应用内：打开 **插件 → 添加插件**，搜索并安装 `dsh-tluo-memory`。
+   - 命令行（`web` profile）：
 
-2. 在 DeepSeek Harness 中通过插件管理器安装该目录，或调用：
+     ```bash
+     dsh plugin --profile web add dsh-tluo-memory
+     ```
 
-   ```text
-   plugin_manager action=install_bundle target="<本机路径>/dsh-tluo-memory"
-   ```
+     锁定首个 beta：`dsh plugin --profile web add dsh-tluo-memory@0.1.0-beta.1`。
 
-3. 启用后打开「长期记忆」面板。它默认出现在左侧栏；也可以从 **插件管理 → 已安装 → dsh-tluo-memory → 包含的组件 → tluo-memory** 进入（这个兜底入口始终保留）。
+   > DSH 桌面端由应用管理 profile，请从应用内安装。
+
+2. 启用后打开「长期记忆」面板。它默认出现在左侧栏；也可以从 **插件管理 → 已安装 → dsh-tluo-memory → 包含的组件 → tluo-memory** 进入（这个兜底入口始终保留）。
 
 面板里有 8 个页签：总览、人工记忆、置顶、合并申请、反馈观察、整理运行、遗忘清理、运行配置。你可以在「人工记忆」里写下希望它一直记住的事，在「运行配置」里为全局辅助调用和三个整理角色选择 DSH 已配置的模型。
 
@@ -40,7 +41,13 @@ Tluo Memory 会从日常对话里提炼候选记忆，复核后才收下；之�
 
 ## 项目阶段
 
-当前是 `0.1.0` 早期预览版（Beta）。核心链路、面板、离线测试与真实宿主的基础验证已经完成；自动整理、长时间运行下的反馈闭环等仍需要更多真实使用验证。正式版前，接口、配置与存储结构可能调整，升级前建议备份 DSH profile 与记忆存储。
+当前是 `0.1.0-beta.1` 首个公开预览版（Beta）。核心链路、面板、离线测试与真实宿主的基础验证已经完成；自动整理、长时间运行下的反馈闭环等仍需要更多真实使用验证。正式版前，接口、配置与存储结构可能调整，升级前建议备份 DSH profile 与记忆存储。
+
+## 社区收录
+
+本项目授权 [DSH Plugin](https://dsh-plugin.org/) 收录本仓库并展示该插件的信息。
+
+This project authorizes [DSH Plugin](https://dsh-plugin.org/) to list this repository and display its plugin information.
 
 本项目采用 [MIT License](LICENSE) 开源，版权归 `subingdz` 所有。欢迎通过 [GitHub Issues](https://github.com/subingdz/dsh-tluo-memory/issues) 反馈问题与建议。
 
@@ -51,16 +58,16 @@ Tluo Memory 会从日常对话里提炼候选记忆，复核后才收下；之�
 
 ### 项目事实
 
-- 包名 `dsh-tluo-memory`，当前版本 `0.1.0`，ESM（`"type": "module"`），许可证 MIT（Copyright (c) 2026 subingdz）。
+- 包名 `dsh-tluo-memory`，当前版本 `0.1.0-beta.1`，ESM（`"type": "module"`），许可证 MIT（Copyright (c) 2026 subingdz）。
 - 仓库：`https://github.com/subingdz/dsh-tluo-memory`；入口 `src/index.js`，客户端入口 `client.js`；`files` 仅发布 `src`、`client.js`、`cordis.patch.yml`、`README.md`、`LICENSE`。
-- 运行要求：DSH `>=0.2.0-rc.1 <0.3.0-0`，Node.js `>=20`。运行时依赖只有 `zod`（`^3.25.76`）；宿主包（Cordis、`@deepseek-ai/dsh-llm`、storage-domain、tools、schemastery）是可选 peerDependencies，由 DSH 提供。
+- 运行要求：DSH `^0.3.0-rc.4`（当前在 `0.3.0-rc.4` 验证；`package.json` 顶层 `engines.dsh`），Node.js `>=20`。运行时依赖只有 `zod`（`^3.25.76`）；宿主包（Cordis、`@deepseek-ai/dsh-llm`、storage-domain、tools、schemastery）是可选 peerDependencies，由 DSH 提供。
 - 无构建步骤。宿主侧是原生 ESM；浏览器侧 `client.js` 使用 DSH 的 `window.__ModuleLoader__` 模块格式与 `React.createElement`，不依赖 JSX 打包。
-- 状态：Beta 早期预览。已验证 S1/S2 主链路、面板、入口开关、模型目录选择、离线单测与集成测试；`idle`/`timer` 自动整理、长期反馈强化闭环、部分级联删除场景仍需要更多真实运行验证。
+- 状态：首个公开 Beta（`0.1.0-beta.1`）早期预览。已验证 S1/S2 主链路、面板、入口开关、模型目录选择、离线单测与集成测试；`idle`/`timer` 自动整理、长期反馈强化闭环、部分级联删除场景仍需要更多真实运行验证。
 - 需求与架构文档不随代码仓库发布；维护者在仓库外单独归档。本 README 是仓库内唯一完整说明。
 
 ### 安装与启用
 
-- 安装：`plugin_manager action=install_bundle target="<本机路径>/dsh-tluo-memory"`，或通过 DSH 插件管理器安装本地目录。安装后需要启用插件（`plugin_manager action=set_plugin target="include:tluo-memory" enabled=true`）。
+- 安装：`dsh plugin --profile web add dsh-tluo-memory`（锁定 beta：`dsh-tluo-memory@0.1.0-beta.1`），或在 DSH 应用内 **插件 → 添加插件** 搜索包名安装；桌面端 profile 由应用管理。安装后需要启用插件（应用内开关，或 `plugin_manager action=set_plugin target="include:tluo-memory" enabled=true`）。
 - 插件 ID 为 `tluo-memory`；DSH 配置中可能出现 `include:tluo-memory`。插件包声明在 `cordis.patch.yml`，不要同时保留手写的重复 `insert` 与 override，否则禁用 bundle 后显式条目仍可能运行。
 - 设置面板有三个入口：左侧栏「长期记忆」（`uiSidebarEntry`，默认开）、DSH 设置页「长期记忆」（`uiSettingsEntry`，默认关）、插件详情页行配置入口（始终保留的兜底）。入口状态由宿主桥 `ui.entryState` 提供，客户端约每 4 秒同步一次；页面隐藏时暂停轮询，桥失败时保留上次状态。
 - 保存配置由宿主校验并重启本插件；浏览器侧入口显隐会自动同步，无需刷新。如果手动修改了 `client.js`，需要确认客户端热重载/刷新；Host 侧 schema 变化必须重启 DSH 才完全生效。
