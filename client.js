@@ -233,7 +233,7 @@ window.__ModuleLoader__.load({
     }
 
     function MemoryBody({ m, compact }) {
-      if (!m) return h('div', { className: 'tluo-mem-muted' }, '（记忆不存在或已不存在）');
+      if (!m || m.missing) return h('div', { className: 'tluo-mem-muted' }, '（记忆已不存在或已被遗忘）');
       return h('div', { className: 'tluo-mem-memory' },
         h('div', { className: 'tluo-mem-row' },
           h('div', { className: 'tluo-mem-memory-title' }, m.summary || (m.content || '').slice(0, 80) || m.id),
@@ -540,9 +540,13 @@ window.__ModuleLoader__.load({
       const [note, setNote] = useState(p.decideNote || '');
       const [busy, setBusy] = useState(false);
       const pending = p.status === 'pending';
-      const hasOwner = (p.keep && p.keep.origin === 'owner') || (p.merge || []).some((m) => m.origin === 'owner');
+      const participants = [p.keep, ...(p.merge || [])].filter((m) => m && !m.missing);
+      const hasOwner = participants.some((m) => m.origin === 'owner');
       const statusTone = p.status === 'approved' ? 'good' : (p.status === 'rejected' ? 'bad' : 'warn');
       const statusLabel = p.status === 'approved' ? '已批准' : (p.status === 'rejected' ? '已驳回' : '待审批');
+      const participantBadge = hasOwner
+        ? ['涉及人工记忆', 'info']
+        : (participants.length > 0 ? ['仅系统衍生记忆', 'neutral'] : ['参与记忆已不存在', 'neutral']);
       async function approve() {
         if (!content.trim()) { flash('合并后的正文不能为空', 'bad'); return; }
         const label = '批准后将把 ' + (p.merge || []).length + ' 条记忆并入保留条目。\n\n' + (hasOwner ? '其中包含人工记忆：合并后的保留条目来源将保持 origin = owner，由你对此内容负责。\n' : '') + '\n被并入的记忆会被标记“已合并”，不再出现在正常检索中；这一步不是物理删除。\n\n确定批准？';
@@ -565,11 +569,21 @@ window.__ModuleLoader__.load({
         } catch (err) { flash((err && err.message) || String(err), 'bad'); }
         finally { setBusy(false); }
       }
+      async function removeRecord() {
+        if (!window.confirm('删除这条合并申请记录？\n\n只会从记录中移除这条申请，不会删除或改动任何记忆条目（已批准的合并结果保持现状）；删除后无法恢复。')) return;
+        setBusy(true);
+        try {
+          const r = await rpc('proposals.delete', { id: p.id });
+          flash(r && r.removed === false ? '该合并申请记录已不存在。' : '合并申请记录已删除。');
+          await onChanged();
+        } catch (err) { flash((err && err.message) || String(err), 'bad'); }
+        finally { setBusy(false); }
+      }
       return h('div', { className: 'tluo-mem-card tluo-mem-proposal' },
         h('div', { className: 'tluo-mem-row' },
           h('div', { className: 'tluo-mem-item-head' },
             h('span', { className: 'tluo-mem-item-title' }, '合并申请 · ' + (p.keep ? (p.keep.summary || p.keep.id) : p.keepId)),
-            h(Badges, { items: [[statusLabel, statusTone], hasOwner ? ['涉及人工记忆', 'info'] : ['仅系统衍生记忆', 'neutral'], ['申请人 ' + (p.requestedBy || '—'), 'neutral']] })),
+            h(Badges, { items: [[statusLabel, statusTone], participantBadge, ['申请人 ' + (p.requestedBy || '—'), 'neutral']] })),
           h('span', { className: 'tluo-mem-mono tluo-mem-small tluo-mem-muted' }, p.id)),
         h('div', { className: 'tluo-mem-meta-line' }, '发起 ' + fmtDate(p.createdAt) + (p.decidedAt ? ' · 决定 ' + fmtDate(p.decidedAt) + ' · ' + (p.decidedBy || '—') : '')),
         p.reason ? h('div', { className: 'tluo-mem-note' }, '申请理由：' + p.reason) : null,
@@ -593,8 +607,16 @@ window.__ModuleLoader__.load({
               h('div', { className: 'tluo-mem-actions tluo-mem-actions-end' },
                 h(Btn, { tone: 'danger', onClick: reject, disabled: busy }, busy ? '处理中…' : '驳回申请'),
                 h(Btn, { tone: 'primary', onClick: approve, disabled: busy || !p.applicable }, busy ? '处理中…' : '批准合并')))
-          : h('div', { className: 'tluo-mem-note' },
-              '决定记录：' + (p.decidedBy || '—') + ' · ' + (p.decideNote || '（无备注）') + (p.resultMemoryId ? ' · 保留条目 ' + p.resultMemoryId : '') + (p.content ? ' · 最终正文：' + p.content : '')),
+          : h('div', { className: 'tluo-mem-decision' },
+              h('div', { className: 'tluo-mem-col-title' }, p.status === 'approved' ? '批准的合并正文（保存在申请记录）' : '申请中的合并稿（未应用，保存在申请记录）'),
+              p.summary ? h('div', { className: 'tluo-mem-small tluo-mem-muted' }, '摘要：' + p.summary) : null,
+              p.content
+                ? h('div', { className: 'tluo-mem-item-content tluo-mem-pre-wrap' }, p.content)
+                : h('div', { className: 'tluo-mem-muted tluo-mem-small' }, '这条记录没有保存合并正文。'),
+              h('div', { className: 'tluo-mem-note' },
+                '决定记录：' + (p.decidedBy || '—') + ' · ' + (p.decideNote || '（无备注）') + (p.resultMemoryId ? ' · 保留条目 ' + p.resultMemoryId : '')),
+              h('div', { className: 'tluo-mem-actions tluo-mem-actions-end' },
+                h(Btn, { tone: 'danger', size: 'sm', onClick: removeRecord, disabled: busy }, busy ? '处理中…' : '删除记录'))),
         );
     }
 
@@ -635,7 +657,7 @@ window.__ModuleLoader__.load({
       return h('div', { className: 'tluo-mem-stack' },
         h('div', { className: 'tluo-mem-banner tluo-mem-banner-info' },
           h('strong', null, '反馈与 judged 是观察数据，不是“真实使用率”的校准结论。'),
-          h('span', null, 'agent 在整理时只能通过 idle 提示词看到最近对话与使用事实，并由模型决定是否记录反馈；目前 88 条 judged 主要来自测试与整理自查（绝大部分未给分），因此先作为观察点记录，不据此改判据或 salience 折算。')),
+          h('span', null, 'agent 在整理时只能通过 idle 提示词看到最近对话与使用事实，并由模型决定是否记录反馈；judged 含未打分的“判断不了”，先作为观察点记录，只有带分数的才参与后续观察折算，不据此改判据或 salience 折算。')),
         h('div', { className: 'tluo-mem-grid' },
           h(Stat, { label: '反馈事件总数', value: fb.total ?? 0, hint: '包含程序记的 exposed / read / picked 与模型 judged' }),
           h(Stat, { label: 'judged 事件', value: fb.judgedCount ?? 0, hint: '由 idle 整理 agent 写入的“有没有帮助”判断' }),
@@ -669,6 +691,9 @@ window.__ModuleLoader__.load({
       const workspaces = data.workspaces || [];
       const s2 = data.s2 || {};
       const state = s2.state || {};
+      // running 是布尔值；snapshot 是各角色槽位的明细（空闲时也存在），二者分开消费。
+      const running = s2.running === true;
+      const snapshot = s2.snapshot ?? null;
       const load = useCallback(async () => {
         setLoading(true); setError('');
         try { setRuns(await rpc('runs.list', { limit: 50 })); }
@@ -694,13 +719,15 @@ window.__ModuleLoader__.load({
           h('strong', null, s2.enabled ? ('S2 主流程整理 · 自动触发' + (s2.autoTriggers ? '已开启' : '未开启')) : 'S2 主流程整理已关闭'),
           h('span', null, '自动触发开启后，空闲会话、积压工作区和每 ' + fmtInterval(data.config.s2FullScanIntervalMs) + ' 一次的巡检会真正调用模型。请确认本插件已配置可用的辅助模型与额度，且在你不用的时段也预期会发生调用。')),
         h('div', { className: 'tluo-mem-grid' },
-          h(Stat, { label: '运行中', value: s2.running ? '有' : '无', hint: s2.running ? '详情见下方快照' : '当前没有整理占用', tone: s2.running ? 'warn' : 'good' }),
+          h(Stat, { label: '运行中', value: running ? '有' : '无', hint: running ? '详情见下方快照' : '当前没有整理占用', tone: running ? 'warn' : 'good' }),
           h(Stat, { label: '上次全库巡检', value: fmtAgo(state.lastFullScanAt), hint: fmtDate(state.lastFullScanAt) }),
           h(Stat, { label: '上次积压检查', value: fmtAgo(state.lastBacklogScanAt), hint: fmtDate(state.lastBacklogScanAt) }),
           h(Stat, { label: '上次空闲检查', value: fmtAgo(state.lastIdleScanAt), hint: fmtDate(state.lastIdleScanAt) })),
         state.lastCollectError ? h('div', { className: 'tluo-mem-errorbox' }, '最近一次采集错误：' + state.lastCollectError) : null,
-        h(Card, { title: '当前运行快照', sub: '每次刷新从宿主实时拉取；运行中的 agent 可能持续数分钟。' },
-          s2.running ? h('pre', { className: 'tluo-mem-pre' }, JSON.stringify(s2.running, null, 2)) : h('div', { className: 'tluo-mem-muted' }, '当前没有运行中的整理任务。')),
+        h(Card, { title: '当前运行快照', sub: running ? '每次刷新从宿主实时拉取；运行中的 agent 可能持续数分钟。' : '每次刷新从宿主实时拉取；当前没有运行中的整理任务，下面仍显示各角色槽位的空闲/排队明细。' },
+          snapshot
+            ? h('pre', { className: 'tluo-mem-pre' }, JSON.stringify(snapshot, null, 2))
+            : h('div', { className: 'tluo-mem-muted' }, '当前进程没有运行快照。')),
         h(Card, { title: '手动触发整理', sub: s2.enabled ? '手动入口不依赖 s2AutoTriggers；仅在你点击并确认后调用。owner 请求优先级高于自动任务，但不会打断正在执行的整理轮。' : 'S2 已关闭，无法触发。' },
           !data.maintenanceAvailable || !s2.enabled
             ? h('div', { className: 'tluo-mem-muted' }, '维护接口不可用或 S2 未启用。')

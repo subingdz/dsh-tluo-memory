@@ -5,6 +5,25 @@ import { FEEDBACK_LOCK_KEY, creditOfScore, penaltyOfScore, round4 } from './rein
 import { emptyForgetCounts, forgetTokens, redactText } from './forget.js'
 
 /**
+ * Acquire several withKey lock chains at once, in a fixed (sorted) order, and run
+ * `fn` while holding all of them. Every multi-key operation in this module goes
+ * through here so two flows that touch the same set of memories can never take
+ * the same locks in opposite order (no deadlock), and all of them share one lock
+ * domain with single-id writers (patch/merge/split/forget).
+ */
+export function withLocks(keys, fn) {
+  const ordered = [...new Set((Array.isArray(keys) ? keys : [keys]).filter(Boolean).map(String))].sort()
+  const acquire = (index) =>
+    index >= ordered.length ? Promise.resolve().then(() => fn()) : withKey(ordered[index], () => acquire(index + 1))
+  return acquire(0)
+}
+
+/** Run `fn` while holding `mem:<id>` for every memory id in `ids`. */
+export function withMemoryLocks(ids, fn) {
+  return withLocks((Array.isArray(ids) ? ids : [ids]).filter(Boolean).map((id) => 'mem:' + String(id)), fn)
+}
+
+/**
  * owner 亲手录入的记忆（origin='owner'）：原文与归属只能由 owner 自己改。
  *
  * 程序与整理 agent 仍可改打分、档位、置信度、有效性与举旗等派生字段
@@ -253,13 +272,27 @@ export class Store {
     return rec
   }
 
-  async patchMemory(id, patch, { actor = 'system' } = {}) {
+  async patchMemory(id, patch, { actor = 'system', expectVersion } = {}) {
     const safe = sanitizePatch(patch)
-    await withKey('mem:' + id, async () => {
+    return withKey('mem:' + id, async () => {
       const cur = this.memories.get(id)
-      if (!cur) return
+      if (!cur) return null
       assertOwnerPatchAllowed(cur, safe, actor)
-      await this.memories.update(id, () => ({ ...cur, ...safe, version: cur.version + 1, updatedAt: Date.now() }))
+      // CAS：调用方若给出读到的那一版，而写的时候版本已经变了，绝不覆盖更新后的
+      // 内容（调用方应改用 applyMemoryPatch 走举旗冲突），而是抛版本冲突。
+      if (typeof expectVersion === 'number' && cur.version !== expectVersion) {
+        const err = new Error(
+          `memory ${id} version conflict: expected ${expectVersion} but found ${cur.version}; refusing to overwrite a newer revision`,
+        )
+        err.code = 'MEMORY_VERSION_CONFLICT'
+        err.memoryId = id
+        err.expectedVersion = expectVersion
+        err.currentVersion = cur.version
+        throw err
+      }
+      const next = { ...cur, ...safe, version: cur.version + 1, updatedAt: Date.now() }
+      await this.memories.update(id, () => next)
+      return this.memories.get(id)
     })
   }
 
@@ -469,73 +502,218 @@ export class Store {
     return out
   }
 
-  /** 合并：保留 keep，其余并入并标 mergedInto。 */
-  async mergeMemories({ keepId, mergeIds, content, summary, confidence, confidenceFloor, actor = 'system' }) {
-    const keep = this.memories.get(keepId)
-    if (!keep) return null
-    const merged = []
-    for (const id of mergeIds) {
-      const victim = this.memories.get(id)
-      if (!victim || id === keepId) continue
-      merged.push(id)
-    }
-    if (actor !== 'owner' && (keep.origin === 'owner' || merged.some((id) => this.memories.get(id)?.origin === 'owner'))) {
-      throw new Error(
-        `owner manual memory cannot be merged or split by agents; ask the owner to edit or approve the merge in the settings panel (${keepId})`,
-      )
-    }
-    for (const id of merged) {
-      await withKey('mem:' + id, async () => {
-        const cur = this.memories.get(id)
-        if (!cur) return
-        await this.memories.update(id, () => ({
-          ...cur,
-          mergedInto: keepId,
-          version: cur.version + 1,
-          updatedAt: Date.now(),
-        }))
-      })
-    }
-    await this.patchMemory(keepId, {
-      content,
-      summary: summary || content.slice(0, 120),
-      // 合并不能提高可信度：取被合并各条里最低的那个。
-      confidence: typeof confidenceFloor === 'number' ? Math.min(confidenceFloor, confidence ?? confidenceFloor) : confidence,
-      fingerprint: fingerprintOf(content),
-    }, { actor })
-    return { keepId, merged }
+  /** 合并：保留 keep，其余并入并标 mergedInto。整组参与者同域且活跃才执行，先校验后写入。 */
+  async mergeMemories(args) {
+    const parsed = this._parseMergeArgs(args)
+    // 全部参与者在同一锁域内：先按字典序拿 mem:<id> 锁，再重读、整组校验，最后才写。
+    return withMemoryLocks([parsed.keepKey, ...parsed.victimIds], () => this._applyMergeLocked(args, parsed, {}))
   }
 
-  /** 拆分：原条标 mergedInto 指向第一条拆出的，拆出的各条独立。 */
-  async splitMemory({ sourceId, parts, sessionId, actor = 'system' }) {
-    const src = this.memories.get(sourceId)
-    if (!src) return null
-    if (actor !== 'owner' && src.origin === 'owner') {
-      throw new Error(
-        `owner manual memory cannot be merged or split by agents; ask the owner to edit or approve the split in the settings panel (${sourceId})`,
+  _parseMergeArgs({ keepId, mergeIds, content } = {}) {
+    const keepKey = String(keepId ?? '')
+    const text = typeof content === 'string' ? content.trim() : ''
+    if (!keepKey) throw new Error('mergeMemories: keepId is required')
+    if (!Array.isArray(mergeIds) || mergeIds.length === 0) {
+      throw new Error('mergeMemories: at least one merge id is required')
+    }
+    if (!text) throw new Error('mergeMemories: merged content is required')
+    const rawIds = mergeIds.map((id) => String(id ?? ''))
+    if (rawIds.some((id) => !id)) throw new Error('mergeMemories: merge ids must be non-empty')
+    const dupes = [...new Set(rawIds.filter((id, i) => rawIds.indexOf(id) !== i))]
+    if (dupes.length > 0) throw new Error(`mergeMemories: duplicate merge id: ${dupes.join(', ')}`)
+    const victimIds = [...new Set(rawIds)]
+    if (victimIds.includes(keepKey)) throw new Error(`mergeMemories: merge ids must not include the keep memory (${keepKey})`)
+    return { keepKey, victimIds }
+  }
+
+  /**
+   * 合并申请的落地原语：在调用方（merge-proposals）已持有申请锁、并且已通过
+   * 同类校验后调用；自己取全部参与者的 mem 锁并做幂等重放。
+   * - 受害者已经 mergedInto=keep 视为上一次崩溃前已完成的步骤（重放时跳过）；
+   * - `ownerOrigin`/`questioned` 让 origin 升级与举旗和正文更新在同一个 keep 写入里
+   *   原子完成，不会出现"内容已合并但 origin/questioned 还没写"的半状态；
+   * - 重放时若 keep 已经是目标状态则不再自增版本号；
+   * - 任何一步失败都会回滚本轮已写入的参与者，然后抛出带 code=MEMORY_MERGE_INVALID 的错。
+   */
+  async applyProposalMerge({ keepId, mergeIds, content, summary, confidenceFloor, ownerOrigin = false, questioned = false }) {
+    const args = { keepId, mergeIds, content, summary, confidenceFloor, actor: 'owner' }
+    const parsed = this._parseMergeArgs(args)
+    return withMemoryLocks([parsed.keepKey, ...parsed.victimIds], () =>
+      this._applyMergeLocked(args, parsed, {
+        idempotent: true,
+        forceOwnerOrigin: !!ownerOrigin,
+        markQuestioned: !!questioned,
+      }),
+    )
+  }
+
+  async _applyMergeLocked(
+    { keepId, mergeIds, content, summary, confidence, confidenceFloor, actor = 'system' },
+    parsed,
+    { idempotent = false, forceOwnerOrigin = false, markQuestioned = false } = {},
+  ) {
+    const keepKey = parsed ? parsed.keepKey : String(keepId ?? '')
+    const victimIds = parsed
+      ? parsed.victimIds
+      : [...new Set((Array.isArray(mergeIds) ? mergeIds : []).map((id) => String(id ?? '')))]
+    const text = typeof content === 'string' ? content.trim() : ''
+    const curKeep = this.memories.get(keepKey)
+    const isRetired = (m) => !!(m.mergedInto || m.archivedAt || m.validity === 'invalid' || m.validity === 'stale')
+    const fail = (message) => {
+      const err = new Error(message)
+      err.code = 'MEMORY_MERGE_INVALID'
+      return err
+    }
+    if (!curKeep) throw fail(`memory not found: ${keepKey}`)
+    if (isRetired(curKeep)) throw fail(`memory ${keepKey} is no longer active and cannot be merged into`)
+    const victims = []
+    for (const id of victimIds) {
+      const victim = this.memories.get(id)
+      if (!victim) throw fail(`memory not found: ${id}`)
+      const alreadyApplied = idempotent && victim.mergedInto === keepKey
+      if (!alreadyApplied && isRetired(victim)) throw fail(`memory ${id} is no longer active and cannot be merged`)
+      if (victim.domain !== curKeep.domain || victim.domainKey !== curKeep.domainKey) {
+        throw fail(
+          `refusing cross-domain merge: ${id} is ${victim.domain}:${victim.domainKey}, keep is ${curKeep.domain}:${curKeep.domainKey}`,
+        )
+      }
+      victims.push({ id, memory: victim, alreadyApplied })
+    }
+    if (actor !== 'owner' && (curKeep.origin === 'owner' || victims.some((v) => v.memory.origin === 'owner'))) {
+      throw fail(
+        `owner manual memory cannot be merged or split by agents; ask the owner to edit or approve the merge in the settings panel (${keepKey})`,
       )
     }
-    const created = []
-    for (const p of parts) {
-      const rec = await this.createMemory({
-        domain: p.domain || src.domain,
-        domainKey: p.domainKey || src.domainKey,
-        content: p.content,
-        summary: p.summary,
-        confidence: typeof p.confidence === 'number' ? Math.min(p.confidence, src.confidence) : src.confidence,
-        validity: src.validity,
-        needsReview: src.needsReview,
-        provenance: src.provenance,
-        sessionId,
-        // 拆分不得洗掉来源身份：未来仅 owner 授权的拆分也应继续标为人工记忆。
-        origin: src.origin === 'owner' ? 'owner' : 'derived',
-      })
-      created.push(rec)
+
+    const now = Date.now()
+    const targetSummary = typeof summary === 'string' && summary.trim() ? summary : text.slice(0, 120)
+    // 合并不能提高可信度：取被合并各条里最低的那个。
+    // 未传 confidence / confidenceFloor 时保持 keep 自己的置信度，绝不写 undefined。
+    const baseConfidence =
+      typeof confidence === 'number' ? confidence : typeof confidenceFloor === 'number' ? confidenceFloor : curKeep.confidence
+    const targetConfidence =
+      typeof confidenceFloor === 'number' ? Math.min(confidenceFloor, baseConfidence) : baseConfidence
+    const targetFingerprint = fingerprintOf(text)
+    const targetOrigin = forceOwnerOrigin ? 'owner' : curKeep.origin
+    const keepAlreadyTarget =
+      idempotent &&
+      curKeep.content === text &&
+      curKeep.summary === targetSummary &&
+      curKeep.confidence === targetConfidence &&
+      curKeep.fingerprint === targetFingerprint &&
+      curKeep.origin === targetOrigin &&
+      (!markQuestioned || (curKeep.questioned === true && curKeep.questionedBy === 'owner-merge'))
+    const pendingVictims = victims.filter((v) => !v.alreadyApplied)
+    if (pendingVictims.length === 0 && keepAlreadyTarget) {
+      return { keepId: keepKey, merged: victimIds }
     }
-    if (created.length > 0) {
-      await this.patchMemory(sourceId, { mergedInto: created[0].id }, { actor })
+
+    const nextKeep = {
+      ...curKeep,
+      content: text,
+      summary: targetSummary,
+      confidence: targetConfidence,
+      fingerprint: targetFingerprint,
+      origin: targetOrigin,
+      version: curKeep.version + 1,
+      updatedAt: now,
     }
-    return { sourceId, created: created.map((r) => r.id) }
+    if (markQuestioned) {
+      nextKeep.questioned = true
+      nextKeep.questionedBy = 'owner-merge'
+      nextKeep.questionedNote = '合并进来的条目原本被举旗'
+      nextKeep.questionedAt = now
+    }
+    const prevKeep = curKeep
+    const done = []
+    try {
+      for (const { id, memory } of pendingVictims) {
+        // 锁内确认还是校验时那一版，防止绕过 withKey 的外部写入被覆盖。
+        const live = this.memories.get(id)
+        if (!live || live.version !== memory.version) throw fail(`memory ${id} changed during merge; aborting without partial writes`)
+        await this.memories.update(id, () => ({ ...memory, mergedInto: keepKey, version: memory.version + 1, updatedAt: now }))
+        done.push({ id, prev: memory })
+      }
+      if (!keepAlreadyTarget) await this.memories.update(keepKey, () => nextKeep)
+    } catch (err) {
+      // 写入过程中存储层报错时尽力回滚已经改过的参与者，避免半合并。
+      for (const { id, prev } of done) {
+        try {
+          await this.memories.update(id, () => prev)
+        } catch { /* best effort */ }
+      }
+      try {
+        const currentKeep = this.memories.get(keepKey)
+        if (currentKeep && currentKeep.version !== prevKeep.version) await this.memories.update(keepKey, () => prevKeep)
+      } catch { /* best effort */ }
+      throw err
+    }
+    return { keepId: keepKey, merged: victimIds }
+  }
+
+  /** 拆分：原条标 mergedInto 指向第一条拆出的，拆出的各条独立。源条与新建各条同一锁域、先校验后写入。 */
+  async splitMemory({ sourceId, parts, sessionId, actor = 'system' }) {
+    const srcKey = String(sourceId ?? '')
+    const list = Array.isArray(parts) ? parts : []
+    if (!srcKey) throw new Error('splitMemory: sourceId is required')
+    const fail = (message) => {
+      const err = new Error(message)
+      err.code = 'MEMORY_SPLIT_INVALID'
+      return err
+    }
+    return withKey('mem:' + srcKey, async () => {
+      const src = this.memories.get(srcKey)
+      if (!src) return null
+      if (!list.length) throw fail('splitMemory: at least one part is required')
+      for (const p of list) {
+        if (!p || typeof p.content !== 'string' || !p.content.trim()) throw fail('splitMemory: each part needs content')
+        if (p.domain && p.domain !== src.domain) throw fail(`splitMemory: part domain ${p.domain} differs from source ${src.domain}`)
+      }
+      if (src.mergedInto || src.archivedAt || src.validity === 'invalid' || src.validity === 'stale') {
+        throw fail(`memory ${srcKey} is no longer active and cannot be split`)
+      }
+      if (actor !== 'owner' && src.origin === 'owner') {
+        throw fail(
+          `owner manual memory cannot be merged or split by agents; ask the owner to edit or approve the split in the settings panel (${srcKey})`,
+        )
+      }
+      const created = []
+      try {
+        for (const p of list) {
+          const rec = await this.createMemory({
+            domain: p.domain || src.domain,
+            domainKey: p.domainKey || src.domainKey,
+            content: p.content,
+            summary: p.summary,
+            confidence: typeof p.confidence === 'number' ? Math.min(p.confidence, src.confidence) : src.confidence,
+            validity: src.validity,
+            needsReview: src.needsReview,
+            provenance: src.provenance,
+            sessionId,
+            // 拆分不得洗掉来源身份：未来仅 owner 授权的拆分也应继续标为人工记忆。
+            origin: src.origin === 'owner' ? 'owner' : 'derived',
+          })
+          created.push(rec)
+        }
+        // 锁内复核源条未被外部改写/退场后才落 mergedInto。
+        const live = this.memories.get(srcKey)
+        if (!live || live.version !== src.version) throw fail(`memory ${srcKey} changed during split; rolling back new parts`)
+        await this.memories.update(srcKey, () => ({
+          ...live,
+          mergedInto: created[0].id,
+          version: live.version + 1,
+          updatedAt: Date.now(),
+        }))
+      } catch (err) {
+        for (const rec of created) {
+          try {
+            await this.memories.deleteMany([rec.id])
+          } catch { /* best effort */ }
+        }
+        throw err
+      }
+      return { sourceId: srcKey, created: created.map((r) => r.id) }
+    })
   }
 
   /** 列出合并申请；可按状态过滤。表缺失（旧库/旧单测）时当作空表。 */
@@ -811,6 +989,27 @@ export class Store {
         ...cur,
         archivedAt: Date.now(),
         archivedReason: reason || null,
+        version: cur.version + 1,
+        updatedAt: Date.now(),
+      }))
+      return this.memories.get(id)
+    })
+  }
+
+  /**
+   * 撤销存档（生命周期同步用）：在 memory 锁内清 archivedAt/archivedReason，
+   * 版本号 +1 并刷新 updatedAt。不存在或本来就没存档 → null。
+   */
+  async unarchiveMemory(id, { reason = '', actor = 'system' } = {}) {
+    void reason
+    void actor
+    return withKey('mem:' + id, async () => {
+      const cur = this.memories.get(id)
+      if (!cur || !cur.archivedAt) return null
+      await this.memories.update(id, () => ({
+        ...cur,
+        archivedAt: null,
+        archivedReason: null,
         version: cur.version + 1,
         updatedAt: Date.now(),
       }))
@@ -1129,6 +1328,71 @@ export class Store {
       stored = true
     })
     return stored ? rec : null
+  }
+
+  /**
+   * 该会话里是否真的用过这条记忆：只看 exposed / read / picked 使用事实，
+   * 不看任何 judged 行（否则空口判定会给自己背书）。
+   */
+  hasUsageFact(sessionId, memoryId) {
+    if (!this.feedback || !sessionId || !memoryId) return false
+    const sid = String(sessionId)
+    const mid = String(memoryId)
+    for (const [, row] of this.feedback.entries()) {
+      if (!row) continue
+      if (String(row.sessionId) !== sid || String(row.memoryId) !== mid) continue
+      if (row.kind === 'exposed' || row.kind === 'read' || row.kind === 'picked') return true
+    }
+    return false
+  }
+
+  /**
+   * idle 整理对一条记忆的判定：同会话×同记忆只保留一行（稳定键 + 账本锁内 upsert），
+   * 重复调用只更新这一行的 score/note/updatedAt，不新增行、不重复计数。
+   * 必须以该会话里 real 使用事实（exposed/read/picked）为前提；没有就拒绝记录。
+   * 返回 { status: 'recorded'|'no-usage'|'missing', record?, updated? }。
+   */
+  async recordJudgedFeedback({ sessionId, memoryId, score = null, note = null, source = 'idle' } = {}) {
+    if (!this.feedback || !sessionId || !memoryId) return { status: 'missing' }
+    const sid = String(sessionId)
+    const mid = String(memoryId)
+    const key = 'fbj:' + sid + ':' + mid
+    let result = { status: 'missing' }
+    await withKey(FEEDBACK_LOCK_KEY, async () => {
+      if (!this.memories?.get(mid)) {
+        result = { status: 'missing' }
+        return
+      }
+      if (!this.hasUsageFact(sid, mid)) {
+        result = { status: 'no-usage' }
+        return
+      }
+      const now = Date.now()
+      const value = typeof score === 'number' && Number.isFinite(score) ? score : null
+      const cleanNote = note == null ? null : String(note).slice(0, 300)
+      const cur = this.feedback.get(key)
+      if (cur) {
+        const next = { ...cur, score: value, note: cleanNote, count: 1, updatedAt: now }
+        await this.feedback.update(key, () => next)
+        result = { status: 'recorded', record: next, updated: true }
+        return
+      }
+      const rec = {
+        id: key,
+        sessionId: sid,
+        memoryId: mid,
+        kind: 'judged',
+        source,
+        count: 1,
+        score: value,
+        note: cleanNote,
+        createdAt: now,
+        updatedAt: now,
+      }
+      await this.feedback.put(key, rec)
+      result = { status: 'recorded', record: rec, updated: false }
+    })
+    return result
   }
 
   // ─────────────────────────── ⑦ 加强（强化台账） ───────────────────────────
@@ -1594,6 +1858,31 @@ export class Store {
         tombstones.push(tombstone)
         forgottenIds.push(id)
         for (const key of Object.keys(totals)) totals[key] += counts[key]
+      }
+
+      // 8) 合并申请：正文稍后还要给面板看/删除，所以这里绝不删除或改写申请记录，
+      //    也不动已决定（approved/rejected）的记录。只把仍 pending 且引用了已遗忘
+      //    记忆的申请标成 rejected，避免面板继续提供无法执行的批准按钮。
+      if (this.mergeproposals && forgottenIds.length > 0) {
+        const forgotten = new Set(forgottenIds)
+        // 与 merge-proposals 的审批/恢复共用同一把全局申请锁（键 'mergeproposal'），
+        // 保证不会在读 pending 与写 rejected 之间插入一次批准。
+        await withKey('mergeproposal', async () => {
+          for (const [proposalId, proposal] of [...this.mergeproposals.entries()]) {
+            if (!proposal || proposal.status !== 'pending') continue
+            const refs = [proposal.keepId, ...(Array.isArray(proposal.mergeIds) ? proposal.mergeIds : [])].map(String)
+            if (!refs.some((ref) => forgotten.has(ref))) continue
+            const cur = this.mergeproposals.get(proposalId)
+            if (!cur || cur.status !== 'pending') continue
+            await this.mergeproposals.update(proposalId, () => ({
+              ...cur,
+              status: 'rejected',
+              decidedAt: now,
+              decidedBy: 'system',
+              decideNote: '相关记忆已被遗忘，申请不再适用',
+            }))
+          }
+        })
       }
     })
     return { forgotten: forgottenIds.length, ids: forgottenIds, cleaned: totals, tombstones }

@@ -20,6 +20,13 @@ import { aggregateFeedbackStats, usageOf, round4 } from '../reinforce.js'
 
 const MODE_LABEL = { eco: '经济模式', default: '默认模式', enhance: '增强模式' }
 
+/** nullish 感知的数值配置解析：显式 0 保留为 0，缺失/空串/非数才用默认值。 */
+function numberSetting(raw, fallback) {
+  if (raw === undefined || raw === null || raw === '') return fallback
+  const n = Number(raw)
+  return Number.isFinite(n) ? n : fallback
+}
+
 export function normalizeMode(mode) {
   return mode === 'eco' || mode === 'enhance' ? mode : 'default'
 }
@@ -69,7 +76,8 @@ export function pinnedBlock(store, config, { role, sessionId = '', cwd = '' } = 
   else if (roleId === 'backlog') pins = resolvePinned(store, { sessionId: '', cwd })
   else pins = resolvePinned(store, { sessionId: '', cwd: '' })
 
-  const tokens = Number(config?.s2ResidentBudgetTokens) || 10000
+  // 显式 0 是合法配置（不留常驻预算），不能被 `||` 当成未设置回落 10000。
+  const tokens = numberSetting(config?.s2ResidentBudgetTokens, 10000)
   const budget = Math.max(0, Math.round(tokens * 1.7))
   const lines = ['## 常驻层 pinned 人工记忆（最高优先；owner 在设置面板管理，S2 只读不写）']
   let used = 0
@@ -276,10 +284,27 @@ export async function sessionMaterial({ ctx, config, sessionId, mode, maxChars }
  * 组装一次任务的全部材料。`task.sessionIds` 是本次要读的会话，
  * 由触发端算好（timer 的游标在触发端推进，避免跑的过程中范围漂移）。
  */
-export async function buildMaterial({ ctx, store, config, role, task }) {
+export async function buildMaterial({ ctx, store, config, role, task, progress }) {
   const mode = normalizeMode(config.mode)
-  const perSession = Math.max(2000, Number(config.s2MaterialPerSessionChars) || 20000)
-  const totalMax = Math.max(4000, Number(config.s2MaterialMaxChars) || 90000)
+  const perSession = Math.max(2000, numberSetting(config.s2MaterialPerSessionChars, 20000))
+  const totalMax = Math.max(4000, numberSetting(config.s2MaterialMaxChars, 90000))
+  const libraryLimit = Math.max(0, Math.floor(numberSetting(config.s2LibraryMaxLines, 400)))
+  const libraryText = libraryBlock(store, { limit: libraryLimit })
+  // 先给记忆库和溢出提示留出预算，再装会话。否则先标了 consumed、最后整段
+  // clampMaterial 又会把夹在中间/尾部的会话裁掉，水位就会谎报"已经读完"。
+  const NOTICE_RESERVE = 96
+  const libraryReserve = Math.min(libraryText.length, Math.floor(totalMax * 0.3))
+  const sessionBudget = totalMax - 1 - libraryReserve - NOTICE_RESERVE
+
+  // 进度回报（可选）：报告哪些会话被完整纳入/因未变化安全跳过，可写 lastRevision 水位。
+  // 因 totalMax 溢出而没被纳入的会话不在 consumed 里，也不占"已读"水位，下一轮会重读。
+  const consumed = []
+  const skippedUnchanged = []
+  const read = []
+  const overflowedIds = []
+  const markConsumed = (sid) => {
+    if (sid && !consumed.includes(sid)) consumed.push(sid)
+  }
 
   const parts = []
   const label = '本次材料模式：' + (MODE_LABEL[mode] || mode)
@@ -293,18 +318,34 @@ export async function buildMaterial({ ctx, store, config, role, task }) {
     if (review) parts.push(review)
   }
 
+  let currentLen = parts.join('\n').length
+  const tryAppend = (sid, chunk) => {
+    const nextLen = currentLen + 1 + chunk.length
+    if (nextLen > sessionBudget) {
+      if (sid && !overflowedIds.includes(sid)) overflowedIds.push(sid)
+      return false
+    }
+    parts.push(chunk)
+    currentLen = nextLen
+    return true
+  }
+
   if (role.material === 'candidates') {
     for (const sid of task.sessionIds) {
-      parts.push(usageBlock(store, sid))
+      const pieces = [usageBlock(store, sid)]
       const recent = await recentDialogueBlock(ctx, sid)
-      if (recent) parts.push(recent)
-      parts.push(candidatesBlock(store, sid))
+      if (recent) pieces.push(recent)
+      pieces.push(candidatesBlock(store, sid))
+      if (tryAppend(sid, pieces.join('\n'))) markConsumed(sid)
     }
   } else if (mode === 'eco') {
-    for (const sid of task.sessionIds) parts.push(candidatesBlock(store, sid))
+    for (const sid of task.sessionIds) {
+      if (tryAppend(sid, candidatesBlock(store, sid))) markConsumed(sid)
+    }
   } else {
     let n = 0
-    for (const sid of task.sessionIds) {
+    for (let idx = 0; idx < task.sessionIds.length; idx++) {
+      const sid = task.sessionIds[idx]
       n++
       const head = '\n## 会话 ' + sid + '（' + n + '/' + task.sessionIds.length + '）'
       // 历史会话判据：`sessionPersistence.stat().revision` 与上次整理时相同，说明日志没变，
@@ -312,18 +353,48 @@ export async function buildMaterial({ ctx, store, config, role, task }) {
       const rev = task.revisions?.[sid]
       const prog = typeof store.getProgress === 'function' ? store.getProgress(sid) : null
       if (rev && prog?.lastRevision && String(prog.lastRevision) === String(rev)) {
-        parts.push(head + '\n（会话未变化，跳过）')
+        const section = head + '\n（会话未变化，跳过）'
+        if (tryAppend(sid, section)) {
+          skippedUnchanged.push(sid)
+          markConsumed(sid)
+        }
         continue
       }
       const body = await sessionMaterial({ ctx, config, sessionId: sid, mode, maxChars: perSession })
-      parts.push(head + '\n' + body)
-      if (parts.join('\n').length > totalMax) {
-        parts.push('（材料已达上限，剩余 ' + (task.sessionIds.length - n) + ' 个会话留到下一次）')
-        break
+      const section = head + '\n' + body
+      // 超出 totalMax 的会话不会被完整放进材料（clampMaterial 会截断），所以即使它是
+      // 本轮第一条要新读的会话，也不能计入 consumed——否则调度器会写 revision 水位，
+      // 下一轮把这条没完整读过的会话误判为"未变化跳过"。
+      if (tryAppend(sid, section)) {
+        read.push(sid)
+        markConsumed(sid)
       }
     }
   }
 
-  parts.push('\n' + libraryBlock(store, { limit: Number(config.s2LibraryMaxLines) || 400 }))
-  return clampMaterial(parts.join('\n'), totalMax)
+  // 超预算的会话不挤掉后面的小会话：本轮第一条过大的记录可能一直重读，但后续会话
+  // 仍能推进；未纳入的记录保持未消费，不会写入 lastRevision。
+  if (overflowedIds.length > 0) {
+    parts.push(`（本次材料预算不足，${overflowedIds.length} 个会话未纳入，留到下一次）`)
+  }
+
+  if (progress && typeof progress === 'object') {
+    progress.consumed = consumed
+    progress.skippedUnchanged = skippedUnchanged
+    progress.read = read
+    progress.overflowed = overflowedIds[0] || null
+    progress.overflowedIds = overflowedIds
+  }
+  const beforeLibrary = parts.join('\n')
+  const libraryAvailable = totalMax - beforeLibrary.length - 1
+  if (libraryAvailable <= 0) {
+    // 只有固定材料本身就超过总预算时才走到这里（此时没有任何会话被纳入/标记消费）。
+    return clampMaterial(beforeLibrary + '\n' + libraryText, totalMax)
+  }
+  parts.push(
+    libraryText.length <= libraryAvailable
+      ? libraryText
+      : clampMaterial(libraryText, Math.max(1, libraryAvailable - 64)),
+  )
+  return parts.join('\n')
 }

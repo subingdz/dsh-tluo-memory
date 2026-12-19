@@ -5,9 +5,7 @@
  * 合并/拆分的输出是结构化 JSON，程序逐条核对约束后再落库。
  * 约束核对必须在程序里做——模型说"可以合并"不算数，跨域、变长、降低置信度都要拦。
  */
-import { completeJson, describeFailure, resolveAuxRoute, resolveLowestEffort } from '../llm.js'
-import { loadMerge } from './prompts.js'
-import { digest } from './tools.js'
+import { resolveAuxRoute } from '../llm.js'
 
 /** 合并候选：同一 domain + domainKey 内，摘要或指纹近似的分组。 */
 export function mergeCandidates(memories) {
@@ -90,89 +88,6 @@ export function checkSplitPlan(plan, byId) {
     })
   }
   return { ok: true, sourceId: src.id, parts: clean }
-}
-
-/**
- * 跑一次合并。返回 { applied, rejected }。
- * 只改记忆库，不碰候选——候选是证据，一直留着。
- */
-export async function runMerge({ ctx, store, config, memories, signal }) {
-  const groups = mergeCandidates(memories)
-  if (groups.length === 0) return { applied: 0, rejected: 0 }
-
-  const route = resolveMergeRoute(ctx, config)
-  if (!route) return { applied: 0, rejected: 0, skipped: 'no-route' }
-  let effort
-  if (config.preferLowestReasoning !== false) effort = await resolveLowestEffort(ctx, route.provider, route.model, signal)
-
-  let applied = 0
-  let rejected = 0
-  // 每组一次调用：组内才有可比性（跨组必然跨域，合并环节不管）。
-  for (const group of groups) {
-    if (signal?.aborted) break
-    if (group.length < 2) continue
-    const byId = new Map(group.map((m) => [m.id, m]))
-    let obj
-    try {
-      obj = await completeJson({
-        ctx,
-        provider: route.provider,
-        model: route.model,
-        system: loadMerge(),
-        user: buildMergeUser(group),
-        sessionId: 'tluo-memory-merge-' + (group[0]?.id || 'x'),
-        maxTokens: Math.max(2000, Number(config.s2AuditMaxTokens) || 3000),
-        timeoutMs: Number(config.auditTimeoutMs) || 60000,
-        reasoningEffort: effort,
-      })
-    } catch (err) {
-      ctx?.logger?.warn?.(`[tluo-memory] s2 merge failed: ${describeFailure(err)}`)
-      continue
-    }
-    for (const plan of Array.isArray(obj?.merges) ? obj.merges : []) {
-      const checked = checkMergePlan(plan, byId)
-      if (!checked.ok) {
-        rejected++
-        ctx?.logger?.debug?.(`[tluo-memory] s2 merge rejected: ${checked.reason}`)
-        continue
-      }
-      await store.mergeMemories({
-        keepId: checked.keepId,
-        mergeIds: checked.mergeIds,
-        content: checked.content,
-        summary: checked.summary,
-        confidenceFloor: checked.confidenceFloor,
-      })
-      applied++
-    }
-    for (const plan of Array.isArray(obj?.splits) ? obj.splits : []) {
-      const checked = checkSplitPlan(plan, byId)
-      if (!checked.ok) {
-        rejected++
-        continue
-      }
-      await store.splitMemory({
-        sourceId: checked.sourceId,
-        parts: checked.parts,
-        sessionId: 's2-merge',
-      })
-      applied++
-    }
-  }
-  return { applied, rejected }
-}
-
-export function buildMergeUser(group) {
-  const rows = group.map((m) => {
-    const d = digest(m)
-    return { ...d, content: String(d.content || '') }
-  })
-  return [
-    '这一批的记忆（同 domain + domainKey）：',
-    JSON.stringify(rows, null, 2),
-    '',
-    '判断哪些该合并、哪些该拆分。没有就返回空数组。',
-  ].join('\n')
 }
 
 /** 合并/拆分用的路由：与 idle 共用模型配置及回退链，不设独立槽位。 */

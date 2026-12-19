@@ -140,21 +140,60 @@ export async function resolveLowestEffort(ctx, provider, model, signal) {
 
 /**
  * 发一次旁挂模型调用，返回解析后的 JSON 对象。
- * @param {object} deps { ctx, provider, model, system, user, sessionId, maxTokens, timeoutMs, reasoningEffort }
+ * @param {object} deps { ctx, provider, model, system, user, sessionId, maxTokens, timeoutMs, reasoningEffort, onUsage, signal }
+ * `signal` 是本次任务/调用的取消信号（例如 s2RunTimeoutMs 超时或外层 AbortSignal）：
+ * 它被转发进 `llm.stream(request).signal`，并且一旦中止，本函数绝不返回解析结果。
  */
 export async function completeJson(deps) {
-  const { ctx, provider, model, system, user, sessionId, maxTokens, timeoutMs, reasoningEffort, onUsage } = deps
+  const { ctx, provider, model, system, user, sessionId, maxTokens, timeoutMs, reasoningEffort, onUsage, signal: outerSignal } = deps
   const llm = ctx.llm
   if (!llm || typeof llm.stream !== 'function') {
     throw new Error('llm service unavailable')
   }
   const limit = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 60000
   const ac = new AbortController()
-  const timer = setTimeout(() => ac.abort(new Error('tluo-memory llm timeout')), limit)
+  const abortError = () => {
+    const reason = ac.signal.reason
+    if (reason instanceof Error) return reason
+    const err = new Error(typeof reason === 'string' && reason ? reason : 'llm aborted')
+    err.code = 'TLUO_ABORTED'
+    return err
+  }
+  const onOuterAbort = () => {
+    if (!ac.signal.aborted) ac.abort(outerSignal?.reason || new Error('llm aborted'))
+  }
+  if (outerSignal) {
+    if (outerSignal.aborted) onOuterAbort()
+    else outerSignal.addEventListener('abort', onOuterAbort, { once: true })
+  }
+  const timer = setTimeout(() => {
+    if (!ac.signal.aborted) ac.abort(new Error('tluo-memory llm timeout'))
+  }, limit)
   let out = ''
   let usage
   let finishKind
+  let iterator = null
+  let rejectAborted
+  // 有些适配器/测试流不会立刻响应 request.signal；同一个中止信号同时打断
+  // `iterator.next()` 的等待，保证 abort 后 completeJson 及时 reject，而不是挂到适配器自己醒。
+  const abortedPromise = new Promise((_, reject) => { rejectAborted = reject })
+  abortedPromise.catch(() => {})
+  let onAcAbort = null
+  if (ac.signal.aborted) rejectAborted(abortError())
+  else {
+    onAcAbort = () => rejectAborted(abortError())
+    ac.signal.addEventListener('abort', onAcAbort, { once: true })
+  }
+  const stopStream = () => {
+    if (!iterator || typeof iterator.return !== 'function') return
+    try {
+      Promise.resolve(iterator.return()).catch(() => {})
+    } catch {
+      /* ignore */
+    }
+  }
   try {
+    if (ac.signal.aborted) throw abortError()
     const request = {
       provider,
       model,
@@ -166,7 +205,17 @@ export async function completeJson(deps) {
       purpose: 'tluo-memory',
       signal: ac.signal,
     }
-    for await (const chunk of llm.stream(request)) {
+    const stream = llm.stream(request)
+    iterator = typeof stream?.[Symbol.asyncIterator] === 'function' ? stream[Symbol.asyncIterator]() : stream
+    if (!iterator || typeof iterator.next !== 'function') throw new Error('llm stream is not async iterable')
+    while (true) {
+      if (ac.signal.aborted) throw abortError()
+      const step = await Promise.race([iterator.next(), abortedPromise])
+      if (ac.signal.aborted) throw abortError()
+      if (step.done) break
+      const chunk = step.value
+      // 适配器未必立刻响应 signal；每收到一块都再核对一次，中止后绝不继续累计/返回结果。
+      if (ac.signal.aborted) throw abortError()
       if (chunk.type === 'text-delta') out += chunk.text
       else if (chunk.type === 'usage') usage = chunk.usage ?? usage
       else if (chunk.type === 'finish') {
@@ -178,14 +227,20 @@ export async function completeJson(deps) {
           throw err
         }
         if (reason && reason.kind === 'aborted' && ac.signal.aborted) {
-          throw ac.signal.reason || new Error('llm aborted')
+          throw abortError()
         }
       }
     }
+  } catch (err) {
+    stopStream()
+    if (ac.signal.aborted) throw abortError()
+    throw err
   } finally {
     clearTimeout(timer)
+    if (outerSignal) outerSignal.removeEventListener('abort', onOuterAbort)
+    if (onAcAbort) ac.signal.removeEventListener('abort', onAcAbort)
   }
-  if (ac.signal.aborted) throw ac.signal.reason || new Error('llm aborted')
+  if (ac.signal.aborted) throw abortError()
   if (typeof onUsage === 'function' && usage) {
     try {
       onUsage(usage)
@@ -193,6 +248,7 @@ export async function completeJson(deps) {
       /* usage callbacks never break the call */
     }
   }
+  if (ac.signal.aborted) throw abortError()
   try {
     return parseJsonLoose(out)
   } catch (err) {

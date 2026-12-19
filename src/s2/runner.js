@@ -167,6 +167,9 @@ export async function archiveTaskSession(ctx, sessionId) {
 /**
  * 挑一批会话。游标是 `cwd|sessionId`（上次处理到的那条），下一次从它后面接。
  * `limit<=0` 表示不限（经济模式读候选料时用，材料很小，一次看完）。
+ * 返回 `{ list, done, nextCursor, error }`：
+ *  - `error === null` 且 `list=[]` 是**成功的空清单**（合法空库，done=true、nextCursor=null）；
+ *  - 只有会话清单查询不可用/失败时 `error` 才非空（此时 list=[]，done/nextCursor 无意义）。
  */
 export async function pickSessions({ ctx, config, cursor, cwd, limit }) {
   const sink = { lastCollectError: null }

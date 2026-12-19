@@ -22,7 +22,7 @@ import { makeTaskSessionId, taskTitleOf } from './mid.js'
 import { resolveLowestEffort } from '../llm.js'
 import { backlogWorkspaces } from './sources.js'
 import { runScan, saveBacklogFindings } from './scan.js'
-import { needsTidy, runTidy } from './tidy.js'
+import { needsTidy, runTidy, tidyLimit } from './tidy.js'
 import { archiveClosedWorkspaceMemories } from './archive.js'
 import { runReinforce, reinforceSummaryLine } from '../reinforce.js'
 import { runAutoForget, forgetSummaryLine } from '../forget.js'
@@ -174,10 +174,21 @@ class RoleSlot {
     this.running = true
     this.state.cwd = task.cwd || ''
     this.state.archived = 0
+    // 本轮干净状态：必须在可能失败的 ensure() 之前清掉上一轮遗留的 reported/report/changes，
+    // 否则常驻 agent 重建失败时 catch 会把上一轮的成功报告误判成本轮 completed。
+    resetState(this.state, {
+      role: role.id,
+      taskSessionId: this.sessionId || '',
+      cwd: task.cwd,
+      sessionIds: task.sessionIds,
+      pending: task.pending,
+      findings: [],
+    })
 
     const scanDiag = { scanned: 0, batches: 0, failed: 0, splits: 0, error: null, route: null }
     let status = 'completed'
     let detail = null
+    let materialProgress = null
 
     try {
       await store.startRun({
@@ -210,6 +221,7 @@ class RoleSlot {
     }
 
     try {
+      try {
       const handle = await this.ensure()
       const agent = handle.agent
 
@@ -230,7 +242,14 @@ class RoleSlot {
       // 全库治理先做只读存量审查（不动数据，结论交给 agent 处理）。
       if (role.id === 'timer' && config.auditEnabled !== false) {
         try {
-          await runScan({
+          let auditCursor = null
+          try {
+            const prevState = typeof store.getS2State === 'function' ? await store.getS2State() : null
+            if (typeof prevState?.auditCursor === 'string' && prevState.auditCursor) auditCursor = prevState.auditCursor
+          } catch (err) {
+            warn(ctx, 'read audit cursor failed', err)
+          }
+          const scanResult = await runScan({
             ctx,
             store,
             config,
@@ -238,7 +257,19 @@ class RoleSlot {
             memories: store.allMemories(),
             signal: ctl.signal,
             stats: scanDiag,
+            cursor: auditCursor,
           })
+          // 增量审查游标：审完（含失败批次）的进度持久化到 s2state；中止/超时发生时
+          // runScan 返回的 nextCursor 停在上一个已尝试完的批次，绝不越过未审部分。
+          try {
+            if (scanResult && typeof store.setS2State === 'function') {
+              const done = scanResult.done === true
+              const next = done ? null : scanResult.nextCursor ?? auditCursor
+              await store.setS2State({ auditCursor: next })
+            }
+          } catch (err) {
+            warn(ctx, 'persist audit cursor failed', err)
+          }
           await saveBacklogFindings({
             store,
             runId,
@@ -257,16 +288,22 @@ class RoleSlot {
       if (role.id === 'timer') {
         try {
           const arc = await archiveClosedWorkspaceMemories({ ctx, store })
-          if (arc.archived) {
-            this.state.archived = arc.archived
-            ctx?.logger?.info?.(`[tluo-memory] archived ${arc.archived} memories from closed workspaces`)
+          if (arc.archived || arc.restored) {
+            this.state.archived = arc.archived || 0
+            ctx?.logger?.info?.(
+              `[tluo-memory] workspace archive sync: archived ${arc.archived || 0}, restored ${arc.restored || 0}`,
+            )
+          }
+          if (arc.skipped || arc.error) {
+            warn(ctx, 'archive sync skipped/failed part', new Error(String(arc.skipped || arc.error)))
           }
         } catch (err) {
           warn(ctx, 'archive closed workspaces failed', err)
         }
       }
 
-      const material = await buildMaterial({ ctx, store, config, role, task })
+      materialProgress = {}
+      const material = await buildMaterial({ ctx, store, config, role, task, progress: materialProgress })
       const prompt = buildTaskPrompt({ role, state: this.state, config, material })
       const startSeq = agent.session?.seq ?? 0
 
@@ -343,7 +380,6 @@ class RoleSlot {
       await this.dispose()
       warn(ctx, 'task ended: ' + status + ' (' + role.id + ')', err)
     } finally {
-      clearTimeout(timer)
       this.running = false
     }
 
@@ -374,22 +410,66 @@ class RoleSlot {
     this.lastRun = report
     // 关键词整理（tidy）：只给 timer（全库治理）做，且只补 keywords 为空的活记忆。
     // 放在 finishRun 之前，好让"关键词 N 条"进 run 的 detail，事后排查看得见。
+    // 总预算 s2RunTimeoutMs 覆盖到这里（timer 在最外层 finally 才清）；单次 tidy 调用
+    // 固定最多 12 条（见 tidy.js），s2TidyBatchSize 是每轮总量上限。
+    const coreCompleted = status === 'completed'
     let tidyApplied = 0
-    const tidyBatch = Math.max(0, Number(config.s2TidyBatchSize ?? 40))
-    if (role.id === 'timer' && tidyBatch > 0 && typeof store.allMemories === 'function') {
-      try {
-        const need = store.allMemories().filter(needsTidy)
-        if (need.length > 0) {
-          const r = await runTidy({ ctx, store, config, memories: need.slice(0, tidyBatch), signal: ctl.signal })
-          tidyApplied = r.applied || 0
-        }
-      } catch (err) {
-        warn(ctx, 'tidy failed', err)
-      }
+    let tidySide = null
+    const setTidySide = (applied, total, skipped, reason) => {
+      tidyApplied = applied || 0
+      tidySide = { applied: tidyApplied, total: total || 0, skipped: !!skipped, reason: reason || null }
     }
-    if (tidyApplied > 0) {
+    if (role.id === 'timer' && typeof store.allMemories === 'function') {
+      const tidyCap = tidyLimit(config)
+      if (!coreCompleted) {
+        // 核心阶段没完成（failed/skipped/partial/timeout/outer abort）：不跑 tidy，
+        // 也不让 tidy 改写状态；记为因核心未完成而跳过。
+        setTidySide(0, 0, true, timedOut ? 'timeout' : ctl.signal.aborted ? 'aborted' : 'core-incomplete')
+      } else if (tidyCap <= 0) {
+        setTidySide(0, 0, true, 'disabled')
+      } else if (ctl.signal.aborted) {
+        // 核心阶段已 completed，超时/取消发生在进入 tidy 前：保持 completed，仅记跳过。
+        setTidySide(0, 0, true, timedOut ? 'timeout' : 'aborted')
+      } else {
+        let targets = []
+        try {
+          const need = store.allMemories().filter(needsTidy)
+          targets = need.slice(0, tidyCap)
+          if (targets.length === 0) {
+            setTidySide(0, 0, true, 'empty')
+          } else {
+            let r
+            try {
+              r = await runTidy({ ctx, store, config, memories: targets, signal: ctl.signal })
+            } catch (err) {
+              warn(ctx, 'tidy failed', err)
+              r = { applied: 0, skipped: timedOut ? 'timeout' : ctl.signal.aborted ? 'aborted' : 'error' }
+            }
+            const applied = r?.applied || 0
+            let skipped = !!r?.skipped
+            let reason = r?.skipped ? String(r.skipped) : null
+            if (reason === 'aborted') reason = timedOut ? 'timeout' : 'aborted'
+            if (!skipped && ctl.signal.aborted) {
+              skipped = true
+              reason = timedOut ? 'timeout' : 'aborted'
+            }
+            setTidySide(applied, targets.length, skipped, reason)
+          }
+        } catch (err) {
+          warn(ctx, 'tidy failed', err)
+          setTidySide(tidyApplied, targets.length, true, timedOut ? 'timeout' : ctl.signal.aborted ? 'aborted' : 'error')
+        }
+      }
+      // 关键：tidy 期间的超时/取消只记录在 side.tidy，绝不把已完成的核心阶段改成失败。
+    }
+    if (tidySide) {
       // 计数进结构化字段，不拼 detail（ARCHITECTURE 12.3）。
-      report.side = { ...(report.side || {}), keywords: tidyApplied, archived: this.state.archived || 0 }
+      report.side = {
+        ...(report.side || {}),
+        keywords: tidyApplied,
+        archived: this.state.archived || 0,
+        tidy: tidySide,
+      }
     } else if (this.state.archived) {
       report.side = { ...(report.side || {}), keywords: 0, archived: this.state.archived }
     }
@@ -397,9 +477,13 @@ class RoleSlot {
     // 否则状态页显示 433s、存储里却是 550s（2026-12-14 实测）。
     report.endedAt = Date.now()
     // 记下本次读过的历史会话 revision，下次日志没变就不重读（ARCHITECTURE §3）。
+    // 只给本轮材料里**真正完整纳入/确认未变化**的会话写水位：因 totalMax 溢出被截掉的
+    // 会话不在 consumed 里，下次仍会重读，不会被误跳过。
     if (status === 'completed' || status === 'partial') {
       try {
+        const consumed = new Set(Array.isArray(materialProgress?.consumed) ? materialProgress.consumed : [])
         for (const sid of task.sessionIds || []) {
+          if (!consumed.has(sid)) continue
           const rev = task.revisions?.[sid]
           if (rev && typeof store.setProgress === 'function') await store.setProgress(sid, { lastRevision: String(rev) })
         }
@@ -422,7 +506,15 @@ class RoleSlot {
     }
     // 语义按用户裁定（2026-12-14）：`lastFullScanAt` = 上次**全量整理**，手动 all 也推进。
     // 自动 timer 在 tickTimer 里按圈写（避免分页中途误标完成），手动 all 是整圈一次跑完。
-    if (task.scope === 'manual:all' && status === 'completed') {
+    // 手动全量只在本轮真正常规跑完、采集无错且确实带了会话时记整圈完成；
+    // 采集失败/空 sessionIds 不能把 lastFullScanAt 推成"刚扫完全库"。
+    if (
+      task.scope === 'manual:all' &&
+      status === 'completed' &&
+      !task.collectError &&
+      Array.isArray(task.sessionIds) &&
+      task.sessionIds.length > 0
+    ) {
       try {
         await store.setS2State({ lastFullScanAt: Date.now(), lastScanCursor: null })
       } catch (err) {
@@ -477,7 +569,16 @@ class RoleSlot {
     } catch (err) {
       warn(ctx, 'auto forget failed', err)
     }
-    return report
+      return report
+    } finally {
+      // 整个任务（含 tidy 与收尾）超时后才清计时器；同时摘掉外部取消监听。
+      clearTimeout(timer)
+      try {
+        if (task.signal && typeof onOuterAbort === 'function') task.signal.removeEventListener('abort', onOuterAbort)
+      } catch {
+        /* ignore */
+      }
+    }
   }
 }
 
@@ -524,7 +625,7 @@ export function makeScheduler({ ctx, store, config, defineTool }) {
 
     const hot = backlogWorkspaces({ store, threshold: config.s2BacklogThreshold })
     if (!hot.length) {
-      await store.setS2State({ lastBacklogScanAt: Date.now() })
+      await store.setS2State({ lastBacklogScanAt: Date.now(), lastCollectError: null })
       return null
     }
     const target = hot[0]
@@ -541,7 +642,13 @@ export function makeScheduler({ ctx, store, config, defineTool }) {
       revisions: revisionMap(picked.list),
       pending: store.pendingCandidates(target.cwd),
     })
-    await store.setS2State({ lastBacklogScanAt: Date.now(), lastCollectError: null })
+    // 与 timer 同理：只有完整 completed 才推进整轮时间并清错；
+    // 失败写回原因，skipped/partial 保留既有时间与错误（不能把未跑完的一批跳过）。
+    if (r && r.status === 'completed') {
+      await store.setS2State({ lastBacklogScanAt: Date.now(), lastCollectError: null })
+    } else if (r && r.status === 'failed') {
+      await store.setS2State({ lastCollectError: String(r.detail || 'backlog run failed').slice(0, 300) })
+    }
     return r
   }
 
@@ -606,9 +713,10 @@ export function makeScheduler({ ctx, store, config, defineTool }) {
    *
    * 2026-12-14 实测：`memory_s2_run` 工具调一次 `all` 阻塞了 9 分钟（550s 的 run），
    * 因为 `manual()` 一路 await 到底。工具描述写的是"立即返回、用 status 看进度"，
-   * 行为却相反。这里只做同步判重 + 入队，返回 `{accepted, status}`。
+   * 行为却相反。这里先判重，再只等异步"挑会话"这一步：提交后立刻返回 queued，不等整轮；
+   * 采集失败/不可用时绝不把空清单按正常任务入队，返回 accepted=false。
    */
-  function trigger({ scope = 'session', sessionId = '', cwd = '', priority = 'owner' } = {}) {
+  async function trigger({ scope = 'session', sessionId = '', cwd = '', priority = 'owner' } = {}) {
     const kind = ['session', 'workspace', 'all'].includes(scope) ? scope : 'session'
     if (kind === 'session' && !sessionId) {
       return { accepted: false, status: 'invalid', detail: 'sessionId is required for scope=session' }
@@ -618,9 +726,71 @@ export function makeScheduler({ ctx, store, config, defineTool }) {
     if (slotOf(roleId).hasPending(key)) {
       return { accepted: false, status: 'skipped', detail: 'already queued: ' + key }
     }
-    // 不 await：入队后就返回，跑完由 status/run 记录体现。
-    manual({ kind, sessionId, cwd, priority }).catch((err) => warn(ctx, 'manual trigger', err))
+    const plan = await prepareManual({ kind, sessionId, cwd, priority })
+    if (plan.error) {
+      return { accepted: false, status: plan.error.status || 'skipped', detail: plan.error.detail || plan.error.error }
+    }
+    // 采集期间可能已有同键任务入队；提交前再查一次，避免重复排队。
+    if (slotOf(plan.roleId).hasPending(plan.key)) {
+      return { accepted: false, status: 'skipped', detail: 'already queued: ' + plan.key }
+    }
+    // 不 await 整轮：提交成功即返回 queued，跑完由 status/run 记录体现。
+    slotOf(plan.roleId).submit(plan.task).catch((err) => warn(ctx, 'manual trigger', err))
     return { accepted: true, status: 'queued', detail: '' }
+  }
+
+  /**
+   * 挑出一次手动任务真正要提交的载荷。采集失败返回 `{error}`（不伪造空清单），
+   * 成功返回 `{roleId, key, task}`；手动入口与 trigger 共用，避免两处语义漂移。
+   */
+  async function prepareManual({ kind = 'workspace', sessionId = '', cwd = '', priority = 'owner' } = {}) {
+    if (kind === 'session' && sessionId) {
+      const scope = 'manual:session:' + sessionId
+      return {
+        roleId: 'idle',
+        key: scope,
+        task: { scope, cwd, sessionIds: [sessionId], priority },
+      }
+    }
+    if (kind === 'all') {
+      const picked = await pickSessions({ ctx, config, limit: 0 })
+      if (picked.error) {
+        warn(ctx, 'manual all scan', picked.error)
+        const error = { status: 'skipped', detail: 'session collection failed: ' + picked.error, error: picked.error }
+        return { roleId: 'timer', key: 'manual:all', error }
+      }
+      return {
+        roleId: 'timer',
+        key: 'manual:all',
+        task: {
+          scope: 'manual:all',
+          cwd: '',
+          sessionIds: picked.list.map((s) => s.sessionId),
+          revisions: revisionMap(picked.list),
+          collectError: null,
+          priority,
+        },
+      }
+    }
+    const picked = await pickSessions({ ctx, config, cwd, limit: 0 })
+    if (picked.error) {
+      warn(ctx, 'manual workspace scan', picked.error)
+      const error = { status: 'skipped', detail: 'session collection failed: ' + picked.error, error: picked.error }
+      return { roleId: 'backlog', key: 'manual:ws:' + cwd, error }
+    }
+    const scope = 'manual:ws:' + cwd
+    return {
+      roleId: 'backlog',
+      key: scope,
+      task: {
+        scope,
+        cwd,
+        sessionIds: picked.list.map((s) => s.sessionId),
+        revisions: revisionMap(picked.list),
+        pending: store.pendingCandidates(cwd),
+        priority,
+      },
+    }
   }
 
   /**
@@ -628,28 +798,9 @@ export function makeScheduler({ ctx, store, config, defineTool }) {
    * 与自动触发的区别只有一点——不看冷却，owner 点了就排，且优先级最高。
    */
   async function manual({ kind = 'workspace', sessionId = '', cwd = '', priority = 'owner' } = {}) {
-    if (kind === 'session' && sessionId) {
-      return submit('idle', { scope: 'manual:session:' + sessionId, cwd, sessionIds: [sessionId], priority })
-    }
-    if (kind === 'all') {
-      const picked = await pickSessions({ ctx, config, limit: 0 })
-      return submit('timer', {
-        scope: 'manual:all',
-        cwd: '',
-        sessionIds: picked.list.map((s) => s.sessionId),
-        revisions: revisionMap(picked.list),
-        priority,
-      })
-    }
-    const picked = await pickSessions({ ctx, config, cwd, limit: 0 })
-    return submit('backlog', {
-      scope: 'manual:ws:' + cwd,
-      cwd,
-      sessionIds: picked.list.map((s) => s.sessionId),
-      revisions: revisionMap(picked.list),
-      pending: store.pendingCandidates(cwd),
-      priority,
-    })
+    const plan = await prepareManual({ kind, sessionId, cwd, priority })
+    if (plan.error) return plan.error
+    return submit(plan.roleId, plan.task)
   }
 
   function isBusy() {

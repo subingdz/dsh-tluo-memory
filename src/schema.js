@@ -205,6 +205,22 @@ export const runSchema = z.object({
     .object({
       keywords: z.number().default(0),
       archived: z.number().default(0),
+      /**
+       * 元数据整理（tidy）的结构化结果。旧 run 没有该字段 → null。
+       * `applied` 是已落库的整理操作数（=keywords 兼容字段）；`total` 是本次挑中的
+       * 待整理条数（受 s2TidyBatchSize 总上限约束）；`skipped` 表示 tidy 没有正常跑完；
+       * `reason` 记录跳过原因（timeout / aborted / disabled / empty / no-route / error /
+       * core-incomplete）。核心 agent 阶段已完成时，tidy 被超时打断不改 run 状态。
+       */
+      tidy: z
+        .object({
+          applied: z.number().default(0),
+          total: z.number().default(0),
+          skipped: z.boolean().default(false),
+          reason: z.string().nullable().default(null),
+        })
+        .nullable()
+        .optional(),
     })
     .nullable()
     .default(null),
@@ -220,6 +236,13 @@ export const runSchema = z.object({
 export const s2StateSchema = z.object({
   lastFullScanAt: z.number(),
   lastScanCursor: z.string().nullable(),
+  /**
+   * 存量审查（runScan）的增量游标：上一次审到哪条活记忆的稳定键（记忆 id）。
+   * 与 `lastScanCursor`（timer 取会话批的分页游标）是两件事：会话批分页按
+   * `cwd|sessionId`，审查分页按记忆 id 排序。null = 从头开始/上一圈已扫完。
+   * 新增字段带 default(null)，读旧数据时由 zod 补齐，不升 domain 版本。
+   */
+  auditCursor: z.string().nullable().default(null),
   lastBacklogScanAt: z.number(),
   lastIdleScanAt: z.number(),
   /**

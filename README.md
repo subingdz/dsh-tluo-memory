@@ -62,7 +62,7 @@ This project authorizes [DSH Plugin](https://dsh-plugin.org/) to list this repos
 - 仓库：`https://github.com/subingdz/dsh-tluo-memory`；入口 `src/index.js`，客户端入口 `client.js`；`files` 仅发布 `src`、`client.js`、`cordis.patch.yml`、`README.md`、`LICENSE`。
 - 运行要求：DSH `^0.3.0-rc.4`（当前在 `0.3.0-rc.4` 验证；`package.json` 顶层 `engines.dsh`），Node.js `>=20`。运行时依赖只有 `zod`（`^3.25.76`）；宿主包（Cordis、`@deepseek-ai/dsh-llm`、storage-domain、tools、schemastery）是可选 peerDependencies，由 DSH 提供。
 - 无构建步骤。宿主侧是原生 ESM；浏览器侧 `client.js` 使用 DSH 的 `window.__ModuleLoader__` 模块格式与 `React.createElement`，不依赖 JSX 打包。
-- 状态：首个公开 Beta（`0.1.0-beta.1`）早期预览。已验证 S1/S2 主链路、面板、入口开关、模型目录选择、离线单测与集成测试；`idle`/`timer` 自动整理、长期反馈强化闭环、部分级联删除场景仍需要更多真实运行验证。
+- 状态：首个公开 Beta（`0.1.0-beta.1`）早期预览。已验证 S1/S2 主链路、面板、入口开关、模型目录选择、离线单测与集成测试；仓库还包含 2026-12-20 的 Codex 报告复核与并发/生命周期修复（尚未另行发版）。`idle`/`timer` 自动整理、长期反馈强化闭环、部分级联删除场景仍需要更多真实运行验证。
 - 需求与架构文档不随代码仓库发布；维护者在仓库外单独归档。本 README 是仓库内唯一完整说明。
 
 ### 安装与启用
@@ -126,12 +126,15 @@ This project authorizes [DSH Plugin](https://dsh-plugin.org/) to list this repos
 ```bash
 node test/unit.mjs       # 纯逻辑单测（当前 115 项断言）
 node test/ui-client.mjs  # 面板客户端交互测试（7 组，无需浏览器）
-node test/e2e.mjs        # S1 离线端到端冒烟（需 Node >= 24 的 zstd）
+node test/audit-core.mjs     # 审计回归：存储/合并/拆分原子性、反馈凭据（23 项断言）
+node test/audit-lifecycle.mjs # 审计回归：扫描/归档/超时/游标/独立预算（38 项断言）
+node test/audit-ui.mjs       # 审计回归：常驻标签、预算 0、整理运行状态、申请单（14 组）
+node test/e2e.mjs        # S1 离线端到端冒烟（需 Node >= 24 的 zstd；Node 22 可用下方 Electron 运行时执行）
 ```
 
 - Electron 插件冒烟与 S2 集成测试需要本机已安装 DSH，并使用其 Electron 运行时（`ELECTRON_RUN_AS_NODE=1`，Node.js >= 24）。命令形态：`ELECTRON_RUN_AS_NODE=1 "<DSH 可执行文件>" --import ./test/asar-loader.mjs test/plugin-smoke.mjs`（`test/s2-run.mjs` 同理）。`test/asar-loader.mjs` 中的 asar 根路径是安装位置相关的，其他机器运行前需按本机 DSH 安装位置调整。
 - 在 Windows 上直接用 `& "<DSH 可执行文件>" ...` 可能因 GUI 子系统没有捕获到输出；用 `Start-Process -Wait -RedirectStandardOutput/-RedirectStandardError` 并设置环境变量 `ELECTRON_RUN_AS_NODE=1` 可拿到退出码和输出。测试脚本内的 `test abort`/`s2 agent never called memory_report` 警告是集成测试刻意覆盖的中止/无报告路径，最终看 `S2 RUN OK` 与退出码 0。
-- 当前改动验证记录（2026-12-18）：unit 115 断言通过；ui-client 7 组通过；e2e `SMOKE OK`；Electron `PLUGIN SMOKE OK`；`S2 RUN OK`。`test/probe-meta.mjs` 是维护者本地探测脚本，不纳入提交与发布包。
+- 当前改动验证记录（2026-12-20）：unit 115 断言、ui-client 7 组、audit-core 23 项、audit-lifecycle 38 项、audit-ui 14 组全部通过；在 DSH 的 Electron 运行时（Node 24.22.3，带 zstd）下 `e2e` `SMOKE OK`、`PLUGIN SMOKE OK`、`S2 RUN OK`（退出码均为 0）。本机 PATH 默认 Node 22.13.1 不带 zstd，直接运行 `node test/e2e.mjs` 会因读不了会话日志而报 `no suitable session found`，不是业务失败。`test/probe-meta.mjs` 是维护者本地探测脚本，不纳入提交与发布包。
 - 目录：`src/` 宿主实现（config、config-meta、llm、hooks、store、ui-bridge、s2/、recall/、tools/ 等）；`client.js` 浏览器面板与样式；`cordis.patch.yml` 插件包声明；`test/` 测试。无构建产物，修改后直接跑测试。
 
 ### 维护者注意事项

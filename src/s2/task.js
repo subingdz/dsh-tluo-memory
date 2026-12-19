@@ -7,6 +7,34 @@ import { loadPrompt } from './prompts.js'
  * state 对象；每次任务开始前用 `resetState` 原地改写它的字段，而不是换一个新对象。
  * 这样工具永远读到当前任务的数据，agent 也不必重建。
  */
+const BASE_STATE_FIELDS = new Set([
+  'role',
+  'taskSessionId',
+  'cwd',
+  'sessionIds',
+  'pending',
+  'findings',
+  'changes',
+  'closed',
+  'report',
+  'reported',
+  'startedAt',
+])
+
+// scheduler.js resets `archived` itself around the archive step of each run; it is
+// not a tool-owned counter and must survive resetState so the end-of-task report
+// still sees the real archive count.
+const SCHEDULER_OWNED_FIELDS = new Set(['archived'])
+
+/**
+ * Tool-owned per-task counters. 常驻 agent 的工具闭包拿到的是同一个 state 对象，
+ * 所以凡是工具往 state 上挂的计数器（目前只有 salience/recall 写入额度
+ * `salienceWrites`），都必须在每轮 resetState 时归零，不能带到下一个任务。
+ */
+function toolStateDefaults() {
+  return { salienceWrites: 0 }
+}
+
 export function createState() {
   return {
     role: '',
@@ -20,21 +48,30 @@ export function createState() {
     report: null,
     reported: false,
     startedAt: 0,
+    ...toolStateDefaults(),
   }
 }
 
 export function resetState(state, next) {
-  state.role = next.role
-  state.taskSessionId = next.taskSessionId
-  state.cwd = next.cwd || ''
-  state.sessionIds = Array.isArray(next.sessionIds) ? next.sessionIds : []
-  state.pending = Array.isArray(next.pending) ? next.pending : []
-  state.findings = Array.isArray(next.findings) ? next.findings : []
+  const src = next || {}
+  // Drop every own key that is not part of the structural base or scheduler-owned
+  // state. This clears tool-created per-task fields (counters, maps, sets) even if
+  // a future tool forgets to register them in toolStateDefaults().
+  for (const key of Object.keys(state)) {
+    if (!BASE_STATE_FIELDS.has(key) && !SCHEDULER_OWNED_FIELDS.has(key)) delete state[key]
+  }
+  state.role = src.role
+  state.taskSessionId = src.taskSessionId
+  state.cwd = src.cwd || ''
+  state.sessionIds = Array.isArray(src.sessionIds) ? src.sessionIds : []
+  state.pending = Array.isArray(src.pending) ? src.pending : []
+  state.findings = Array.isArray(src.findings) ? src.findings : []
   state.changes = 0
   state.closed = 0
   state.report = null
   state.reported = false
   state.startedAt = Date.now()
+  Object.assign(state, toolStateDefaults())
   return state
 }
 
@@ -76,17 +113,14 @@ function renderFindings(findings) {
   // 记忆 id 了，但"要判谁"这件事不该让模型猜。
   return findings
     .slice(0, 40)
-    .map(
-      (f) =>
-        '- [' +
-        f.type +
-        '] ' +
-        f.id +
-        '：' +
-        (f.note || '') +
-        ' → ' +
-        (f.memoryIds || []).join(', '),
-    )
+    .map((f) => {
+      // 审查结论的正文存在 `summary`；旧版本/手工构造的对象可能只有 `note`。
+      // 先取真实 summary，空串再安全回退到 note。
+      const summary = typeof f.summary === 'string' && f.summary.trim() ? f.summary : ''
+      const note = typeof f.note === 'string' ? f.note : ''
+      const text = summary || note
+      return '- [' + (f.type || 'finding') + '] ' + f.id + '：' + text + ' → ' + (f.memoryIds || []).join(', ')
+    })
     .join('\n')
 }
 

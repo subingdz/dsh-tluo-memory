@@ -469,28 +469,41 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
         ],
       },
       async execute(args) {
-        const keepId = String(args?.keep || '')
-        const mergeIds = Array.isArray(args?.merge) ? args.merge.map(String) : []
+        const keepId = String(args?.keep || '').trim()
+        const rawMerge = Array.isArray(args?.merge) ? args.merge.map((x) => String(x ?? '').trim()) : []
         const content = String(args?.content || '').trim()
-        if (!keepId || mergeIds.length === 0 || !content) {
+        if (!keepId || rawMerge.length === 0 || !content) {
           throw new Error('keep, merge[] and content are all required')
         }
+        // ── 任何写入之前把整组参数校验完：重复 id、自并、缺失、已合并/归档/失效/过时、
+        //    跨域一律直接拒绝，绝不跳过坏项再合并剩下的。──
+        if (rawMerge.some((id) => !id)) throw new Error('merge ids must be non-empty')
+        const duplicates = [...new Set(rawMerge.filter((id, i) => rawMerge.indexOf(id) !== i))]
+        if (duplicates.length > 0) throw new Error(`duplicate merge id: ${duplicates.join(', ')}`)
+        if (rawMerge.includes(keepId)) {
+          throw new Error(`merge ids must not include the keep memory (${keepId})`)
+        }
+        const retired = (m) => !!(m.mergedInto || m.archivedAt || m.validity === 'invalid' || m.validity === 'stale')
         const keep = store.getMemory(keepId)
         if (!keep) throw new Error('memory not found: ' + keepId)
+        if (retired(keep)) throw new Error(`memory ${keepId} is no longer active and cannot be merged into`)
         let floor = keep.confidence
         let anyQuestioned = !!keep.questioned
-        for (const id of mergeIds) {
+        const victimIds = []
+        let ownerVictim = false
+        for (const id of rawMerge) {
           const v = store.getMemory(id)
-          if (!v) continue
+          if (!v) throw new Error('memory not found: ' + id)
+          if (retired(v)) throw new Error(`memory ${id} is no longer active and cannot be merged`)
           if (v.domain !== keep.domain || v.domainKey !== keep.domainKey) {
             throw new Error(`refusing cross-domain merge: ${id} is ${v.domain}:${v.domainKey}, keep is ${keep.domain}:${keep.domainKey}`)
           }
           floor = Math.min(floor, v.confidence)
           anyQuestioned = anyQuestioned || !!v.questioned
+          ownerVictim = ownerVictim || v.origin === 'owner'
+          victimIds.push(id)
         }
-        const victimIds = [...new Set(mergeIds)].filter((id) => id !== keepId && store.getMemory(id))
-        const ownerInvolved =
-          keep.origin === 'owner' || victimIds.some((id) => store.getMemory(id)?.origin === 'owner')
+        const ownerInvolved = keep.origin === 'owner' || ownerVictim
         if (ownerInvolved) {
           if (!store.mergeproposals) {
             throw new Error('owner manual memory cannot be merged by agents; a settings-panel merge proposal table is unavailable')
@@ -507,9 +520,10 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
           // 没有改任何记忆：不计入 changes、不结清 findings；等 owner 决定。
           return { keepId, merged: [], status: 'owner-approval-required', proposalId: proposal.id }
         }
+        // 存储层会再次在 mem 锁内原子校验整组参与者；任一失效/缺失/跨域/owner 都会在写入前失败。
         const r = await store.mergeMemories({
           keepId,
-          mergeIds,
+          mergeIds: victimIds,
           content,
           summary: args?.summary,
           confidenceFloor: floor,
@@ -518,7 +532,7 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
           await store.questionMemory(keepId, { by: 's2-merge', note: '合并进来的条目原本被举旗' })
         }
         // 被合并掉的那些条目也挂在同一个结论上，一起结清。
-        await bump([keepId, ...mergeIds])
+        await bump([keepId, ...victimIds])
         return { ...r, status: 'merged' }
       },
     },
@@ -648,7 +662,15 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
           additionalProperties: false,
           properties: { id: { type: 'string' }, status: { type: 'string' } },
         },
-        render: (_a, v) => [{ type: 'text', text: `已确认：${v.id}` }],
+        render: (_a, v) => [
+          {
+            type: 'text',
+            text:
+              v.status === 'conflicted'
+                ? `确认时发现这条刚被另一条流程改过，已保留新内容并重新举旗：${v.id}`
+                : `已确认：${v.id}`,
+          },
+        ],
       },
       async execute(args) {
         const id = String(args?.memoryId || '')
@@ -657,14 +679,20 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
           by: 's2',
         })
         if (!hit) throw new Error('memory not found: ' + id)
-        // settleReview 只摘 needsReview；"被质疑"要单独摘。
+        // settleReview 只摘 needsReview；"被质疑"要单独摘。摘旗同样走版本校验：
+        // 如果读完之后又被别的流程改过，不覆盖新内容，只重新举旗交回复核。
         if (hit.questioned) {
-          await store.patchMemory(id, {
-            questioned: false,
-            questionedBy: null,
-            questionedNote: null,
-            questionedAt: null,
-          })
+          const cleared = await store.applyMemoryPatch(
+            id,
+            { questioned: false, questionedBy: null, questionedNote: null, questionedAt: null },
+            {
+              expectVersion: hit.version,
+              by: 's2-confirm',
+              note: '确认时发现另一条流程同时改过这条，保留后写入的内容并重新举旗',
+            },
+          )
+          if (cleared.status === 'missing') throw new Error('memory not found: ' + id)
+          if (cleared.status === 'conflicted') return { id, status: 'conflicted' }
         }
         await bump([id])
         return { id, status: 'confirmed' }
@@ -877,7 +905,8 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
       description:
         '⑥ 使用与反馈（只在 idle 整理时可用）：看完「本会话使用事实」与最近对话后，对本会话里被曝光/检索命中/点名过的记忆逐条判「这一次有没有帮上忙」，记录判定与依据。' +
         '\nscore 为 0–1 连续分（大=有大用，小=有些助力）：1 关键 / 0.7 帮上忙 / 0.5 有些助力 / 0.3 没帮上忙 / 0 反作用。' +
-        '\n**判断不了也要调**，只是不传 score（会记为「判断不了」，不是 0 分）。每条本轮最多判一次；只写反馈事实，本工具不改 salience / confidence / validity / 档位。' +
+        '\n只能判本会话里真正被曝光/检索命中/点名过（有使用事实）的记忆；没有使用事实的判定会被拒绝。' +
+        '\n**判断不了也要调**，只是不传 score（会记为「判断不了」，不是 0 分）。同会话对同一记忆只保留一条判定，重复调用会覆盖旧判定而不是重复计数；只写反馈事实，本工具不改 salience / confidence / validity / 档位。' +
         '\n写下的 0–1 分会在每次整理收尾被 ⑦ 强化程序按规则折算成 salience 的正/负向调整，并可能自动举旗或自动晋升 unlisted→passive；不需要你另去改分。',
       parameters: {
         memoryId: { type: 'string', required: true, description: '记忆 id（本会话使用事实里列出的）' },
@@ -912,6 +941,15 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
         if (m.mergedInto) throw new Error(`memory ${id} was merged into ${m.mergedInto}`)
         if (m.archivedAt) throw new Error(`memory ${id} is archived`)
         if (m.validity === 'invalid' || m.validity === 'stale') throw new Error(`memory ${id} is ${m.validity}`)
+        if (!store.feedback || typeof store.recordJudgedFeedback !== 'function') {
+          throw new Error('feedback table is unavailable')
+        }
+        // 判定必须由本会话里这条记忆的真实使用事实背书（exposed/read/picked）。
+        if (typeof store.hasUsageFact === 'function' && !store.hasUsageFact(sessionId, id)) {
+          throw new Error(
+            `cannot judge memory ${id}: this session has no usage fact (exposed/read/picked) for it; only judge memories actually used in this session`,
+          )
+        }
         let score = null
         if (args?.score !== undefined && args?.score !== null) {
           const n = Number(args.score)
@@ -921,15 +959,16 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
           score = n
         }
         const note = args?.note ? String(args.note).trim().slice(0, 300) || null : null
-        const rec = await store.recordFeedbackEvent({
-          sessionId,
-          memoryId: id,
-          kind: 'judged',
-          source: 'idle',
-          score,
-          note,
-        })
-        if (!rec) throw new Error('feedback table is unavailable')
+        // 持久去重：同一 session×memory 的 idle 判定落在固定键上，重复调用只更新该行。
+        const rec = await store.recordJudgedFeedback({ sessionId, memoryId: id, score, note, source: 'idle' })
+        if (!rec || rec.status !== 'recorded') {
+          if (rec?.status === 'no-usage') {
+            throw new Error(
+              `cannot judge memory ${id}: this session has no usage fact (exposed/read/picked) for it; only judge memories actually used in this session`,
+            )
+          }
+          throw new Error('feedback table is unavailable')
+        }
         return { memoryId: id, recorded: true, unknown: score === null, score: score === null ? 0 : score }
       },
     },

@@ -8,26 +8,65 @@
  */
 import { isTaskSessionId } from './mid.js'
 
-/** 从 ctx 拿会话清单。拿不到返回空表，绝不抛。 */
+function errorText(err) {
+  return String(err?.message || err || 'unknown error').slice(0, 300)
+}
+
+/**
+ * 读会话清单，并**明确区分**「成功但为空」与「查询不可用/失败」。
+ *
+ * 这个区分是数据安全的前提：归档绑定同步把「查不到会话」当作会话缺失就会把
+ * task 域派生记忆整批存档；把「空清单」当成查询失败又会让空库永远无法收尾。
+ *
+ * 返回 `{ ok:true, rows, source }` 或 `{ ok:false, error }`。
+ *  - 有 `ctx.get('sessionQuery')` 且提供 listSessions：只认它；抛错/拒绝/非数组都算失败，
+ *    绝不静默回退到只有活会话的 `ctx.sessions.list()`（否则历史会话会被误判成不存在）。
+ *  - 没有 sessionQuery（精简上下文/测试）时才回退到活会话列表。
+ */
+export async function querySessionRows(ctx, signal) {
+  let q
+  if (typeof ctx?.get === 'function') {
+    try {
+      q = ctx.get('sessionQuery')
+    } catch (err) {
+      return { ok: false, error: 'sessionQuery unavailable: ' + errorText(err) }
+    }
+  }
+  if (q && typeof q.listSessions === 'function') {
+    try {
+      const rows = await q.listSessions(signal)
+      if (!Array.isArray(rows)) return { ok: false, error: 'sessionQuery.listSessions returned non-array' }
+      return { ok: true, rows, source: 'sessionQuery' }
+    } catch (err) {
+      return { ok: false, error: 'sessionQuery.listSessions failed: ' + errorText(err) }
+    }
+  }
+  let list
+  try {
+    list = ctx?.sessions?.list
+  } catch (err) {
+    return { ok: false, error: 'sessions.list unavailable: ' + errorText(err) }
+  }
+  if (typeof list !== 'function') {
+    return { ok: false, error: 'session list unavailable: no sessionQuery.listSessions or sessions.list' }
+  }
+  try {
+    const live = list.call(ctx.sessions)
+    if (!Array.isArray(live)) return { ok: false, error: 'sessions.list returned non-array' }
+    const rows = live.map((s) => ({
+      header: s?.header ?? { id: s?.id, cwd: s?.header?.cwd },
+      live: true,
+      persisted: false,
+    }))
+    return { ok: true, rows, source: 'sessions' }
+  } catch (err) {
+    return { ok: false, error: 'sessions.list failed: ' + errorText(err) }
+  }
+}
+
+/** 旧入口：拿不到返回空表。需要区分「空」与「失败」的调用方用 querySessionRows。 */
 export function listAllSessions(ctx, signal) {
-  const out = []
-  try {
-    const q = ctx.get?.('sessionQuery')
-    if (q && typeof q.listSessions === 'function') {
-      // listSessions 是同步返回 Promise 的抽象方法；这里不 await，交给调用方。
-      return Promise.resolve(q.listSessions(signal)).then((rows) => (Array.isArray(rows) ? rows : []))
-    }
-  } catch {
-    /* fall through */
-  }
-  try {
-    for (const s of ctx.sessions?.list?.() || []) {
-      out.push({ header: s.header ?? { id: s.id, cwd: s.header?.cwd }, live: true, persisted: false })
-    }
-  } catch {
-    /* ignore */
-  }
-  return Promise.resolve(out)
+  return querySessionRows(ctx, signal).then((r) => (r.ok ? r.rows : []))
 }
 
 /** 读一个会话的原始事件（活会话优先走内存，历史会话走持久化）。 */
@@ -106,10 +145,16 @@ export function groupByWorkspace(records) {
  */
 export async function collectWorkspaces(ctx, sink) {
   const out = []
+  const listed = await querySessionRows(ctx)
+  if (!listed.ok) {
+    if (sink) sink.lastCollectError = listed.error || 'session list unavailable'
+    return out
+  }
   try {
-    const rows = await listAllSessions(ctx)
+    const rows = listed.rows
     if (!rows.length) {
-      if (sink) sink.lastCollectError = 'session list unavailable'
+      // 成功查到 0 个会话是合法的空库，不是故障；不要把空清单报成 unavailable。
+      if (sink) sink.lastCollectError = null
       return out
     }
     const archived = archivedSessionIds(ctx)
@@ -168,40 +213,77 @@ export async function collectWorkspaces(ctx, sink) {
   return out
 }
 
-/** 归档会话 id 集合。取不到就当空集（宁可多扫，不要因为读不到注册表就整体静默）。 */
-function archivedSessionIds(ctx) {
+/**
+ * 归档会话 id 集合，带可用性。
+ * 返回 `{ ok:true, ids:Set }` 或 `{ ok:false, error }`。
+ * 空集合（`archivedSessionIds: []`/Set 空）是成功的合法状态；缺失/非可迭代/抛错算不可用。
+ */
+export function readArchivedSessionIds(ctx) {
+  let reg
   try {
-    const reg = ctx.get?.('workspaceRegistry')
-    const ids = reg?.archivedSessionIds
-    return new Set(Array.from(ids || [], (x) => String(x)))
-  } catch {
-    return new Set()
+    reg = ctx?.get?.('workspaceRegistry')
+  } catch (err) {
+    return { ok: false, error: 'archivedSessionIds unavailable: ' + errorText(err) }
+  }
+  if (!reg) return { ok: false, error: 'archivedSessionIds unavailable: no workspaceRegistry' }
+  try {
+    const ids = reg.archivedSessionIds
+    if (ids === undefined || ids === null || typeof ids === 'string' || typeof ids[Symbol.iterator] !== 'function') {
+      return { ok: false, error: 'archivedSessionIds unavailable' }
+    }
+    return { ok: true, ids: new Set(Array.from(ids, (x) => String(x))) }
+  } catch (err) {
+    return { ok: false, error: 'archivedSessionIds failed: ' + errorText(err) }
   }
 }
 
-/** 路径归一：去尾部分隔符、统一小写（Windows 路径大小写不敏感）。 */
+/** 归档会话 id 集合（宽松版，仅用于扫描过滤：读不到就当空集，宁可多扫）。 */
+function archivedSessionIds(ctx) {
+  const r = readArchivedSessionIds(ctx)
+  return r.ok ? r.ids : new Set()
+}
+
+const CASE_INSENSITIVE_FS = process.platform === 'win32'
+
+/** 路径归一：去尾部分隔符；仅在大小写不敏感的平台（Windows）转小写，POSIX 保留原大小写。 */
 export function normalizePath(p) {
-  return String(p || '')
-    .replace(/[\\/]+$/, '')
-    .toLowerCase()
+  const trimmed = String(p || '').replace(/[\\/]+$/, '')
+  return CASE_INSENSITIVE_FS ? trimmed.toLowerCase() : trimmed
 }
 
 /**
- * 当前打开的工作区路径集合。取不到返回 null（此时不过滤，宁可多扫）。
+ * 当前打开的工作区路径集合，带可用性。
+ * 返回 `{ ok:true, paths:Set }`（成功但为空 = 一个工作区都没打开）或 `{ ok:false, error }`。
  * `workspaceRegistry.list()` 返回按注册顺序排列的 Workspace 实体，实体上带 `path`。
  */
-export function openWorkspacePaths(ctx) {
+export function readOpenWorkspaces(ctx) {
+  let reg
   try {
-    const reg = ctx.get?.('workspaceRegistry')
-    if (!reg || typeof reg.list !== 'function') return null
+    reg = ctx?.get?.('workspaceRegistry')
+  } catch (err) {
+    return { ok: false, error: 'workspaceRegistry unavailable: ' + errorText(err) }
+  }
+  if (!reg || typeof reg.list !== 'function') return { ok: false, error: 'workspaceRegistry unavailable' }
+  try {
+    const list = reg.list()
+    if (!Array.isArray(list)) return { ok: false, error: 'workspaceRegistry.list returned non-array' }
     const paths = new Set()
-    for (const w of reg.list()) {
+    for (const w of list) {
       if (w && w.path) paths.add(normalizePath(w.path))
     }
-    return paths.size > 0 ? paths : null
-  } catch {
-    return null
+    return { ok: true, paths }
+  } catch (err) {
+    return { ok: false, error: 'workspaceRegistry.list failed: ' + errorText(err) }
   }
+}
+
+/**
+ * 当前打开的工作区路径集合。不可用返回 null（调用方决定是跳过还是不过滤）；
+ * 成功但空清单返回空 Set（= 没有打开的工作区）。
+ */
+export function openWorkspacePaths(ctx) {
+  const r = readOpenWorkspaces(ctx)
+  return r.ok ? r.paths : null
 }
 
 /**

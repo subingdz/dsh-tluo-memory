@@ -1,0 +1,595 @@
+/**
+ * 审计修复回归测试（resident-ui 负责范围）：
+ *  - P2#10 常驻块预算显式 0
+ *  - P2#16 常驻 A 通道排除 stale；有效但被质疑/待复核的条目保留并带标签（A 与 B 通道）
+ *  - P2#15 dashboard.s2.running 是布尔值，snapshot 单独给出
+ *  - P1#4 owner 合并申请记录：正文/摘要/理由/决定信息不随参与记忆消失而丢失；proposals.delete 调 mergeProposals.remove
+ *  - 客户端静态回归：RunsTab 不再按 snapshot 真值判断；ProposalsTab 有删除记录入口与已决定正文展示
+ */
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { dirname, join } from 'node:path'
+import { Store } from '../src/store.js'
+import { makeResident } from '../src/recall/resident.js'
+import { makePassive } from '../src/recall/passive.js'
+import { createManualMemoryApi } from '../src/manual.js'
+import { createMergeProposalApi } from '../src/merge-proposals.js'
+import { createPinnedApi } from '../src/pinned.js'
+import { createUiBridge } from '../src/ui-bridge.js'
+import { configSnapshot } from '../src/config-meta.js'
+
+const HERE = dirname(fileURLToPath(import.meta.url))
+const CLIENT_SOURCE = readFileSync(join(HERE, '..', 'client.js'), 'utf8')
+
+let pass = 0
+const failures = []
+async function ta(name, fn) {
+  try {
+    await fn()
+    pass++
+    console.log('  ok  ' + name)
+  } catch (e) {
+    failures.push(name)
+    console.error('  FAIL ' + name)
+    console.error(e && e.stack)
+    process.exitCode = 1
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 内存 fake store（与 test/unit.mjs 同构）
+// ---------------------------------------------------------------------------
+class FakeTable {
+  constructor() { this.m = new Map() }
+  get(k) { return this.m.get(k) }
+  put(k, v) { this.m.set(k, v); return Promise.resolve() }
+  async update(k, fn) { if (!this.m.has(k)) throw new Error('missing-key'); const n = fn(this.m.get(k)); this.m.set(k, n); return n }
+  delete(k) { return Promise.resolve(this.m.delete(k)) }
+  async deleteMany(keys) { let n = 0; for (const k of keys) if (this.m.delete(k)) n++; return n }
+  *entries() { yield* this.m.entries() }
+  get size() { return this.m.size }
+}
+
+function v3store() {
+  return new Store({
+    memories: new FakeTable(),
+    candidates: new FakeTable(),
+    progress: new FakeTable(),
+    findings: new FakeTable(),
+    runs: new FakeTable(),
+    s2state: new FakeTable(),
+    bplans: new FakeTable(),
+    pins: new FakeTable(),
+    feedback: new FakeTable(),
+    feedbackstats: new FakeTable(),
+    reinforce: new FakeTable(),
+    forgetlog: new FakeTable(),
+    mergeproposals: new FakeTable(),
+  })
+}
+
+async function v3mem(store, over = {}) {
+  const m = await store.createMemory({
+    domain: 'project',
+    domainKey: 'D:\\p',
+    summary: '摘要',
+    content: '正文',
+    confidence: 0.6,
+    validity: 'valid',
+    needsReview: false,
+    provenance: { sessionId: 's', seqStart: 1, seqEnd: 2 },
+    sessionId: 's',
+    ...over,
+  })
+  return store.memories.get(m.id)
+}
+
+// ===========================================================================
+console.log('[audit-ui: P2#10 resident budget 0]')
+// ===========================================================================
+
+function residentRow(id, over = {}) {
+  return {
+    id,
+    domain: 'project',
+    domainKey: 'D:\\p',
+    content: '正文 ' + id,
+    summary: '摘要 ' + id,
+    confidence: 0.5,
+    validity: 'valid',
+    version: 1,
+    recall: 'active',
+    salience: 0.5,
+    mergedInto: null,
+    archivedAt: null,
+    updatedAt: 1,
+    ...over,
+  }
+}
+
+function residentStore(rows, pins = []) {
+  const exposures = []
+  return {
+    exposures,
+    allMemories: () => rows,
+    listPins: () => pins,
+    recordExposure: (sessionId, ids) => { exposures.push([sessionId, [...ids]]) },
+  }
+}
+
+const residentSession = {
+  id: 'session-audit-budget',
+  header: { cwd: 'D:\\p' },
+  snapshotEvents: () => [{ type: 'user/message', data: { content: [{ type: 'text', text: '部署 流程 约定' }] } }],
+}
+
+await ta('常驻预算显式 0：不注入任何 pinned/active 记忆，诊断写明预算 0 与省略条数，不回退默认 10000', () => {
+  const rows = [
+    residentRow('m-owner', { domain: 'owner', domainKey: 'owner', summary: '全局偏好' }),
+    residentRow('m-active', { summary: '有效项目约定' }),
+  ]
+  const pins = [{ id: 'pin-global', scope: 'global', scopeKey: '', content: 'pinned 用户规则', createdAt: 1, updatedAt: 1 }]
+  for (const budget of [0, '0', -5]) {
+    const store = residentStore(rows, pins)
+    const resident = makeResident({ store, config: { s2ResidentBudgetTokens: budget } })
+    const built = resident.preview(residentSession)
+    const text = resident.text(residentSession)
+    assert.equal(text, built.text)
+    assert.equal(built.exposed.length, 0, `budget=${budget} 不应曝光任何记忆`)
+    assert.equal(store.exposures.length, 0, '无注入则不记曝光')
+    assert.ok(!text.split('\n').some((l) => l.startsWith('- ')), `budget=${budget} 不得有 pinned/记忆行：${text}`)
+    assert.ok(!text.includes('pinned 用户规则'), 'budget 0 时 pinned 也不注入')
+    assert.ok(!text.includes('全局偏好') && !text.includes('有效项目约定'), 'budget 0 时 active 记忆也不注入')
+    assert.match(text, /## 长期记忆（常驻）/)
+    assert.match(text, /常驻记忆预算 0 token ≈ 0 字符/, '诊断仍写预算 0，不得写默认 10000')
+    assert.doesNotMatch(text, /10000 token/)
+    assert.match(text, /本次省略 3 条/, '省略条目含 1 条 pinned + 2 条 active')
+    const notice = text.split('\n').find((l) => l.startsWith('（常驻记忆预算'))
+    assert.ok(notice && notice.length <= 200)
+    assert.ok(notice.includes('pin-global'), '省略清单应列出被省略的 pinned id')
+    assert.ok(notice.includes('m-owner') && notice.includes('m-active'), '省略清单应列出被省略的 active id')
+  }
+})
+
+await ta('常驻预算未设置/null/空白/NaN 才回退默认 10000；显式小预算按数值生效', () => {
+  const rows = [residentRow('m-a', { summary: '甲约定' }), residentRow('m-b', { summary: '乙约定' })]
+  for (const budget of [undefined, null, '', '   ', NaN, 'abc']) {
+    const resident = makeResident({ store: residentStore(rows), config: budget === undefined ? {} : { s2ResidentBudgetTokens: budget } })
+    const text = resident.text(residentSession)
+    assert.match(text, /m-a/); assert.match(text, /m-b/)
+    assert.ok(!text.includes('常驻记忆预算'), `budget=${String(budget)} 不应出现省略诊断`)
+  }
+  // 默认值与回退值都应是 10000：构造需要超过 10000 token 的库存才会出现省略通知。
+  const huge = residentRow('m-huge', { summary: '长'.repeat(160) })
+  const filler = Array.from({ length: 130 }, (_, i) => residentRow('m-fill-' + i, { summary: `填充${i}` + '长'.repeat(140) }))
+  const text = makeResident({ store: residentStore([huge, ...filler]), config: {} }).text(residentSession)
+  assert.match(text, /常驻记忆预算 10000 token ≈ 17000 字符/, '未设置时使用默认 10000 token')
+  const explicit = makeResident({ store: residentStore([huge, ...filler]), config: { s2ResidentBudgetTokens: 100 } }).text(residentSession)
+  assert.match(explicit, /常驻记忆预算 100 token ≈ 170 字符/, '显式 100 按 100 生效而不是默认值')
+})
+
+// ===========================================================================
+console.log('[audit-ui: P2#16 resident A flags]')
+// ===========================================================================
+
+await ta('常驻 A：有效+被质疑/待复核仍注入并带标签；stale/invalid/archived/merged 一律排除', () => {
+  const rows = [
+    residentRow('m-valid', { summary: '普通有效约定' }),
+    residentRow('m-questioned', { summary: '被质疑的有效约定', validity: 'questioned', questioned: true }),
+    residentRow('m-questioned-flag', { summary: '带举旗标记的有效约定', validity: 'valid', questioned: true }),
+    residentRow('m-review', { summary: '待复核的有效约定', needsReview: true }),
+    residentRow('m-both', { summary: '既被质疑又待复核', validity: 'questioned', questioned: true, needsReview: true }),
+    residentRow('m-stale', { summary: '已过时的活跃约定', validity: 'stale' }),
+    residentRow('m-stale-questioned', { summary: '过时但仍被举旗', validity: 'stale', questioned: true }),
+    residentRow('m-invalid', { summary: '已失效的活跃约定', validity: 'invalid' }),
+    residentRow('m-archived', { summary: '已归档的活跃约定', archivedAt: 123 }),
+    residentRow('m-merged', { summary: '已合并的活跃约定', mergedInto: 'm-valid' }),
+    residentRow('m-owner-q', { domain: 'owner', domainKey: 'owner', summary: '被质疑的全局偏好', validity: 'questioned', questioned: true }),
+  ]
+  const resident = makeResident({ store: residentStore(rows), config: { s2ResidentBudgetTokens: 100000 } })
+  const built = resident.preview(residentSession)
+  const text = built.text
+  const lineOf = (id) => text.split('\n').find((l) => l.includes(`id: ${id}`) || l.includes(`id: ${id} ·`))
+  for (const id of ['m-valid', 'm-questioned', 'm-questioned-flag', 'm-review', 'm-both', 'm-owner-q']) {
+    assert.ok(lineOf(id), `${id} 应注入常驻块：\n${text}`)
+  }
+  for (const id of ['m-stale', 'm-stale-questioned', 'm-invalid', 'm-archived', 'm-merged']) {
+    assert.ok(!text.includes(`id: ${id}`), `${id} 不应注入常驻块：\n${text}`)
+    assert.ok(!built.exposed.includes(id), `${id} 不应记为已曝光`)
+  }
+  // 旧格式：- [domain] summary（id: id）
+  assert.equal(lineOf('m-valid'), '- [project] 普通有效约定（id: m-valid）')
+  assert.match(lineOf('m-questioned'), /^\- \[project\] 被质疑的有效约定（id: m-questioned · 被质疑）$/)
+  assert.match(lineOf('m-questioned-flag'), /（id: m-questioned-flag · 被质疑）$/)
+  assert.equal(lineOf('m-review'), '- [project] 待复核的有效约定（id: m-review · 待复核）')
+  assert.equal(lineOf('m-both'), '- [project] 既被质疑又待复核（id: m-both · 被质疑 · 待复核）')
+  assert.equal(lineOf('m-owner-q'), '- [owner] 被质疑的全局偏好（id: m-owner-q · 被质疑）')
+  // 未带标签的条目不得误标
+  assert.doesNotMatch(lineOf('m-valid'), /被质疑|待复核/)
+  assert.deepEqual(
+    [...built.exposed].sort(),
+    ['m-owner-q', 'm-valid', 'm-questioned', 'm-questioned-flag', 'm-review', 'm-both'].sort(),
+    '曝光记录应包含全部有效条目（含被质疑/待复核），不含任何被排除条目',
+  )
+})
+
+await ta('常驻 A 缓存签名：举旗/待复核状态切换后标签随之重建（不沿用旧文本）', () => {
+  const rows = [residentRow('m-flag', { summary: '会变状态的约定' })]
+  const resident = makeResident({ store: residentStore(rows), config: { s2ResidentBudgetTokens: 10000 } })
+  const first = resident.text(residentSession)
+  assert.equal(first, '## 长期记忆（常驻）\n- [project] 会变状态的约定（id: m-flag）')
+  rows[0] = { ...rows[0], validity: 'questioned', questioned: true, needsReview: true, version: 2 }
+  const second = resident.text(residentSession)
+  assert.ok(second.includes('id: m-flag · 被质疑 · 待复核'), '状态变化后签名失效并重建标签：' + second)
+  assert.equal(resident.text(residentSession), second)
+})
+
+await ta('B 通道（passive）：被质疑/待复核的有效条目保留标签，stale/invalid/archived/merged 仍不入索引', () => {
+  const rows = [
+    residentRow('m-p-valid', { recall: 'passive', summary: '普通索引约定', confidence: 0.7 }),
+    residentRow('m-p-q', { recall: 'passive', summary: '被质疑的索引约定', validity: 'questioned', questioned: true, confidence: 0.3 }),
+    residentRow('m-p-review', { recall: 'passive', summary: '待复核的索引约定', needsReview: true, confidence: 0.9 }),
+    residentRow('m-p-both', { recall: 'passive', summary: '双重标记的索引约定', validity: 'questioned', questioned: true, needsReview: true, confidence: 0.8 }),
+    residentRow('m-p-stale', { recall: 'passive', summary: '过时的索引约定', validity: 'stale' }),
+    residentRow('m-p-invalid', { recall: 'passive', summary: '失效的索引约定', validity: 'invalid' }),
+    residentRow('m-p-archived', { recall: 'passive', summary: '归档的索引约定', archivedAt: 9 }),
+    residentRow('m-p-merged', { recall: 'passive', summary: '合并的索引约定', mergedInto: 'm-p-valid' }),
+  ]
+  const index = makePassive({ store: { allMemories: () => rows }, config: {} })
+  const text = index.text(residentSession)
+  const pline = (id) => text.split('\n').find((l) => l.includes(`id: ${id} ·`))
+  assert.ok(pline('m-p-valid'))
+  assert.match(pline('m-p-q'), /被质疑/)
+  assert.match(pline('m-p-review'), /待复核/)
+  assert.match(pline('m-p-both'), /被质疑.*待复核/)
+  for (const id of ['m-p-stale', 'm-p-invalid', 'm-p-archived', 'm-p-merged']) {
+    assert.ok(!text.includes(`id: ${id}`), `${id} 不应进 B 通道`)
+  }
+})
+
+// ===========================================================================
+console.log('[audit-ui: P2#15 dashboard.s2.running boolean + snapshot]')
+// ===========================================================================
+
+const IDLE_SNAPSHOT = {
+  idle: { busy: false, queued: 0, runs: 0, taskCount: 0, lastRun: null, lastError: null },
+  timer: { busy: false, queued: 0, runs: 2, taskCount: 1, lastRun: { runId: 'r-1' }, lastError: null },
+}
+
+function bridgeWithRunner(runner) {
+  const store = v3store()
+  return createUiBridge({
+    store,
+    config: configSnapshot({}),
+    manual: createManualMemoryApi({ store }),
+    pinned: createPinnedApi({ store }),
+    mergeProposals: createMergeProposalApi({ store }),
+    runner,
+  })
+}
+
+await ta('running：空闲快照对象存在时 running === false，snapshot 单独带上明细', async () => {
+  const bridge = bridgeWithRunner({ snapshot: () => IDLE_SNAPSHOT })
+  const dash = await bridge.handlers.dashboard()
+  assert.equal(dash.s2.running, false, 'running 必须是布尔 false，而不是快照对象')
+  assert.equal(typeof dash.s2.running, 'boolean')
+  assert.deepEqual(dash.s2.snapshot, IDLE_SNAPSHOT, '明细快照保留在 s2.snapshot')
+})
+
+await ta('running：任一槽位 busy 或 queued>0 才是 true；任一槽位忙/排队都算', async () => {
+  const cases = [
+    [{ idle: { busy: true, queued: 0 }, timer: { busy: false, queued: 0 } }, true],
+    [{ idle: { busy: false, queued: 2 }, timer: { busy: false, queued: 0 } }, true],
+    [{ idle: { busy: false, queued: 0 }, timer: { busy: true, queued: 0 } }, true],
+    [{ idle: { busy: false, queued: 0 }, timer: { busy: false, queued: 1 } }, true],
+    [{ idle: { busy: false, queued: 0 }, timer: { busy: false, queued: 0 } }, false],
+    [{ idle: { busy: false, queued: 0, runs: 5, taskCount: 3 }, timer: { busy: false, queued: 0, runs: 9 } }, false],
+  ]
+  for (const [snapshot, expected] of cases) {
+    const bridge = bridgeWithRunner({ snapshot: () => snapshot })
+    const dash = await bridge.handlers.dashboard()
+    assert.equal(dash.s2.running, expected, JSON.stringify(snapshot))
+    assert.deepEqual(dash.s2.snapshot, snapshot)
+  }
+})
+
+await ta('running：兼容旧快照 {running} 与无 snapshot 的 runner（busy 标志）；没有 runner 时为 false', async () => {
+  for (const [runner, expected, expectedSnapshot] of [
+    [{ snapshot: () => ({ running: false }) }, false, { running: false }],
+    [{ snapshot: () => ({ running: true }) }, true, { running: true }],
+    [{ busy: true, snapshot: () => ({ running: false, idle: { busy: false, queued: 0 } }) }, false, { running: false, idle: { busy: false, queued: 0 } }],
+    [{ busy: true }, true, null],
+    [{ busy: false }, false, null],
+    [{ snapshot: () => null, busy: true }, true, null],
+    [null, false, null],
+  ]) {
+    const bridge = bridgeWithRunner(runner)
+    const dash = await bridge.handlers.dashboard()
+    assert.equal(dash.s2.running, expected)
+    assert.deepEqual(dash.s2.snapshot, expectedSnapshot)
+  }
+})
+
+// ===========================================================================
+console.log('[audit-ui: P1#4 proposals.list record fields + proposals.delete]')
+// ===========================================================================
+
+async function proposalFixture() {
+  const store = v3store()
+  const manual = createManualMemoryApi({ store })
+  const proposals = createMergeProposalApi({ store })
+  const owner = await manual.save({
+    scope: 'workspace', scopeKey: 'D:\\p',
+    content: '人工原文：部署必须走灰度和双人复核',
+    summary: '人工发布规则', confidence: 0.9,
+  })
+  const derived = await v3mem(store, {
+    domain: owner.domain, domainKey: owner.domainKey,
+    content: '系统草稿：上线前先灰度，关键变更需要复核', summary: '系统草稿', confidence: 0.6,
+  })
+  const extra = await v3mem(store, {
+    domain: owner.domain, domainKey: owner.domainKey,
+    content: '系统补充：发布前要双人复核', summary: '系统补充', confidence: 0.7,
+  })
+  const owner2 = await manual.save({
+    scope: 'global', content: '人工约定二：先结论后理由', summary: '人工约定二', confidence: 0.8,
+  })
+  const derived2 = await v3mem(store, {
+    domain: owner2.domain, domainKey: owner2.domainKey,
+    content: '系统提炼二：回答先说结论', summary: '系统提炼二', confidence: 0.5,
+  })
+  const bridge = createUiBridge({
+    store, config: configSnapshot({}), manual, pinned: createPinnedApi({ store }), mergeProposals: proposals,
+  })
+  return { store, manual, proposals, bridge, owner, derived, extra, owner2, derived2 }
+}
+
+await ta('proposals.list：pending 显示参与记忆实时正文；每条返回自身 content/summary/reason/status/决定字段与安全白名单', async () => {
+  const { store, proposals, bridge, owner, derived, extra } = await proposalFixture()
+  const p1 = await proposals.request({
+    keepId: derived.id, mergeIds: [owner.id, extra.id],
+    content: '合并草稿正文', summary: '合并草稿摘要', reason: '重复表达', requestedBy: 's2-test',
+  })
+  const p2 = await proposals.request({
+    keepId: owner.id, mergeIds: [derived.id],
+    content: '第二条草稿正文', summary: '第二条草稿摘要', reason: '人工条覆盖草稿', requestedBy: 's2-merge',
+  })
+  const list = await bridge.handlers['proposals.list']()
+  assert.equal(list.length, 2)
+  const shown1 = list.find((p) => p.id === p1.id)
+  const shown2 = list.find((p) => p.id === p2.id)
+  assert.ok(shown1 && shown2)
+  for (const [shown, orig] of [[shown1, p1], [shown2, p2]]) {
+    assert.equal(shown.status, 'pending')
+    assert.equal(shown.content, orig.content)
+    assert.equal(shown.summary, orig.summary)
+    assert.equal(shown.reason, orig.reason)
+    assert.equal(shown.requestedBy, orig.requestedBy)
+    assert.equal(shown.keepId, orig.keepId)
+    assert.deepEqual(shown.mergeIds, orig.mergeIds)
+    assert.equal(shown.decidedAt, null)
+    assert.equal(shown.decidedBy, null)
+    assert.equal(shown.decideNote, null)
+    assert.equal(shown.resultMemoryId, null)
+    assert.equal(shown.systemDecided, false)
+    assert.equal(shown.applicable, true)
+  }
+  // pending 时参与记忆的实时正文可直接供 owner 对照审阅
+  assert.equal(shown1.keep.content, '系统草稿：上线前先灰度，关键变更需要复核')
+  assert.equal(shown1.merge.find((m) => m.id === owner.id).content, '人工原文：部署必须走灰度和双人复核')
+  assert.equal(shown1.merge.find((m) => m.id === extra.id).content, '系统补充：发布前要双人复核')
+  assert.equal(shown2.keep.content, '人工原文：部署必须走灰度和双人复核')
+  assert.equal(shown2.merge[0].content, '系统草稿：上线前先灰度，关键变更需要复核')
+  // 安全白名单：participant 快照不泄露内部 provenance
+  assert.equal(Object.hasOwn(shown1.keep, 'provenance'), false)
+  for (const m of [...shown1.merge, ...shown2.merge]) assert.equal(Object.hasOwn(m, 'provenance'), false)
+})
+
+await ta('P1#4 已批准/owner 驳回/系统自动驳回：参与记忆被遗忘后记录正文、摘要、理由、决定信息仍完整返回', async () => {
+  const { store, proposals, bridge, owner, derived, extra, owner2, derived2 } = await proposalFixture()
+  const p1 = await proposals.request({
+    keepId: derived.id, mergeIds: [owner.id, extra.id],
+    content: '合并草稿正文', summary: '合并草稿摘要', reason: '重复表达', requestedBy: 's2-test',
+  })
+  const p2 = await proposals.request({
+    keepId: owner.id, mergeIds: [derived.id],
+    content: '第二条草稿正文', summary: '第二条草稿摘要', reason: '人工条覆盖草稿', requestedBy: 's2-merge',
+  })
+  const pRej = await proposals.request({
+    keepId: derived2.id, mergeIds: [owner2.id],
+    content: '人工驳回的合并正文', summary: '人工驳回摘要', reason: '措辞近似', requestedBy: 's2-test',
+  })
+
+  // owner 驳回第二条独立申请（decidedBy=owner，非 system）
+  const rejected = await bridge.handlers['proposals.reject']({ id: pRej.id, note: '两条不是一回事' })
+  assert.equal(rejected.status, 'rejected')
+
+  // owner 批准 p1（可修改正文/摘要）；p2 因引用了被并入条目被系统自动驳回
+  const approved = await bridge.handlers['proposals.approve']({
+    id: p1.id,
+    content: '人工审定后的合并正文：发布必须灰度并双人复核。',
+    summary: '人工审定的发布摘要',
+    note: '同意合并，保留人工原文核心',
+  })
+  assert.equal(approved.memoryId, derived.id)
+  assert.equal((await proposals.get(p2.id)).status, 'rejected')
+  assert.equal((await proposals.get(p2.id)).decidedBy, 'system')
+
+  let list = await bridge.handlers['proposals.list']()
+  let shown1 = list.find((p) => p.id === p1.id)
+  assert.equal(shown1.status, 'approved')
+  assert.equal(shown1.content, '人工审定后的合并正文：发布必须灰度并双人复核。')
+  assert.equal(shown1.summary, '人工审定的发布摘要')
+  assert.equal(shown1.reason, '重复表达')
+  assert.equal(shown1.requestedBy, 's2-test')
+  assert.equal(shown1.decidedBy, 'owner')
+  assert.equal(shown1.decideNote, '同意合并，保留人工原文核心')
+  assert.equal(typeof shown1.decidedAt, 'number')
+  assert.equal(shown1.resultMemoryId, derived.id)
+  assert.equal(shown1.systemDecided, false)
+  assert.equal(shown1.applicable, false)
+  assert.equal(shown1.keep.id, derived.id)
+  assert.equal(shown1.keep.content, '人工审定后的合并正文：发布必须灰度并双人复核。', '批准后未遗忘时 keep 仍是实时条目')
+  let shown2 = list.find((p) => p.id === p2.id)
+  assert.equal(shown2.status, 'rejected')
+  assert.equal(shown2.decidedBy, 'system')
+  assert.equal(shown2.systemDecided, true)
+  assert.equal(shown2.content, '第二条草稿正文', '系统自动驳回记录也保留原提案正文')
+  let shownRej = list.find((p) => p.id === pRej.id)
+  assert.equal(shownRej.status, 'rejected')
+  assert.equal(shownRej.decidedBy, 'owner')
+  assert.equal(shownRej.systemDecided, false)
+  assert.equal(shownRej.content, '人工驳回的合并正文')
+  assert.equal(shownRej.summary, '人工驳回摘要')
+  assert.equal(shownRej.reason, '措辞近似')
+  assert.equal(shownRej.decideNote, '两条不是一回事')
+  assert.equal(typeof shownRej.decidedAt, 'number')
+
+  // 让所有参与记忆消失（已遗忘：store 中查不到），记录本身必须原样可读
+  for (const id of [derived.id, owner.id, extra.id, owner2.id, derived2.id]) await store.memories.delete(id)
+
+  list = await bridge.handlers['proposals.list']()
+  assert.equal(list.length, 3, '记忆消失不应导致申请记录消失')
+  shown1 = list.find((p) => p.id === p1.id)
+  assert.equal(shown1.content, '人工审定后的合并正文：发布必须灰度并双人复核。', 'owner 批准的最终正文随申请记录保留')
+  assert.equal(shown1.summary, '人工审定的发布摘要')
+  assert.equal(shown1.reason, '重复表达')
+  assert.equal(shown1.status, 'approved')
+  assert.equal(shown1.decidedBy, 'owner')
+  assert.equal(shown1.decideNote, '同意合并，保留人工原文核心')
+  assert.equal(shown1.resultMemoryId, derived.id)
+  assert.equal(shown1.systemDecided, false)
+  assert.equal(shown1.applicable, false, '参与记忆不存在时不得再允许批准')
+  assert.deepEqual(shown1.keep, { id: derived.id, missing: true }, '缺失参与记忆显式标 missing 而不是 null/崩溃')
+  assert.deepEqual(shown1.merge, [{ id: owner.id, missing: true }, { id: extra.id, missing: true }])
+  assert.deepEqual(shown1.mergeIds, [owner.id, extra.id])
+
+  shown2 = list.find((p) => p.id === p2.id)
+  assert.equal(shown2.status, 'rejected')
+  assert.equal(shown2.decidedBy, 'system')
+  assert.equal(shown2.systemDecided, true)
+  assert.equal(shown2.content, '第二条草稿正文')
+  assert.equal(shown2.summary, '第二条草稿摘要')
+  assert.deepEqual(shown2.keep, { id: owner.id, missing: true })
+  assert.equal(shown2.merge[0].id, derived.id)
+  assert.equal(shown2.merge[0].missing, true)
+
+  shownRej = list.find((p) => p.id === pRej.id)
+  assert.equal(shownRej.content, '人工驳回的合并正文', 'owner 驳回的提案正文随记录保留')
+  assert.equal(shownRej.summary, '人工驳回摘要')
+  assert.equal(shownRej.reason, '措辞近似')
+  assert.equal(shownRej.status, 'rejected')
+  assert.equal(shownRej.decidedBy, 'owner')
+  assert.equal(shownRej.decideNote, '两条不是一回事')
+  assert.equal(shownRej.systemDecided, false)
+  assert.equal(shownRej.applicable, false)
+  assert.deepEqual(shownRej.keep, { id: derived2.id, missing: true })
+  assert.deepEqual(shownRej.merge, [{ id: owner2.id, missing: true }])
+})
+
+await ta('proposals.delete 桥接：参数校验、service 缺失提示，并原样返回/调用 mergeProposals.remove(id)', async () => {
+  const calls = []
+  const bridge = createUiBridge({
+    store: v3store(),
+    config: configSnapshot({}),
+    mergeProposals: {
+      list: async () => {
+        await Promise.resolve()
+        return []
+      },
+      remove: async (id) => {
+        calls.push(id)
+        if (id === 'pending-1') throw new Error('pending merge proposal must be rejected before removal: pending-1')
+        return { id, removed: true }
+      },
+    },
+  })
+  const listed = await bridge.handlers['proposals.list']()
+  assert.deepEqual(listed, [], 'proposals.list 必须 await 异步 list()，返回数组而不是 Promise')
+  const r = await bridge.handlers['proposals.delete']({ id: '  p-approved-1  ' })
+  assert.deepEqual(r, { id: 'p-approved-1', removed: true })
+  assert.deepEqual(calls, ['p-approved-1'], 'id 去空白后调用 remove')
+  await assert.rejects(() => bridge.handlers['proposals.delete']({ id: 'pending-1' }), /pending merge proposal must be rejected before removal/)
+  await assert.rejects(() => bridge.handlers['proposals.delete']({}), /proposal id is required/)
+  await assert.rejects(() => bridge.handlers['proposals.delete']({ id: '   ' }), /proposal id is required/)
+
+  const noRemove = createUiBridge({ store: v3store(), config: configSnapshot({}), mergeProposals: { list: async () => [] } })
+  await assert.rejects(() => noRemove.handlers['proposals.delete']({ id: 'p-1' }), /merge proposal removal service is unavailable/)
+  const noService = createUiBridge({ store: v3store(), config: configSnapshot({}) })
+  await assert.rejects(() => noService.handlers['proposals.delete']({ id: 'p-1' }), /merge proposals service is unavailable/)
+})
+
+await ta('proposals.delete 集成：有 remove 时删除已决定记录；pending 拒绝先驳回；删除只移除记录不改记忆', async () => {
+  const { store, proposals, bridge, owner, derived, owner2, derived2 } = await proposalFixture()
+  if (typeof proposals.remove !== 'function') {
+    console.log('  (skip) src/merge-proposals.js 尚未导出 remove(id)（store-core 负责），跳过真实存储集成断言')
+    return
+  }
+  const pApproved = await proposals.request({
+    keepId: derived.id, mergeIds: [owner.id],
+    content: '待批准的合并正文', summary: '待批准摘要', reason: '重复', requestedBy: 's2-test',
+  })
+  const pending = await proposals.request({
+    keepId: derived2.id, mergeIds: [owner2.id],
+    content: '仍未决定的申请正文', summary: '仍待审批', reason: '重复', requestedBy: 's2-test',
+  })
+  // pending 不能直接删：必须先驳回
+  await assert.rejects(() => bridge.handlers['proposals.delete']({ id: pending.id }), /pending|reject/i)
+  assert.ok(await proposals.get(pending.id), 'pending 记录在拒绝删除后仍在')
+
+  await bridge.handlers['proposals.approve']({
+    id: pApproved.id, content: '批准后的合并正文', summary: '批准后的摘要', note: '同意',
+  })
+  const memoriesBefore = store.stats().memories
+  const keepBefore = { ...store.getMemory(derived.id) }
+  const ownerBefore = { ...store.getMemory(owner.id) }
+  const removed = await bridge.handlers['proposals.delete']({ id: pApproved.id })
+  assert.deepEqual(removed, { id: pApproved.id, removed: true })
+  assert.equal(await proposals.get(pApproved.id), null, '删除后记录不再存在')
+  const list = await bridge.handlers['proposals.list']()
+  assert.equal(list.some((p) => p.id === pApproved.id), false)
+  assert.ok(list.some((p) => p.id === pending.id), '其他 pending 申请不受影响')
+  // 删除记录不触碰记忆本体
+  assert.equal(store.stats().memories, memoriesBefore)
+  assert.deepEqual(store.getMemory(derived.id), keepBefore)
+  assert.deepEqual(store.getMemory(owner.id), ownerBefore)
+  // 再删一次：记录已不存在
+  await assert.rejects(() => bridge.handlers['proposals.delete']({ id: pApproved.id }), /not found|不存在/i)
+
+  // 驳回后（owner-decided rejected）可删；系统自动驳回的记录也可删，删除后不影响其他记录
+  const rej = await bridge.handlers['proposals.reject']({ id: pending.id, note: '不合并' })
+  assert.equal(rej.status, 'rejected')
+  assert.equal(rej.decidedBy, 'owner')
+  const removed2 = await bridge.handlers['proposals.delete']({ id: pending.id })
+  assert.deepEqual(removed2, { id: pending.id, removed: true })
+  assert.equal(await proposals.get(pending.id), null)
+})
+
+// ===========================================================================
+console.log('[audit-ui: client static regression]')
+// ===========================================================================
+
+await ta('client.js：RunsTab 用布尔 running 判定、详情取 s2.snapshot；不再把错误对象当运行中', () => {
+  assert.match(CLIENT_SOURCE, /const running = s2\.running === true/)
+  assert.match(CLIENT_SOURCE, /const snapshot = s2\.snapshot \?\? null/)
+  assert.doesNotMatch(CLIENT_SOURCE, /s2\.running\s*\?/, 'RunsTab 不得再对 s2.running 做真值判断')
+  assert.doesNotMatch(CLIENT_SOURCE, /JSON\.stringify\(s2\.running/, '快照 JSON 不得再序列化 s2.running')
+  assert.match(CLIENT_SOURCE, /JSON\.stringify\(snapshot, null, 2\)/)
+  assert.match(CLIENT_SOURCE, /'运行中'/, '运行状态标签仍在')
+})
+
+await ta('client.js：ProposalsTab 已决定记录展示存储正文 + 删除记录入口（确认后调 proposals.delete，失败 flash 错误）', () => {
+  assert.match(CLIENT_SOURCE, /批准的合并正文（保存在申请记录）/)
+  assert.match(CLIENT_SOURCE, /这条记录没有保存合并正文/)
+  assert.match(CLIENT_SOURCE, /rpc\('proposals\.delete',\s*\{\s*id:\s*p\.id\s*\}\)/)
+  assert.match(CLIENT_SOURCE, /只会从记录中移除这条申请/)
+  assert.match(CLIENT_SOURCE, /删除记录/)
+  assert.match(CLIENT_SOURCE, /合并申请记录已删除/)
+  assert.match(CLIENT_SOURCE, /if \(!m \|\| m\.missing\)/, '缺失参与记忆优雅降级')
+  assert.doesNotMatch(CLIENT_SOURCE, /目前 88 条 judged 主要来自测试与整理自查/, '移除写死的开发期计数声明')
+})
+
+// ===========================================================================
+console.log(failures.length ? `\nAUDIT UI TESTS FAILED (${failures.length} failed, ${pass} passed)` : `\nAUDIT UI TESTS OK — ${pass} groups passed.`)
+if (failures.length) process.exitCode = 1

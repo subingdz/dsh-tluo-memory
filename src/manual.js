@@ -118,7 +118,11 @@ export function createManualMemoryApi({ store }) {
         patch.keywords = keywords.map((k) => String(k))
       }
       if (confidence !== undefined) patch.confidence = cleanConfidence(confidence)
-      if (Object.keys(patch).length > 0) await store.patchMemory(id, patch, { actor: 'owner' })
+      // 读到写之间若另一条流程更新了同一条记忆，宁可报版本冲突让 owner 重试，
+      // 也不能拿刚才读到的旧快照覆盖后写入的正文/归属。
+      if (Object.keys(patch).length > 0) {
+        await store.patchMemory(id, patch, { actor: 'owner', expectVersion: cur.version })
+      }
       return store.getMemory(id)
     }
 

@@ -481,7 +481,7 @@ const seedMemory = (store, { id, content, domain, domainKey }) =>
   })
 const mkArchiveCtx = (openPaths, sessions) => ({
   get: (name) => {
-    if (name === 'workspaceRegistry') return { list: () => openPaths.map((p) => ({ path: p })) }
+    if (name === 'workspaceRegistry') return { list: () => openPaths.map((p) => ({ path: p })), archivedSessionIds: [] }
     if (name === 'sessionQuery') return { listSessions: async () => sessions.map(([id, cwd]) => ({ header: { id, cwd } })) }
     return undefined
   },
@@ -1798,22 +1798,43 @@ await ta('⑥ idle 只有 memory_feedback；记 0–1 分与判断不了；memor
   const specs = buildS2ToolSpecs({ store, state, ctx: {}, config: {} })
   const fb = specs.find((s) => s.name === 'memory_feedback')
   assert.ok(fb)
+  // 审计修复：没有本会话使用事实的判定一律拒绝（凭空判定）
+  await assert.rejects(
+    () => fb.execute({ memoryId: mA.id, score: 0.7, note: '凭空判定' }),
+    /no usage fact/,
+  )
+  const mB = await v3mem(store, { summary: '另一条', content: '另一条正文，用来测会话隔离。' })
+  await store.recordFeedbackEvent({ sessionId: 'sess-other', memoryId: mB.id, kind: 'read', source: 'program' })
+  await assert.rejects(() => fb.execute({ memoryId: mB.id, score: 0.5 }), /no usage fact/, '别的会话的使用事实不算')
+  // 本会话真实使用事实（read）背书后可以判定
+  await store.recordFeedbackEvent({ sessionId: 'sess-1', memoryId: mA.id, kind: 'read', source: 'program' })
   const r = await fb.execute({ memoryId: mA.id, score: 0.7, note: '引用了第 2 轮约定' })
   assert.deepEqual(r, { memoryId: mA.id, recorded: true, unknown: false, score: 0.7 })
   let rows = [...store.feedback.m.values()].filter((x) => x.kind === 'judged')
   assert.equal(rows.length, 1)
+  assert.equal(rows[0].id, 'fbj:sess-1:' + mA.id, '同会话×同记忆用稳定键持久去重')
   assert.equal(rows[0].source, 'idle')
   assert.equal(rows[0].sessionId, 'sess-1')
   assert.equal(rows[0].score, 0.7)
   assert.equal(rows[0].note, '引用了第 2 轮约定')
+  // 重复调用只更新同一行，不新增行、不重复计数（同一轮/同会话）
   const u = await fb.execute({ memoryId: mA.id, note: '会话太短判断不了' })
   assert.equal(u.unknown, true)
   assert.equal(u.score, 0)
   rows = [...store.feedback.m.values()].filter((x) => x.kind === 'judged' && x.note === '会话太短判断不了')
   assert.equal(rows.length, 1)
   assert.equal(rows[0].score, null, '判断不了=score 为 null，不是 0 分')
+  const allJudged = [...store.feedback.m.values()].filter((x) => x.kind === 'judged')
+  assert.equal(allJudged.length, 1, '同一记忆同一会话的判定只有一行')
+  assert.equal(allJudged[0].count, 1, '重复判定不累计 count')
   await assert.rejects(() => fb.execute({ memoryId: mA.id, score: 1.5 }), /score must be a number 0–1/)
   await assert.rejects(() => fb.execute({ memoryId: 'm-nope', score: 0.5 }), /memory not found/)
+  // 新的真实使用事实到来后，再判一次仍是同一行
+  await store.recordFeedbackEvent({ sessionId: 'sess-1', memoryId: mA.id, kind: 'picked', source: 'program' })
+  const r2 = await fb.execute({ memoryId: mA.id, score: 0.9, note: '重新判' })
+  assert.equal(r2.score, 0.9)
+  assert.equal([...store.feedback.m.values()].filter((x) => x.kind === 'judged').length, 1)
+  assert.equal(store.feedback.get('fbj:sess-1:' + mA.id).score, 0.9)
   // 主对话工具记 read / picked（程序来源）
   const recall = buildRecallToolSpecs({ store, state: {}, ctx: {}, config: {} })
   const exec = { agent: { session: { id: 'sess-main', header: { cwd: 'D:\\p' } } } }
@@ -3161,7 +3182,7 @@ await ta('合并申请：人工+系统只提交申请不改原文，面板批准
     content: '另一份草稿不应另开申请',
   })
   assert.equal(dup.id, p1.id, '同一 keep/merge 集合的 pending 申请应复用')
-  assert.equal(proposals.list({ status: 'pending' }).length, 1)
+  assert.equal((await proposals.list({ status: 'pending' })).length, 1)
 
   const specs = buildS2ToolSpecs({ store, state: createState(), ctx: {}, config: {} })
   const merge = specs.find((x) => x.name === 'memory_merge')
@@ -3176,7 +3197,7 @@ await ta('合并申请：人工+系统只提交申请不改原文，面板批准
   assert.equal(asked.status, 'owner-approval-required')
   assert.deepEqual(asked.merged, [])
   assert.ok(asked.proposalId)
-  const p2 = proposals.get(asked.proposalId)
+  const p2 = await proposals.get(asked.proposalId)
   assert.equal(p2.status, 'pending')
   assert.equal(p2.keepId, owner.id)
   assert.equal(p2.reason, '人工发布规则覆盖草稿')
@@ -3185,7 +3206,7 @@ await ta('合并申请：人工+系统只提交申请不改原文，面板批准
   assert.equal(store.getMemory(owner.id).content, '人工原文：部署必须走灰度和双人复核')
   assert.equal(store.stats().memories, before.memories, '提交申请不新增/不合并记忆')
   assert.equal(store.getMemory(derived.id).version, 1, '提交申请不改版本')
-  assert.equal(proposals.list({ status: 'pending' }).length, 2)
+  assert.equal((await proposals.list({ status: 'pending' })).length, 2)
 
   const statusTool = s2AdminToolSpecs({ store, runner: { busy: false, lastRun: null }, config: { mode: 'default' }, ctx: {} }).find(
     (x) => x.name === 'memory_s2_status',
@@ -3261,7 +3282,8 @@ await ta('合并申请：人工+系统只提交申请不改原文，面板批准
   assert.deepEqual(dash.feedback.recentJudged.map((r) => r.score), [null, 0.8])
   assert.equal(dash.s2.enabled, true)
   assert.equal(dash.s2.autoTriggers, true)
-  assert.equal(dash.s2.running.running, false)
+  assert.equal(dash.s2.running, false, 'running 是布尔值；空闲时 snapshot 对象仍存在，不能被当作运行中')
+  assert.deepEqual(dash.s2.snapshot, { running: false }, '空闲快照单独放在 snapshot 字段供明细展示')
   assert.equal(dash.s2.lastRun.runId, 'run-1')
   assert.equal(dash.recentRuns[0].scan.scanned, 5)
   assert.deepEqual(dash.workspaces, [{ path: 'D:\\p', name: '项目 P' }])
@@ -3304,13 +3326,13 @@ await ta('合并申请：人工+系统只提交申请不改原文，面板批准
   assert.equal(victimOwner.mergedInto, derived.id)
   assert.equal(store.getMemory(extra.id).mergedInto, derived.id)
   assert.equal(store.getMemory(extra.id).content, '系统补充：发布前要双人复核')
-  const decided1 = proposals.get(p1.id)
+  const decided1 = await proposals.get(p1.id)
   assert.equal(decided1.status, 'approved')
   assert.equal(decided1.decidedBy, 'owner')
   assert.equal(decided1.decideNote, '同意合并')
   assert.equal(decided1.resultMemoryId, derived.id)
   assert.equal(decided1.content, '人工审定后的合并正文：发布必须灰度并双人复核。')
-  const decided2 = proposals.get(p2.id)
+  const decided2 = await proposals.get(p2.id)
   assert.equal(decided2.status, 'rejected', '另一条引用了被并入条目的申请不能再原样执行')
   assert.equal(decided2.decidedBy, 'system')
   assert.equal(decided2.decideNote, '相关记忆已被另一条合并申请处理')
@@ -3376,13 +3398,13 @@ await ta('合并申请：拒绝审批不改记忆；参与者退场或主条丢�
   await assert.rejects(() => bridge.handlers['proposals.approve']({ id: pStale.id }), /no longer active; reject it instead/)
   assert.equal(store.getMemory(owner.id).content, '全局人工约定：先结论后理由')
   assert.equal(store.getMemory(owner.id).mergedInto, null)
-  assert.equal(proposals.get(pStale.id).status, 'pending', '批准失败不改申请状态，owner 还能选择驳回')
+  assert.equal((await proposals.get(pStale.id)).status, 'pending', '批准失败不改申请状态，owner 还能选择驳回')
   const blockedDash = await bridge.handlers.dashboard()
   assert.equal(blockedDash.proposals.pending, 1)
   await store.patchMemory(owner.id, { validity: 'valid' })
   store.memories.m.delete(owner.id)
   await assert.rejects(() => proposals.approve(pStale.id, {}), /gone; reject it instead/)
-  assert.equal(proposals.get(pStale.id).status, 'pending')
+  assert.equal((await proposals.get(pStale.id)).status, 'pending')
   const rejectedAfter = await proposals.reject(pStale.id, { note: '原条已不在' })
   assert.equal(rejectedAfter.status, 'rejected')
 })

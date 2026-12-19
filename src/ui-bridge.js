@@ -155,18 +155,56 @@ export function createUiBridge({
 
   async function proposalsWithMemories() {
     if (!mergeProposals) return []
-    const list = mergeProposals.list()
+    // list() 是异步的：合并申请存储会先恢复在途审批，再返回记录。
+    const list = (await mergeProposals.list()) || []
     return [...list]
       .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
-      .map((p) => ({
-        ...p,
-        keep: publicMemory(store.getMemory(p.keepId)),
-        merge: (p.mergeIds || []).map((id) => publicMemory(store.getMemory(id)) || { id, missing: true }),
-        applicable: (() => {
-          const ms = [store.getMemory(p.keepId), ...(p.mergeIds || []).map((id) => store.getMemory(id))]
-          return p.status === 'pending' && ms.every((m) => activeMemory(m) && m.domain === ms[0].domain && m.domainKey === ms[0].domainKey)
-        })(),
-      }))
+      .map((p) => {
+        const status = p.status || 'pending'
+        const keep = publicMemory(store.getMemory(p.keepId))
+        const merge = (Array.isArray(p.mergeIds) ? p.mergeIds : []).map(
+          (id) => publicMemory(store.getMemory(id)) || { id, missing: true },
+        )
+        return {
+          ...p,
+          // 申请自身保存的记录字段永远随记录返回：来源记忆被合并/归档/遗忘后，
+          // owner 已批准的合并正文、已驳回的提案正文与决定信息仍然可见。
+          keepId: p.keepId,
+          mergeIds: Array.isArray(p.mergeIds) ? p.mergeIds : [],
+          content: p.content ?? '',
+          summary: p.summary ?? '',
+          reason: p.reason ?? '',
+          requestedBy: p.requestedBy ?? '',
+          status,
+          createdAt: p.createdAt ?? 0,
+          decidedAt: p.decidedAt ?? null,
+          decidedBy: p.decidedBy ?? null,
+          decideNote: p.decideNote ?? null,
+          resultMemoryId: p.resultMemoryId ?? null,
+          // 仅标注决定来源；是否由系统自动驳回由 UI 决定如何展示，记录本身不隐藏。
+          systemDecided: status !== 'pending' && p.decidedBy === 'system',
+          // 参与记忆的实时快照：存在就给白名单字段；已被遗忘就显式标 missing。
+          keep: keep || { id: p.keepId, missing: true },
+          merge,
+          applicable:
+            status === 'pending' &&
+            !!keep &&
+            [keep, ...merge].every(
+              (m) => m && !m.missing && activeMemory(m) && m.domain === keep.domain && m.domainKey === keep.domainKey,
+            ),
+        }
+      })
+  }
+
+  /** runner 快照：详情单独暴露；running 只在任一角色槽位忙或有排队任务时为 true。 */
+  function runningInfo() {
+    const snapshot = typeof runner?.snapshot === 'function' ? runner.snapshot() ?? null : null
+    if (!snapshot || typeof snapshot !== 'object') {
+      return { running: runner?.busy === true, snapshot: null }
+    }
+    const slots = Object.values(snapshot).filter((s) => s && typeof s === 'object')
+    const busy = slots.some((s) => s.busy === true || (Number(s.queued) || 0) > 0)
+    return { running: busy || snapshot.running === true, snapshot }
   }
 
   function workspaceList() {
@@ -190,7 +228,7 @@ export function createUiBridge({
     const ownerAll = manual ? manual.list() : []
     const ownerActive = ownerAll.filter(activeMemory)
     const pins = pinned ? pinned.list() : []
-    const proposals = mergeProposals ? mergeProposals.list() : []
+    const proposals = mergeProposals ? (await mergeProposals.list()) || [] : []
     const forgetLogCount = (() => {
       try {
         return [...(store.forgetlog?.entries?.() || [])].length
@@ -205,6 +243,7 @@ export function createUiBridge({
       /* preview is best-effort for the overview */
     }
     const lastRun = runner?.lastRun || null
+    const runState = runningInfo()
     const configTarget = resolveConfigTarget()
     return {
       version: DOMAIN_VERSION,
@@ -228,7 +267,9 @@ export function createUiBridge({
         enabled: config.s2Enabled !== false,
         autoTriggers: config.s2AutoTriggers === true,
         state: store.getS2State(),
-        running: runner?.snapshot?.() ?? null,
+        // running 是布尔值：空闲时调度器快照仍是对象（每个槽位 busy:false），不能当“运行中”用。
+        running: runState.running,
+        snapshot: runState.snapshot,
         lastRun: lastRun
           ? {
               runId: lastRun.runId,
@@ -391,7 +432,7 @@ export function createUiBridge({
     },
 
     async 'proposals.list'() {
-      return proposalsWithMemories()
+      return await proposalsWithMemories()
     },
 
     async 'proposals.approve'({ id, content, summary, note } = {}) {
@@ -403,6 +444,15 @@ export function createUiBridge({
     async 'proposals.reject'({ id, note } = {}) {
       if (!mergeProposals) throw new Error('merge proposals service is unavailable')
       return mergeProposals.reject(id, { note, decidedBy: 'owner' })
+    },
+
+    async 'proposals.delete'({ id } = {}) {
+      if (!mergeProposals) throw new Error('merge proposals service is unavailable')
+      const pid = String(id || '').trim()
+      if (!pid) throw new Error('proposal id is required')
+      if (typeof mergeProposals.remove !== 'function') throw new Error('merge proposal removal service is unavailable')
+      // 仅允许删除已决定（approved/rejected）的记录；pending 必须先驳回，由 remove 自己校验。
+      return mergeProposals.remove(pid)
     },
 
     async 'forget.preview'() {

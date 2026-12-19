@@ -15,6 +15,21 @@ import { LIMITS } from '../schema.js'
 
 const TIDY_OPS = ['refresh', 'keywords']
 
+/** 单次 tidy 模型调用的安全批大小：固定 12，与存量审查的 s2ScanBatchSize 解耦。 */
+export const TIDY_CALL_BATCH = 12
+/** 每轮 tidy 的默认总条目上限（s2TidyBatchSize）。 */
+export const TIDY_DEFAULT_TOTAL = 40
+
+/**
+ * 解析每轮 tidy 总上限。nullish 感知：显式 0 表示关闭/不整理（不是回退默认 40）。
+ */
+export function tidyLimit(config) {
+  const raw = config?.s2TidyBatchSize
+  if (raw === undefined || raw === null || raw === '') return TIDY_DEFAULT_TOTAL
+  const n = Number(raw)
+  return Number.isFinite(n) ? Math.max(0, Math.floor(n)) : TIDY_DEFAULT_TOTAL
+}
+
 /**
  * 是否适合交给 tidy 自动整理元数据。
  * 只处理仍有效的派生记忆；owner 手写原文、已归档和已退场的记录都不自动改写。
@@ -66,18 +81,30 @@ export function checkTidyPlan(obj, byId) {
  */
 export async function runTidy({ ctx, store, config, memories, signal }) {
   // 调用方可能直接传全库快照；在落笔前再筛一次，保证任何入口都不会整理已退场或 owner 人工记忆。
-  const work = (Array.isArray(memories) ? memories : []).filter(needsTidy)
-  if (work.length === 0) return { applied: 0, skipped: 'empty' }
+  const eligible = (Array.isArray(memories) ? memories : []).filter(needsTidy)
+  if (eligible.length === 0) return { applied: 0, skipped: 'empty' }
+  // s2TidyBatchSize 是**每轮总量**上限（默认 40）；单次调用固定最多 12 条，
+  // 所以默认 40 条会分成 12+12+12+4 四次调用，而不是被 s2ScanBatchSize 牵着走。
+  const totalCap = tidyLimit(config)
+  if (totalCap <= 0) return { applied: 0, skipped: 'disabled' }
+  const work = eligible.slice(0, totalCap)
   const route = resolveAuxRoute(ctx, config, 's2.tidy')
   if (!route) return { applied: 0, skipped: 'no-route' }
   let effort
   if (config.preferLowestReasoning !== false) effort = await resolveLowestEffort(ctx, route.provider, route.model, signal)
 
-  const batchSize = Math.max(5, Number(config.s2ScanBatchSize) || 40)
   let applied = 0
-  for (let i = 0; i < work.length; i += batchSize) {
-    if (signal?.aborted) break
-    const slice = work.slice(i, i + batchSize)
+  let conflicts = 0
+  let aborted = false
+  // 落笔用乐观锁：每条记忆记下本轮读到的版本；同一条先 refresh 再 keywords 时
+  // 用上一笔写回的新版本继续，别人插队则跳过这笔陈旧 patch，绝不覆盖更新的内容。
+  const versions = new Map(work.map((m) => [m.id, m.version]))
+  for (let i = 0; i < work.length; i += TIDY_CALL_BATCH) {
+    if (signal?.aborted) {
+      aborted = true
+      break
+    }
+    const slice = work.slice(i, i + TIDY_CALL_BATCH)
     const byId = new Map(slice.map((m) => [m.id, m]))
     let obj
     try {
@@ -91,22 +118,48 @@ export async function runTidy({ ctx, store, config, memories, signal }) {
         maxTokens: Math.max(1500, Number(config.s2AuditMaxTokens) || 3000),
         timeoutMs: Number(config.auditTimeoutMs) || 60000,
         reasoningEffort: effort,
+        signal,
       })
     } catch (err) {
+      if (signal?.aborted || err?.code === 'TLUO_ABORTED' || err?.name === 'AbortError') {
+        aborted = true
+        break
+      }
       ctx?.logger?.warn?.(`[tluo-memory] s2 tidy failed: ${describeFailure(err)}`)
       continue
     }
-    for (const op of checkTidyPlan(obj, byId)) {
-      if (op.op === 'refresh') {
-        await store.patchMemory(op.id, { summary: op.summary })
-        applied++
-      } else if (op.op === 'keywords') {
-        await store.patchMemory(op.id, { keywords: op.keywords })
-        applied++
-      }
+    // 模型调用返回后、落库前再确认中止：中止后绝不写任何 patch。
+    if (signal?.aborted) {
+      aborted = true
+      break
     }
+    for (const op of checkTidyPlan(obj, byId)) {
+      if (signal?.aborted) {
+        aborted = true
+        break
+      }
+      const expected = versions.get(op.id)
+      if (expected === undefined) continue
+      const patch = op.op === 'refresh' ? { summary: op.summary } : { keywords: op.keywords }
+      let updated
+      try {
+        updated = await store.patchMemory(op.id, patch, { expectVersion: expected })
+      } catch (err) {
+        if (err?.code === 'MEMORY_VERSION_CONFLICT') {
+          conflicts++
+          continue
+        }
+        throw err
+      }
+      if (updated === null) continue
+      versions.set(op.id, typeof updated?.version === 'number' ? updated.version : expected + 1)
+      applied++
+    }
+    if (aborted) break
   }
-  return { applied }
+  const result = aborted ? { applied, skipped: 'aborted' } : { applied }
+  if (conflicts > 0) result.conflicts = conflicts
+  return result
 }
 
 export function buildTidyUser(memories) {

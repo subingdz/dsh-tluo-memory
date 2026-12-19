@@ -468,7 +468,7 @@ function makeDashboard(configOverrides, counts = {}) {
     s2: {
       enabled: cfg.s2Enabled, autoTriggers: cfg.s2AutoTriggers,
       state: { lastFullScanAt: NOW - 10000, lastBacklogScanAt: null, lastIdleScanAt: null, lastCollectError: null },
-      running: null, lastRun: null,
+      running: counts.running ?? null, snapshot: counts.snapshot ?? null, lastRun: null,
     },
     config: cfg,
     configFields: CONFIG_FIELDS,
@@ -522,8 +522,14 @@ function createBackendHarness() {
     configEditable: true,
     configEditReason: '',
     failRunStart: false,
+    failProposalDelete: false,
+    s2Running: false,
+    s2Snapshot: {
+      idle: { busy: false, queued: 0, runs: 0, taskCount: 0, lastRun: null, lastError: null },
+      timer: { busy: false, queued: 0, runs: 0, taskCount: 0, lastRun: null, lastError: null },
+    },
   };
-  const calls = { manualSave: [], manualDelete: [], pinSet: [], pinRemove: [], proposalApprove: [], proposalReject: [], runStart: [], sweep: 0, configSave: [] };
+  const calls = { manualSave: [], manualDelete: [], pinSet: [], pinRemove: [], proposalApprove: [], proposalReject: [], proposalDelete: [], runStart: [], sweep: 0, configSave: [] };
 
   function buildDashboard() {
     const proposals = { pending: 0, approved: 0, rejected: 0 };
@@ -532,6 +538,7 @@ function createBackendHarness() {
       proposals, ownerTotal: state.manualItems.length, pinsTotal: state.pins.length,
       preview: state.preview, logCount: state.logCount, runs: state.runs,
       configEditable: state.configEditable, configEditReason: state.configEditReason,
+      running: state.s2Running, snapshot: state.s2Snapshot,
     });
   }
   const handlers = {
@@ -616,6 +623,15 @@ function createBackendHarness() {
       const old = state.proposals[i];
       state.proposals[i] = { ...old, status: 'rejected', decidedAt: NOW + 2000, decidedBy: 'owner', decideNote: p.note };
       return { rejected: true };
+    },
+    'proposals.delete': (p) => {
+      calls.proposalDelete.push(p);
+      if (state.failProposalDelete) throw new Error('删除申请记录失败');
+      const old = state.proposals.find((x) => x.id === p.id);
+      if (!old) throw new Error('merge proposal not found: ' + p.id);
+      if (old.status === 'pending') throw new Error('pending merge proposal must be rejected before removal: ' + p.id);
+      state.proposals = state.proposals.filter((x) => x.id !== p.id);
+      return { id: p.id, removed: true };
     },
     'runs.list': () => state.runs.slice(),
     'run.start': (p) => {
@@ -967,13 +983,66 @@ await ta('设置面板全链路：总览、人工记忆 CRUD、置顶、合并�
   assert.match(nodeText(tree), /待审批 0 条 · 历史 2 条/);
   assert.match(nodeText(tree), /已批准/);
   assert.match(nodeText(tree), /同意，保留人工原文核心/);
+  // Approved record keeps its stored merged body (not just the approval note) and is deletable.
+  assert.match(nodeText(tree), /批准的合并正文（保存在申请记录）/);
+  assert.match(nodeText(tree), /人工与系统合并后，由 owner 确认的正文/);
+  assert.match(nodeText(tree), /历史合并稿/);
+  assert.equal(findAll(tree, (n) => n.type === 'button' && nodeText(n) === '删除记录').length, 2);
+
+  // Even when participants were forgotten/archived and the bridge can only send missing sentinels,
+  // the decided body still renders and the record stays deletable.
+  state.proposals = state.proposals.map((p) => (p.id === 'mp-1'
+    ? { ...p, keep: { id: 'm-owner-1', missing: true }, merge: [{ id: 'm-derived-1', missing: true }] }
+    : p));
+  openTab(harness, '总览');
+  await harness.flush();
+  openTab(harness, '合并申请');
+  await harness.flush();
+  tree = harness.getTree();
+  assert.match(nodeText(tree), /参与记忆已不存在/);
+  assert.match(nodeText(tree), /记忆已不存在或已被遗忘/);
+  assert.match(nodeText(tree), /批准的合并正文（保存在申请记录）/);
+  assert.match(nodeText(tree), /人工与系统合并后，由 owner 确认的正文/);
+  assert.match(nodeText(tree), /已批准/);
+
+  // Delete decided record: confirm false sends nothing; failure surfaces; success removes via RPC.
+  harness.setConfirm(false);
+  const confirmsBeforeDelete = harness.confirmations.length;
+  clickButton(harness, '删除记录');
+  await harness.flush();
+  assert.equal(calls.proposalDelete.length, 0);
+  assert.equal(harness.confirmations.length, confirmsBeforeDelete + 1);
+  assert.match(harness.confirmations.at(-1), /只会从记录中移除这条申请/);
+  assert.match(harness.confirmations.at(-1), /不会删除或改动任何记忆条目/);
+  assert.match(nodeText(harness.getTree()), /人工与系统合并后，由 owner 确认的正文/);
+
+  state.failProposalDelete = true;
+  harness.setConfirm(true);
+  clickButton(harness, '删除记录');
+  await harness.flush();
+  assert.equal(calls.proposalDelete.length, 1);
+  assert.deepEqual(calls.proposalDelete[0], { id: 'mp-1' });
+  assert.match(toastText(harness), /删除申请记录失败/);
+  assert.match(nodeText(harness.getTree()), /人工与系统合并后，由 owner 确认的正文/);
+  state.failProposalDelete = false;
+
+  clickButton(harness, '删除记录');
+  await harness.flush();
+  assert.equal(calls.proposalDelete.length, 2);
+  assert.deepEqual(calls.proposalDelete[1], { id: 'mp-1' });
+  assert.match(toastText(harness), /合并申请记录已删除/);
+  tree = harness.getTree();
+  assert.match(nodeText(tree), /待审批 0 条 · 历史 1 条/);
+  assert.match(nodeText(tree), /历史合并稿/);
+  assert.doesNotMatch(nodeText(tree), /人工与系统合并后，由 owner 确认的正文/);
+  assert.equal(findAll(tree, (n) => n.type === 'button' && nodeText(n) === '删除记录').length, 1);
 
   // ---- Feedback observation tab: numbers and observation banners only.
   openTab(harness, '反馈观察');
   await harness.flush();
   tree = harness.getTree();
   assert.match(nodeText(tree), /反馈与 judged 是观察数据/);
-  assert.match(nodeText(tree), /目前 88 条 judged 主要来自测试与整理自查/);
+  assert.match(nodeText(tree), /只有带分数的才参与后续观察折算/);
   assert.match(nodeText(tree), /反馈事件总数9/);
   assert.match(nodeText(tree), /judged 事件5/);
   assert.match(nodeText(tree), /已打分的 judged1/);
@@ -990,6 +1059,24 @@ await ta('设置面板全链路：总览、人工记忆 CRUD、置顶、合并�
   assert.match(nodeText(tree), /S2 主流程整理 · 自动触发已开启/);
   assert.match(nodeText(tree), /run-1/);
   assert.match(nodeText(tree), /已完成/);
+  // Idle snapshot object is NOT truthiness-"running": indicator says 无, details still render.
+  assert.match(nodeText(tree), /运行中无/);
+  assert.match(nodeText(tree), /当前没有运行中的整理任务/);
+  assert.match(nodeText(tree), /"idle"/);
+  assert.match(nodeText(tree), /"busy": false/);
+  // Running true only when backend explicitly reports a busy/queued slot.
+  state.s2Running = true;
+  state.s2Snapshot = { idle: { busy: true, queued: 0, runs: 3, taskCount: 1, lastRun: null, lastError: null } };
+  clickButton(harness, '刷新');
+  await harness.flush();
+  tree = harness.getTree();
+  assert.match(nodeText(tree), /运行中有/);
+  assert.match(nodeText(tree), /"busy": true/);
+  state.s2Running = false;
+  state.s2Snapshot = { idle: { busy: false, queued: 0, runs: 0, taskCount: 0, lastRun: null, lastError: null } };
+  clickButton(harness, '刷新');
+  await harness.flush();
+  assert.match(nodeText(harness.getTree()), /运行中无/);
   harness.setConfirm(false);
   clickButton(harness, '开始整理…', { exact: true });
   await harness.flush();

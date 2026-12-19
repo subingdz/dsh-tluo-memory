@@ -41,21 +41,38 @@ export function makeResident({ store, config = {} }) {
   /** sessionId → { sig, text }：同一库存不重建，保证前缀稳定。 */
   const cache = new Map()
 
+  /** 显式 0 是合法预算（不注入、给诊断），只有未设置/NaN 才回退默认值。 */
+  function budgetTokens() {
+    const raw = config.s2ResidentBudgetTokens
+    // undefined / null / 空白串视为“未设置”；其余按 Number 解析，只有有限数值才生效。
+    if (raw === undefined || raw === null || (typeof raw === 'string' && raw.trim() === '')) return 10000
+    const n = Number(raw)
+    return Number.isFinite(n) ? Math.max(0, n) : 10000
+  }
+
   function budgetChars() {
-    const tokens = Number(config.s2ResidentBudgetTokens) || 10000
-    return Math.max(0, Math.round(tokens * 1.7))
+    return Math.max(0, Math.round(budgetTokens() * 1.7))
   }
 
   function candidates() {
     const out = []
     for (const m of store.allMemories()) {
       if (m.mergedInto || m.archivedAt) continue
-      if (m.validity === 'invalid') continue
+      // 已失效 / 已过时的条目都不再注入；被举旗/待复核的仍有效，照常注入但带标签。
+      if (m.validity === 'invalid' || m.validity === 'stale') continue
       if (!TIER[m.domain] && m.domain !== 'owner') continue
       if (m.recall !== 'active') continue
       out.push(m)
     }
     return out
+  }
+
+  /** 召回时的警示标签，口径与 passive.lineOf / store.recallLine 一致。 */
+  function flagsOf(m) {
+    const tags = []
+    if (m.validity === 'questioned' || m.questioned) tags.push('被质疑')
+    if (m.needsReview) tags.push('待复核')
+    return tags
   }
 
   /** R3：会话首条用户消息 × 记忆的打分，归一化到 0–1；没有消息就全 0。 */
@@ -69,7 +86,10 @@ export function makeResident({ store, config = {} }) {
   }
 
   function signature(list, pins) {
-    const memPart = list.map((m) => `m:${m.id}:${m.version}:${m.recall}:${m.salience}`)
+    // 标签也是注入文本的一部分：举旗/复核状态变化必须让缓存失效重建。
+    const memPart = list.map(
+      (m) => `m:${m.id}:${m.version}:${m.recall}:${m.salience}:${m.validity}:${m.questioned ? 1 : 0}:${m.needsReview ? 1 : 0}`,
+    )
     const pinPart = pins.map((p) => `p:${p.id}:${p.updatedAt}`)
     return [...memPart, ...pinPart].sort().join('|')
   }
@@ -111,7 +131,9 @@ export function makeResident({ store, config = {} }) {
     }
 
     for (const m of sorted) {
-      const line = `- [${m.domain}] ${String(m.summary || m.content || '').replace(/\s+/g, ' ').slice(0, 160)}（id: ${m.id}）`
+      const flags = flagsOf(m)
+      const idPart = flags.length ? `${m.id} · ${flags.join(' · ')}` : `${m.id}`
+      const line = `- [${m.domain}] ${String(m.summary || m.content || '').replace(/\s+/g, ' ').slice(0, 160)}（id: ${idPart}）`
       const cost = line.length + 1
       // 整条装填：装不下就跳过这条继续看后面的，但**不回头补位**——保序。
       if (chars + cost > budget) {
@@ -125,7 +147,7 @@ export function makeResident({ store, config = {} }) {
 
     if (used.length === 0 && omitted.length === 0) return { sig: '', text: '', exposed: [] }
     const notice = omitted.length
-      ? `（常驻记忆预算 ${Number(config.s2ResidentBudgetTokens) || 10000} token ≈ ${budget} 字符，本次省略 ${omitted.length} 条：${omitted.slice(0, 12).join(', ')}${omitted.length > 12 ? '…' : ''}）`.slice(
+      ? `（常驻记忆预算 ${budgetTokens()} token ≈ ${budget} 字符，本次省略 ${omitted.length} 条：${omitted.slice(0, 12).join(', ')}${omitted.length > 12 ? '…' : ''}）`.slice(
           0,
           200,
         )
