@@ -4,7 +4,8 @@
  * 三条依据（都在 ARCHITECTURE 里记过）：
  *  - `ctx.sessionQuery.listSessions()` 是"统一、活优先"的会话清单，含已关闭的历史会话；
  *  - `ctx.sessions.list()` 只有活着的，不能用来做全量扫；
- *  - 会话归属工作区的判据是 `header.cwd`（会话本身不带 workspaceId）。
+ *  - 会话归属工作区以官方 `workspaceRegistry.list()` 的 `Workspace.sessionIds` 为准
+ *    （直接成员关系，不再用 `header.cwd` 自行推断；取消归档不改变成员关系）。
  */
 import { isTaskSessionId } from './mid.js'
 
@@ -19,9 +20,10 @@ function errorText(err) {
  * task 域派生记忆整批存档；把「空清单」当成查询失败又会让空库永远无法收尾。
  *
  * 返回 `{ ok:true, rows, source }` 或 `{ ok:false, error }`。
- *  - 有 `ctx.get('sessionQuery')` 且提供 listSessions：只认它；抛错/拒绝/非数组都算失败，
- *    绝不静默回退到只有活会话的 `ctx.sessions.list()`（否则历史会话会被误判成不存在）。
- *  - 没有 sessionQuery（精简上下文/测试）时才回退到活会话列表。
+ *  - 平台提供 `ctx.get`（完整平台上下文）时只认 `sessionQuery.listSessions`：查询缺失、
+ *    抛错、拒绝、非数组都算失败，绝不静默回退到只有活会话的 `ctx.sessions.list()`
+ *    （否则历史会话会被误判成不存在，归档同步会误存档）。
+ *  - 只有 `ctx.get` 本身不存在（无平台的精简上下文/旧桩）才回退到活会话列表。
  */
 export async function querySessionRows(ctx, signal) {
   let q
@@ -30,6 +32,9 @@ export async function querySessionRows(ctx, signal) {
       q = ctx.get('sessionQuery')
     } catch (err) {
       return { ok: false, error: 'sessionQuery unavailable: ' + errorText(err) }
+    }
+    if (!q || typeof q.listSessions !== 'function') {
+      return { ok: false, error: 'sessionQuery.listSessions unavailable' }
     }
   }
   if (q && typeof q.listSessions === 'function') {
@@ -157,8 +162,14 @@ export async function collectWorkspaces(ctx, sink) {
       if (sink) sink.lastCollectError = null
       return out
     }
+    // 官方工作区成员：只收集直接挂在某个已注册工作区名下的会话。查不到成员关系
+    // 时不能退化成按 cwd 猜，否则会把未绑定/已移除工作区的历史会话重新纳入扫描。
+    const bindings = readWorkspaceBindings(ctx)
+    if (!bindings.ok) {
+      if (sink) sink.lastCollectError = bindings.error || 'workspace session membership unavailable'
+      return out
+    }
     const archived = archivedSessionIds(ctx)
-    const openPaths = openWorkspacePaths(ctx)
     for (const rec of rows) {
       const h = rec?.header
       if (!h || !h.id) continue
@@ -168,9 +179,8 @@ export async function collectWorkspaces(ctx, sink) {
       if (isTaskSessionId(h.id)) continue
       // 归档 = 从列表隐藏，不是删除；按用户裁定不扫。
       if (archived.has(String(h.id))) continue
-      // 工作区已关闭（不在 workspaceRegistry 里）→ 不扫。2026-12-13 补：
-      // 之前把已关闭工作区的历史会话也算进来，和面板数字对不上。
-      if (openPaths && !openPaths.has(normalizePath(h.cwd))) continue
+      // 只有官方工作区的直接成员才在某个工作区里；取消归档不会把会话重新挂回工作区。
+      if (!bindings.members.has(String(h.id))) continue
 
       let revision = null
       let eventCount
@@ -272,6 +282,47 @@ export function readOpenWorkspaces(ctx) {
       if (w && w.path) paths.add(normalizePath(w.path))
     }
     return { ok: true, paths }
+  } catch (err) {
+    return { ok: false, error: 'workspaceRegistry.list failed: ' + errorText(err) }
+  }
+}
+
+/**
+ * 官方工作区绑定快照：注册表列表里的路径、直接成员关系。
+ *
+ * 返回 `{ ok:true, paths:Set, members:Set, workspaces:[{path,key,sessionIds}] }`
+ * 或 `{ ok:false, error }`。任意一条实体缺路径或可迭代的 `sessionIds` 都算失败：
+ * 读不全成员就不做任何依赖工作区归属的写入，绝不退回按路径/cwd 推断。
+ */
+export function readWorkspaceBindings(ctx) {
+  let reg
+  try {
+    reg = ctx?.get?.('workspaceRegistry')
+  } catch (err) {
+    return { ok: false, error: 'workspaceRegistry unavailable: ' + errorText(err) }
+  }
+  if (!reg || typeof reg.list !== 'function') return { ok: false, error: 'workspaceRegistry unavailable' }
+  try {
+    const list = reg.list()
+    if (!Array.isArray(list)) return { ok: false, error: 'workspaceRegistry.list returned non-array' }
+    const paths = new Set()
+    const members = new Set()
+    const workspaces = []
+    for (const w of list) {
+      if (typeof w?.path !== 'string' || !w.path) {
+        return { ok: false, error: 'workspaceRegistry.list item path unavailable' }
+      }
+      const raw = w?.sessionIds
+      if (raw === undefined || raw === null || typeof raw === 'string' || typeof raw[Symbol.iterator] !== 'function') {
+        return { ok: false, error: 'workspaceRegistry.list item sessionIds unavailable' }
+      }
+      const sessionIds = new Set(Array.from(raw, (x) => String(x)))
+      const key = normalizePath(w.path)
+      paths.add(key)
+      for (const sid of sessionIds) members.add(sid)
+      workspaces.push({ path: w.path, key, sessionIds })
+    }
+    return { ok: true, paths, members, workspaces }
   } catch (err) {
     return { ok: false, error: 'workspaceRegistry.list failed: ' + errorText(err) }
   }

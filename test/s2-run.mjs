@@ -125,6 +125,7 @@ function makeFakeAgent(sessionId, { turnEndReason = { kind: 'completed' } } = {}
 }
 
 const registry = {
+  list: () => [],
   archivedSessionIds: [],
   pinnedSessionIds: [],
   archiveSession: async (id) => archived.push(id),
@@ -160,6 +161,7 @@ const fakeCtx = {
   logger: { info: () => {}, warn: (...a) => console.log('WARN', ...a) },
   get(name) {
     if (name === 'agentPresets') return { mount: async (ctx) => { captured.presetMounted = true; void ctx } }
+    if (name === 'sessionQuery') return { listSessions: async () => [] }
     if (name === 'workspaceRegistry') return registry
     if (name === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'p', model: 'm' }) }
     return undefined
@@ -432,14 +434,22 @@ assert.equal(await archiveTaskSession(fakeCtx, liveId, null), false, 'a live age
 // 下一次又建一个新任务会话 —— 自我级联，永远停不下来。
 {
   const taskId = newTaskSessionId()
+  const rows = [
+    { header: { id: taskId, cwd: '/proj' }, live: true, persisted: false },
+    { header: { id: 'real-user-session', cwd: '/proj' }, live: true, persisted: false },
+    { header: { id: 'sub-one', cwd: '/proj', origin: 'subagent' }, live: true, persisted: false },
+    { header: { id: 'sub-two', cwd: '/proj', delegationDepth: 2 }, live: true, persisted: false },
+  ]
   const fakeList = {
-    sessions: {
-      list: () => [
-        { header: { id: taskId, cwd: '/proj' } },
-        { header: { id: 'real-user-session', cwd: '/proj' } },
-        { header: { id: 'sub-one', cwd: '/proj', origin: 'subagent' } },
-        { header: { id: 'sub-two', cwd: '/proj', delegationDepth: 2 } },
-      ],
+    get(name) {
+      if (name === 'sessionQuery') return { listSessions: async () => rows }
+      if (name === 'workspaceRegistry') {
+        return {
+          list: () => [{ path: '/proj', sessionIds: [taskId, 'real-user-session', 'sub-one', 'sub-two'] }],
+          archivedSessionIds: [],
+        }
+      }
+      return undefined
     },
   }
   const sink = { lastCollectError: null }
@@ -559,13 +569,21 @@ assert.equal(await archiveTaskSession(fakeCtx, liveId, null), false, 'a live age
 
   const picks = await pickSessions({
     ctx: {
-      sessions: {
-        list: () => [
-          { header: { id: 'b', cwd: '/x' } },
-          { header: { id: 'a', cwd: '/x' } },
-          { header: { id: 'z', cwd: '/y' } },
-          { header: { id: 'sub', cwd: '/y', origin: 'subagent' } },
-        ],
+      get(name) {
+        if (name === 'sessionQuery') {
+          return {
+            listSessions: async () => [
+              { header: { id: 'b', cwd: '/x' }, live: true, persisted: false },
+              { header: { id: 'a', cwd: '/x' }, live: true, persisted: false },
+              { header: { id: 'z', cwd: '/y' }, live: true, persisted: false },
+              { header: { id: 'sub', cwd: '/y', origin: 'subagent' }, live: true, persisted: false },
+            ],
+          }
+        }
+        if (name === 'workspaceRegistry') {
+          return { list: () => [{ path: '/x', sessionIds: ['a', 'b', 'z', 'sub'] }], archivedSessionIds: [] }
+        }
+        return undefined
       },
     },
     config,
@@ -578,12 +596,20 @@ assert.equal(await archiveTaskSession(fakeCtx, liveId, null), false, 'a live age
 
   const second = await pickSessions({
     ctx: {
-      sessions: {
-        list: () => [
-          { header: { id: 'b', cwd: '/x' } },
-          { header: { id: 'a', cwd: '/x' } },
-          { header: { id: 'z', cwd: '/y' } },
-        ],
+      get(name) {
+        if (name === 'sessionQuery') {
+          return {
+            listSessions: async () => [
+              { header: { id: 'b', cwd: '/x' }, live: true, persisted: false },
+              { header: { id: 'a', cwd: '/x' }, live: true, persisted: false },
+              { header: { id: 'z', cwd: '/y' }, live: true, persisted: false },
+            ],
+          }
+        }
+        if (name === 'workspaceRegistry') {
+          return { list: () => [{ path: '/x', sessionIds: ['a', 'b', 'z'] }], archivedSessionIds: [] }
+        }
+        return undefined
       },
     },
     config,

@@ -665,35 +665,17 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
         render: (_a, v) => [
           {
             type: 'text',
-            text:
-              v.status === 'conflicted'
-                ? `确认时发现这条刚被另一条流程改过，已保留新内容并重新举旗：${v.id}`
-                : `已确认：${v.id}`,
+            text: `已确认：${v.id}`,
           },
         ],
       },
       async execute(args) {
         const id = String(args?.memoryId || '')
-        const hit = await store.settleReview(id, {
+        const hit = await store.confirmMemory(id, {
           confidence: typeof args?.confidence === 'number' ? args.confidence : undefined,
           by: 's2',
         })
         if (!hit) throw new Error('memory not found: ' + id)
-        // settleReview 只摘 needsReview；"被质疑"要单独摘。摘旗同样走版本校验：
-        // 如果读完之后又被别的流程改过，不覆盖新内容，只重新举旗交回复核。
-        if (hit.questioned) {
-          const cleared = await store.applyMemoryPatch(
-            id,
-            { questioned: false, questionedBy: null, questionedNote: null, questionedAt: null },
-            {
-              expectVersion: hit.version,
-              by: 's2-confirm',
-              note: '确认时发现另一条流程同时改过这条，保留后写入的内容并重新举旗',
-            },
-          )
-          if (cleared.status === 'missing') throw new Error('memory not found: ' + id)
-          if (cleared.status === 'conflicted') return { id, status: 'conflicted' }
-        }
         await bump([id])
         return { id, status: 'confirmed' }
       },

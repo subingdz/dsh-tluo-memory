@@ -2,11 +2,20 @@
  * 工作区关闭后的记忆存档、恢复与迁移（ARCHITECTURE 12.2.2）。
  *
  * 为什么要做：记忆的 `domainKey` 是工作区路径（`project` 域）或会话 id（`task` 域）。
- * 工作区从面板上删掉后，这些记忆仍然有效，但它们的归属已经不存在了——继续参与召回
+ * 工作区或会话脱离归属后，这些记忆仍然有效，但归属已经不存在了——继续参与召回
  * 只会把"上一个工作区的约定"塞进新工作区的上下文。所以：
- *   - 关闭的工作区 → 把它的派生记忆**存档**（不删、不改 validity）；
- *   - 工作区重新打开 / 会话取消归档且所在工作区仍打开 → 按同一规则**自动恢复**；
+ *   - 工作区从注册表删除 / 会话不再属于任何已注册工作区或其已归档 → 把对应派生记忆
+ *     **存档**（不删、不改 validity）；
+ *   - 工作区重新注册且路径相同 / 会话取消归档且仍是某工作区的直接成员 → 按同一规则
+ *     **自动恢复**；
  *   - 用户把工作区迁到新路径（或换了个工作区继续）→ 用 `memory_migrate` 迁过去并恢复。
+ *
+ * 归属一律以 DSH 官方状态为准：
+ *   - `workspaceRegistry.list()`：已注册的工作区及其 `Workspace.sessionIds` 直接成员；
+ *   - `workspaceRegistry.archivedSessionIds`：归档集合。
+ * 官方 `unarchiveSession` 只从归档集合移除，不会恢复工作区注册，也不会把会话 attach
+ * 回工作区；所以判断 task 能否恢复必须同时看「未归档」与「仍是工作区直接成员」。
+ * 不再按 `header.cwd` 是否命中某个已注册路径来推断归属。
  *
  * 存档与迁移都只动 `domain` / `domainKey` / `archived*` / `migrated*`，不动正文与置信度。
  *
@@ -15,17 +24,11 @@
  *    其他领域、已合并记录一律跳过；
  *  - 只自动恢复**本规则**创建的存档（`archivedReason` 以 `workspace-closed:` 开头），
  *    owner/手动/其他原因存档绝不擅自取消；
- *  - 任何清单查询失败都不等于「清单为空」：注册表不可用 → 整轮跳过；会话清单或
- *    archivedSessionIds 不可用 → 跳过全部 task 域（依赖会话状态的）变更并回报原因，
- *    绝不因为读不到会话/注册表就把全库存档。
+ *  - 任何清单查询失败都不等于「清单为空」：注册表/成员关系不可用 → 整轮跳过；
+ *    archivedSessionIds 不可用 → 跳过全部 task 域变更并回报原因，绝不因为读不到
+ *    归档集就把全库存档。
  */
-import {
-  normalizePath,
-  openWorkspacePaths,
-  querySessionRows,
-  readArchivedSessionIds,
-  readOpenWorkspaces,
-} from './sources.js'
+import { normalizePath, readArchivedSessionIds, readWorkspaceBindings } from './sources.js'
 
 const RULE_ARCHIVE_PREFIX = 'workspace-closed:'
 
@@ -45,62 +48,33 @@ function isEligibleMemory(m) {
 }
 
 /**
- * 会话状态：sessionId → { cwd }。带可用性，区分「成功但为空」与「查询失败」。
- * 拿不到返回 `{ ok:false, error }`，调用方必须跳过所有 task 域变更。
- */
-async function readSessionState(ctx, signal) {
-  const rows = await querySessionRows(ctx, signal)
-  if (!rows.ok) return { ok: false, error: rows.error }
-  const byId = new Map()
-  for (const rec of rows.rows) {
-    const h = rec?.header
-    if (!h?.id) continue
-    const id = String(h.id)
-    if (!byId.has(id)) byId.set(id, { cwd: String(h.cwd || '') })
-  }
-  return { ok: true, byId }
-}
-
-/** sessionId → cwd。拿不到返回空表（迁移只按能确认的归属挑，不会误迁）。 */
-async function sessionCwdMap(ctx) {
-  const state = await readSessionState(ctx)
-  return state.ok ? new Map(Array.from(state.byId, ([id, s]) => [id, s.cwd])) : new Map()
-}
-
-/**
  * 工作区绑定同步（双向）：
  *
- *  - `project` 域派生记忆：归属工作区路径在注册表里打开 → 若属于本规则的存档则恢复；
- *    不在注册表里 → 未存档的存档，已存档的保持原状。
- *  - `task` 域派生记忆：所属会话存在、未归档、且会话 cwd 的工作区仍打开 → 恢复本规则的存档；
- *    否则（会话归档 / 会话缺失 / 工作区未打开）→ 未存档的存档。
- *    会话取消归档但工作区已删除时，两个维度不同时满足，仍保持存档。
- *  - 查询不可用：workspaceRegistry 不可用 → 整轮不写任何记忆；sessionQuery 或
+ *  - `project` 域派生记忆：注册表里有同路径工作区 → 若属于本规则的存档则恢复；
+ *    没有 → 未存档的存档，已存档的保持原状。
+ *  - `task` 域派生记忆：所属会话在某个已注册工作区的 `sessionIds` 里（直接成员），
+ *    且不在 `archivedSessionIds` 里 → 恢复本规则的存档；否则 → 未存档的存档。
+ *    取消归档后若原工作区已删除，会话不再属于任何工作区，仍保持存档。
+ *  - 查询不可用：workspaceRegistry/成员关系不可用 → 整轮不写任何记忆；
  *    archivedSessionIds 不可用 → 只同步 project 域，task 域不写并回报 skipped/error。
  */
 export async function archiveClosedWorkspaceMemories({ ctx, store, signal }) {
-  const openRes = readOpenWorkspaces(ctx)
-  if (!openRes.ok) {
+  void signal
+  const bindings = readWorkspaceBindings(ctx)
+  if (!bindings.ok) {
     return {
       archived: 0,
       restored: 0,
       candidates: 0,
       restoreCandidates: 0,
       skipped: 'no-workspace-registry',
-      error: openRes.error || null,
+      error: bindings.error || null,
     }
   }
-  const open = openRes.paths
-  const sessionState = await readSessionState(ctx, signal)
   const archivedSessions = readArchivedSessionIds(ctx)
   const skipped = []
   const errors = []
   let taskReady = true
-  if (!sessionState.ok) {
-    taskReady = false
-    skipped.push('session-list-unavailable')
-    errors.push(sessionState.error || 'session list unavailable')
-  }
   if (!archivedSessions.ok) {
     taskReady = false
     skipped.push('archived-sessions-unavailable')
@@ -112,26 +86,24 @@ export async function archiveClosedWorkspaceMemories({ ctx, store, signal }) {
   for (const m of store.allMemories()) {
     if (!isEligibleMemory(m)) continue
     if (m.domain === 'project') {
-      const openNow = open.has(normalizePath(m.domainKey))
-      if (openNow) {
+      const registeredNow = bindings.paths.has(normalizePath(m.domainKey))
+      if (registeredNow) {
         if (m.archivedAt && isRuleArchived(m)) {
-          restoreTargets.push({ id: m.id, reason: 'workspace-open:' + String(m.domainKey || '') })
+          restoreTargets.push({ id: m.id, reason: 'workspace-registered:' + String(m.domainKey || '') })
         }
       } else if (!m.archivedAt) {
         archiveTargets.push({ id: m.id, reason: RULE_ARCHIVE_PREFIX + String(m.domainKey || '') })
       }
       continue
     }
-    // task 域：依赖会话清单 + 归档会话集合 + 打开的工作区，三者缺一不可。
+    // task 域：依赖官方直接成员集合 + 归档会话集合，两者缺一不可。
     if (!taskReady) continue
     const sid = String(m.domainKey ?? '')
-    const session = sessionState.byId.get(sid)
-    const exists = !!session
+    const member = bindings.members.has(sid)
     const sessionArchived = archivedSessions.ids.has(sid)
-    const workspaceOpen = exists && open.has(normalizePath(session.cwd))
-    if (exists && !sessionArchived && workspaceOpen) {
+    if (member && !sessionArchived) {
       if (m.archivedAt && isRuleArchived(m)) {
-        restoreTargets.push({ id: m.id, reason: 'workspace-open:session:' + sid })
+        restoreTargets.push({ id: m.id, reason: 'workspace-member:session:' + sid })
       }
     } else if (!m.archivedAt) {
       archiveTargets.push({ id: m.id, reason: RULE_ARCHIVE_PREFIX + 'session:' + sid })
@@ -180,25 +152,33 @@ export async function archiveClosedWorkspaceMemories({ ctx, store, signal }) {
  * 把某个工作区的记忆迁到新工作区。
  *
  * `scope`：
- *   - `workspace`：只迁 `project` 域（按 domainKey 路径匹配）；
- *   - `session`：只迁 `task` 域（按"该会话的 cwd = from"匹配），迁过去后转成 `project` 域；
- *   - `all`（默认）：两者都迁。
+ *   - `workspace`：只迁 `project` 域（按 domainKey 路径匹配 `from`）；
+ *   - `session`：只迁 `task` 域（`from` 是源会话 id，精确匹配 domainKey），转成目标工作区的 `project` 域；
+ *   - `all`（默认）：`project` 按 `from` 路径匹配；`task` 只挑 `from` 对应工作区的官方
+ *     `sessionIds` 直接成员。工作区已从注册表删除时无法知道旧成员，应改用 `scope=session`。
  *
- * `to` 必须是当前打开的工作区路径，否则拒绝——迁到一个不存在的工作区等于制造新的孤儿。
+ * `to` 必须是注册表里当前存在的工作区路径；注册表/成员关系不可用或目标不存在都拒绝。
  */
 export async function migrateWorkspaceMemories({ ctx, store, from, to, scope = 'all', dryRun = false }) {
   if (!from || !to) return { error: 'from/to are required' }
-  const open = openWorkspacePaths(ctx)
-  if (open && !open.has(normalizePath(to))) return { error: 'target workspace is not open: ' + to }
+  const bindings = readWorkspaceBindings(ctx)
+  if (!bindings.ok) return { error: bindings.error || 'workspaceRegistry unavailable' }
+  if (!bindings.paths.has(normalizePath(to))) return { error: 'target workspace is not open: ' + to }
   const src = normalizePath(from)
-  const cwdOf = await sessionCwdMap(ctx)
+  const fromId = String(from)
+  const sourceMembers = new Set()
+  for (const w of bindings.workspaces) {
+    if (w.key !== src) continue
+    for (const sid of w.sessionIds) sourceMembers.add(sid)
+  }
   const picks = []
   for (const m of store.allMemories()) {
     if (m.mergedInto) continue
     if (m.origin === 'owner') continue
     if (scope !== 'session' && m.domain === 'project' && normalizePath(m.domainKey) === src) picks.push(m)
-    else if (scope !== 'workspace' && m.domain === 'task' && normalizePath(cwdOf.get(String(m.domainKey)) || '') === src) {
-      picks.push(m)
+    else if (scope !== 'workspace' && m.domain === 'task') {
+      const sid = String(m.domainKey ?? '')
+      if (scope === 'session' ? sid === fromId : sourceMembers.has(sid)) picks.push(m)
     }
   }
   if (dryRun) return { moved: 0, candidates: picks.length, dryRun: true, ids: picks.slice(0, 10).map((m) => m.id) }
@@ -214,18 +194,33 @@ export async function migrateWorkspaceMemories({ ctx, store, from, to, scope = '
  * 撤销迁移：把带 `migratedFrom` 的记忆还原到迁移前的归属。
  *
  * **仅供调测**——调用方（`memory_s2_archive(action='revert')`）必须再套一层
- * `config.s2AllowRevert` 开关，默认关闭。还原后再按"关闭工作区"规则重新同步一次：
- * 如果原工作区已经不在打开列表里，它们会立刻回到 archived 状态，而不是变成孤儿。
+ * `config.s2AllowRevert` 开关，默认关闭。`from` 可为源工作区路径（同时按官方直接成员
+ * 集合匹配从该工作区迁出的 `session:` 条目），也可直接是 `scope=session` 迁移时的源会话 id。
+ * 还原后再按"关闭工作区"规则重新同步一次：原工作区已不在注册表时，它们会立刻回到
+ * archived 状态，而不是变成孤儿。
  */
 export async function revertWorkspaceMemories({ ctx, store, from = '', to = '' }) {
+  const bindings = readWorkspaceBindings(ctx)
+  const fromRaw = String(from || '')
+  const fromKey = normalizePath(fromRaw)
+  const sourceMembers = new Set()
+  if (bindings.ok && fromRaw) {
+    for (const w of bindings.workspaces) {
+      if (w.key !== fromKey) continue
+      for (const sid of w.sessionIds) sourceMembers.add(sid)
+    }
+  }
   const picks = []
   for (const m of store.allMemories()) {
     if (!m.migratedFrom) continue
     if (m.origin === 'owner') continue
     if (to && normalizePath(m.domainKey) !== normalizePath(to)) continue
-    if (from) {
-      const origin = String(m.migratedFrom).replace(/^session:/, '')
-      if (normalizePath(origin) !== normalizePath(from)) continue
+    if (fromRaw) {
+      const tag = String(m.migratedFrom)
+      if (tag.startsWith('session:')) {
+        const sid = tag.slice('session:'.length)
+        if (sid !== fromRaw && !sourceMembers.has(sid)) continue
+      } else if (normalizePath(tag) !== fromKey) continue
     }
     picks.push(m)
   }

@@ -175,8 +175,8 @@ export function s2AdminToolSpecs({ store, runner, config, ctx }) {
       name: 'memory_s2_archive',
       description:
         '工作区关闭后的记忆存档与迁移（ARCHITECTURE 12.2.2）。' +
-        '\naction=run：把归属工作区已关闭的记忆存档（timer 每轮开头也会自动做一次）。' +
-        '\naction=migrate：把旧工作区/旧会话的记忆迁到当前工作区并恢复召回；建议先 dryRun。' +
+        '\naction=run：按 DSH 官方工作区成员与归档状态同步派生记忆的存档/恢复（timer 每轮开头也会自动做一次）。' +
+        '\naction=migrate：把旧工作区/旧会话的派生记忆迁到已注册的目标工作区并恢复召回；all 只含源工作区的官方直接成员会话，源工作区已删除时用 scope=session + 源会话 id；建议先 dryRun。' +
         '\naction=revert：把已迁移的记忆还原到原工作区（**仅供调测**，默认关闭，需配置 s2AllowRevert=true）。',
       parameters: {
         action: {
@@ -185,9 +185,9 @@ export function s2AdminToolSpecs({ store, runner, config, ctx }) {
           description: 'run = 执行一次存档；migrate = 迁移；revert = 撤销迁移（仅调测）',
           enum: ['run', 'migrate', 'revert'],
         },
-        from: { type: 'string', description: 'migrate 时的源工作区路径；scope=session 时填源会话 id' },
-        to: { type: 'string', description: 'migrate 时的目标工作区路径；缺省用当前会话 cwd' },
-        scope: { type: 'string', description: 'all / workspace / session，缺省 all', enum: ['all', 'workspace', 'session'] },
+        from: { type: 'string', description: 'migrate/revert 时的源工作区路径；scope=session 或源工作区已删除时填源会话 id' },
+        to: { type: 'string', description: 'migrate 时的目标工作区路径，须已注册；缺省用当前会话所属工作区的 cwd' },
+        scope: { type: 'string', description: 'all=旧路径 project + 源工作区直接成员的 task（缺省）；workspace=只迁 project；session=按源会话 id 只迁 task', enum: ['all', 'workspace', 'session'] },
         dryRun: { type: 'boolean', description: 'migrate 时只统计候选，不写库' },
       },
       output: {

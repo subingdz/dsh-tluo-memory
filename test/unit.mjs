@@ -303,15 +303,20 @@ t('collectWorkspaces 取不到 sessions 时报告原因，而不是静默返回�
 
 t('collectWorkspaces 正常时按 cwd 归组并跳过子会话', async () => {
   const sink = { lastCollectError: null }
+  const rows = [
+    { header: { id: 'a1', cwd: 'D:\\p', createdAt: 1 }, live: true, persisted: false },
+    { header: { id: 'a2', cwd: 'D:\\p', createdAt: 2 }, live: true, persisted: false },
+    { header: { id: 'b1', cwd: 'D:\\q', createdAt: 3 }, live: true, persisted: false },
+    { header: { id: 's1', cwd: 'D:\\p', origin: 'subagent', delegationDepth: 1 }, live: true, persisted: false },
+    { header: { id: 's2', cwd: 'D:\\p', delegationDepth: 2 }, live: true, persisted: false },
+  ]
   const fake = {
-    sessions: {
-      list: () => [
-        { header: { id: 'a1', cwd: 'D:\\p', createdAt: 1 } },
-        { header: { id: 'a2', cwd: 'D:\\p', createdAt: 2 } },
-        { header: { id: 'b1', cwd: 'D:\\q', createdAt: 3 } },
-        { header: { id: 's1', cwd: 'D:\\p', origin: 'subagent', delegationDepth: 1 } },
-        { header: { id: 's2', cwd: 'D:\\p', delegationDepth: 2 } },
-      ],
+    get(name) {
+      if (name === 'sessionQuery') return { listSessions: async () => rows }
+      if (name === 'workspaceRegistry') {
+        return { list: () => [{ path: 'D:\\p', sessionIds: ['a1', 'a2', 'b1'] }], archivedSessionIds: new Set() }
+      }
+      return undefined
     },
   }
   const out = await collectWorkspaces(fake, sink)
@@ -481,7 +486,15 @@ const seedMemory = (store, { id, content, domain, domainKey }) =>
   })
 const mkArchiveCtx = (openPaths, sessions) => ({
   get: (name) => {
-    if (name === 'workspaceRegistry') return { list: () => openPaths.map((p) => ({ path: p })), archivedSessionIds: [] }
+    if (name === 'workspaceRegistry') {
+      return {
+        list: () => openPaths.map((p) => ({
+          path: p,
+          sessionIds: sessions.filter(([, cwd]) => cwd === p).map(([id]) => id),
+        })),
+        archivedSessionIds: [],
+      }
+    }
     if (name === 'sessionQuery') return { listSessions: async () => sessions.map(([id, cwd]) => ({ header: { id, cwd } })) }
     return undefined
   },
@@ -538,10 +551,15 @@ await ta('migrateWorkspaceMemories 迁移后改归属、清存档、留痕迹', 
   const store = mkFullStore()
   await seedMemory(store, { id: 'p-closed', content: 'b', domain: 'project', domainKey: 'D:\\closed' })
   await seedMemory(store, { id: 't-closed', content: 'd', domain: 'task', domainKey: 's2' })
-  const ctx = mkArchiveCtx(['D:\\open'], [['s2', 'D:\\closed']])
-  await archiveClosedWorkspaceMemories({ ctx, store })
+  // 源工作区仍在注册表里时，它名下直接成员 s2 才可被官方枚举。先让两条处于存档态，
+  // 再验证迁移会改归属并发还（取消归档）它们。
+  const ctx = mkArchiveCtx(['D:\\open', 'D:\\closed'], [['s2', 'D:\\closed']])
+  await store.archiveMemory('p-closed', 'closed')
+  await store.archiveMemory('t-closed', 'closed')
+  const archivedAtBefore = store.memories.get('p-closed').archivedAt
   const dry = await migrateWorkspaceMemories({ ctx, store, from: 'D:\\closed', to: 'D:\\open', dryRun: true })
   assert.equal(dry.candidates, 2)
+  assert.equal(store.memories.get('p-closed').archivedAt, archivedAtBefore, 'dry run must not touch records')
   assert.equal(store.memories.get('p-closed').domainKey, 'D:\\closed')
   const r = await migrateWorkspaceMemories({ ctx, store, from: 'D:\\closed', to: 'D:\\open' })
   assert.equal(r.moved, 2)
@@ -2817,7 +2835,7 @@ await ta('审计修复：owner 人工条不因工作区关闭/迁移被程序存
   const derived = await v3mem(store, { domain: 'project', domainKey: closed, content: '系统提炼的工作区约定' })
   const ctx = {
     get(name) {
-      if (name === 'workspaceRegistry') return { list: () => [{ path: open }] }
+      if (name === 'workspaceRegistry') return { list: () => [{ path: open, sessionIds: [] }], archivedSessionIds: new Set() }
       if (name === 'sessionQuery') return { listSessions: async () => [] }
       return undefined
     },
@@ -2974,7 +2992,7 @@ await ta('审计修复：timer 取批被并发跳过时不推进扫描游标或�
     logger: { warn() {}, info() {} },
     get(name) {
       if (name === 'sessionQuery') return { listSessions: async () => [{ header: { id: 's1', cwd: 'D:\\p' }, live: true, persisted: false }] }
-      if (name === 'workspaceRegistry') return { list: () => [{ path: 'D:\\p' }], archivedSessionIds: new Set() }
+      if (name === 'workspaceRegistry') return { list: () => [{ path: 'D:\\p', sessionIds: ['s1'] }], archivedSessionIds: new Set() }
       return undefined
     },
   }

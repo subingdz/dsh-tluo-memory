@@ -227,42 +227,59 @@ await ta('store.mergeMemories 并发同组：恰一方成功，victim 只并一�
   assert.equal(keep.confidence, 0.5, '置信度取被合并各条最低值')
 })
 
-await ta('memory_confirm 摘旗走版本校验：读后被并发修改 → 返回 conflicted，保留新内容并重新举旗', async () => {
+await ta('memory_confirm：一次锁内写清待复核/被质疑/置信度，版本只加一次', async () => {
   const store = freshStore()
-  const a = await mem(store, { content: '确认用正文', summary: '确认用' })
+  const a = await mem(store, { content: '确认用正文', summary: '确认用', confidence: 0.4 })
+  await store.markForReview(a.id, { by: 's2', note: '待复核' })
   await store.questionMemory(a.id, { by: 's2', note: '旧疑点' })
   const state = createState()
   const specs = buildS2ToolSpecs({ store, state, ctx: {}, config: {} })
   const confirm = specs.find((s) => s.name === 'memory_confirm')
   assert.ok(confirm)
-  const origSettle = store.settleReview.bind(store)
-  store.settleReview = async (...args) => {
-    const hit = await origSettle(...args)
-    // 模拟读完到摘旗之间另一条流程先写了新内容
-    await store.applyMemoryPatch(
-      a.id,
-      { summary: '并发写入的新摘要', content: '并发写入的新正文' },
-      { expectVersion: hit.version, by: 's2-update' },
-    )
-    return hit
+  const origUpdate = store.memories.update.bind(store.memories)
+  let updates = 0
+  store.memories.update = async (...args) => {
+    updates++
+    return origUpdate(...args)
   }
-  const r = await confirm.execute({ memoryId: a.id })
-  assert.equal(r.status, 'conflicted')
+  const beforeVersion = store.getMemory(a.id).version
+  const r = await confirm.execute({ memoryId: a.id, confidence: 0.95 })
+  store.memories.update = origUpdate
+  assert.equal(r.status, 'confirmed')
+  assert.equal(updates, 1, '确认必须只做一次记忆表更新')
   const after = store.getMemory(a.id)
-  assert.equal(after.content, '并发写入的新正文', '确认不得覆盖并发写入的正文')
-  assert.equal(after.summary, '并发写入的新摘要')
-  assert.equal(after.questioned, true, '冲突后重新举旗交回复核')
-  assert.equal(after.questionedBy, 's2-confirm')
+  assert.equal(after.questioned, false)
+  assert.equal(after.questionedBy, null)
+  assert.equal(after.questionedNote, null)
+  assert.equal(after.questionedAt, null)
   assert.equal(after.needsReview, false)
-  assert.equal(after.version, 5, 'create→举旗→settleReview→并发写→冲突举旗')
-  // 没有并发写入时正常摘旗
-  const b = await mem(store, { content: 'B 正文', summary: 'B' })
-  await store.questionMemory(b.id, { by: 's2', note: '旧疑点' })
-  const ok = await confirm.execute({ memoryId: b.id })
+  assert.equal(after.confidence, 0.95)
+  assert.equal(after.version, beforeVersion + 1, '一次确认只加一版')
+  assert.equal(state.changes, 1)
+})
+
+await ta('memory_confirm：写入失败不留半确认，原状态与版本完全不变，修复后可重试', async () => {
+  const store = freshStore()
+  const a = await mem(store, { content: '失败用正文', summary: '失败用', confidence: 0.4 })
+  await store.markForReview(a.id, { by: 's2', note: '待复核' })
+  await store.questionMemory(a.id, { by: 's2', note: '旧疑点' })
+  const state = createState()
+  const specs = buildS2ToolSpecs({ store, state, ctx: {}, config: {} })
+  const confirm = specs.find((s) => s.name === 'memory_confirm')
+  const before = structuredClone(store.getMemory(a.id))
+  const origUpdate = store.memories.update.bind(store.memories)
+  store.memories.update = async () => { throw new Error('injected update failure') }
+  await assert.rejects(() => confirm.execute({ memoryId: a.id, confidence: 0.9 }), /injected update failure/)
+  store.memories.update = origUpdate
+  assert.deepEqual(store.getMemory(a.id), before, '写失败时不得留下任何半确认字段')
+  assert.equal(state.changes, 0)
+  const ok = await confirm.execute({ memoryId: a.id, confidence: 0.9 })
   assert.equal(ok.status, 'confirmed')
-  const afterB = store.getMemory(b.id)
-  assert.equal(afterB.questioned, false)
-  assert.equal(afterB.needsReview, false)
+  const after = store.getMemory(a.id)
+  assert.equal(after.needsReview, false)
+  assert.equal(after.questioned, false)
+  assert.equal(after.confidence, 0.9)
+  assert.equal(after.version, before.version + 1)
 })
 
 console.log('[P1#2 split atomicity]')
@@ -552,6 +569,138 @@ await ta('pending 申请引用的记忆被遗忘 → 遗忘钩子标 rejected（
   assert.equal(rec.summary, 'pending 被遗忘的摘要')
   assert.equal(store.getMemory(derived.id).content, 'derived 原文 fg3', 'keep 记忆不被申请状态影响')
   assert.deepEqual(await proposals.remove(p.id), { id: p.id, removed: true })
+})
+
+console.log('[P2 forget order: cleanup refs before deleting the memory]')
+
+await ta('遗忘中途失败：记忆本体仍在，已清引用不复活，重试后全部清干净、墓碑无正文', async () => {
+  const store = freshStore()
+  const proposals = proposalsOf(store)
+  const m = await mem(store, {
+    content: '遗忘故障注入专用原文片段一二三四五',
+    summary: '遗忘故障注入摘要',
+    keywords: ['遗忘故障注入关键词'],
+  })
+  const other = await mem(store, { content: '申请另一方的正文', summary: '另一方', origin: 'owner' })
+  await store.recordExposure('sess-1', [m.id])
+  await store.replaceBPlan('sess-1', 'idle', [
+    { id: m.id, score: 0.9, reason: '旧名单', source: 'idle', ttlTurns: 3, createdAt: Date.now() },
+  ])
+  const linked = await store.addCandidate('sess-1', {
+    turn: 1, seqStart: 1, seqEnd: 2, topic: 'linked', summary: '由记忆生成的候选', rationale: 'r', signals: [],
+  })
+  await store.patchCandidate(linked.id, { stage: 'audited', memoryId: m.id })
+  const late = await store.addCandidate('sess-1', {
+    turn: 2, seqStart: 3, seqEnd: 4, topic: 'late', summary: '清理途中并发关联的候选', rationale: 'r', signals: [],
+  })
+  await store.addFinding({
+    id: 'f-forget-1', type: 'conflict', status: 'open',
+    summary: '冲突包含原文：' + m.content,
+    memoryIds: [m.id], createdAt: Date.now(),
+  })
+  await store.runs.put('run-forget-1', {
+    id: 'run-forget-1', createdAt: Date.now(),
+    detail: `扫描了 ${m.id}：${m.content}`,
+    scan: { route: `route ${m.id}`, error: '' },
+  })
+  const p = await proposals.request({
+    keepId: m.id, mergeIds: [other.id], content: '待批准申请的保留正文', summary: '待批准保留摘要',
+  })
+  const beforeMemory = structuredClone(store.getMemory(m.id))
+
+  let releaseGate
+  let enteredGate
+  const entered = new Promise((r) => { enteredGate = r })
+  const gate = new Promise((r) => { releaseGate = r })
+  const origFindingDeleteMany = store.findings.deleteMany.bind(store.findings)
+  store.findings.deleteMany = async () => {
+    enteredGate()
+    await gate
+    throw new Error('injected cleanup failure before delete')
+  }
+
+  const attempt = store.forgetMemories([m.id], { mode: 'owner', reason: '故障测试' })
+  await entered
+  // 清理正在途中：记忆还在，但其他短锁写入方不能把它重新挂回 B 名单/候选料
+  await store.upsertBPlanItem('sess-1', {
+    id: m.id, score: 0.8, reason: '并发重挂', source: 'model', ttlTurns: 2, createdAt: Date.now(),
+  })
+  await store.patchCandidate(late.id, { stage: 'audited', memoryId: m.id })
+  assert.equal(store.getBPlan('sess-1').items.length, 0, '遗忘途中不能重挂 B 名单')
+  assert.equal(store.candidates.get(late.id).memoryId, undefined, '遗忘途中不能给候选料挂回该记忆')
+  releaseGate()
+  await assert.rejects(() => attempt, /injected cleanup failure before delete/)
+  store.findings.deleteMany = origFindingDeleteMany
+
+  assert.deepEqual(store.getMemory(m.id), beforeMemory, '清理失败时绝不能先删记忆本体')
+  assert.equal(store.getMemory(m.id).version, beforeMemory.version, '失败的遗忘不改记忆版本')
+  const rows = [...store.feedback.entries()].filter(([, r]) => r.memoryId === m.id)
+  assert.equal(rows.length, 0, '先做的反馈清理可重入，已清行不再存在')
+  assert.equal(store.candidates.get(linked.id), undefined, '先做的专属候选料清理不复活')
+  assert.ok(store.findings.get('f-forget-1'), '故障点尚未清掉的 finding 保留到重试')
+  assert.equal(store.getMergeProposal(p.id).status, 'pending', '本体未删前不能提前决定申请')
+  assert.equal(store.forgetlog.size, 0, '失败不写墓碑')
+  assert.equal(store._forgettingMemoryIds.size, 0, '失败后必须解除遗忘中标记')
+
+  const retry = await store.forgetMemories([m.id], { mode: 'owner', reason: '故障测试' })
+  assert.equal(retry.forgotten, 1)
+  assert.deepEqual(retry.ids, [m.id])
+  assert.equal(store.getMemory(m.id), null, '重试成功才删本体')
+  assert.equal(store.findings.get('f-forget-1'), undefined)
+  assert.equal(store.getBPlan('sess-1').items.length, 0)
+  assert.equal(store.candidates.get(linked.id), undefined)
+  const run = store.runs.get('run-forget-1')
+  assert.ok(!run.detail.includes(m.id) && !run.detail.includes(m.content), 'run detail 的 id 与原文都要脱敏')
+  assert.ok(run.detail.includes('[已遗忘]'))
+  assert.ok(!run.scan.route.includes(m.id))
+  assert.ok(run.detail.includes('扫描了'), '共享 run 不被整行删除')
+  const kept = store.getMergeProposal(p.id)
+  assert.equal(kept.status, 'rejected')
+  assert.equal(kept.decidedBy, 'system')
+  assert.equal(kept.content, '待批准申请的保留正文', 'pending 申请只标 rejected，保留正文')
+  assert.equal(kept.summary, '待批准保留摘要')
+  assert.equal(store.getMemory(other.id).content, '申请另一方的正文')
+  const tomb = [...store.forgetlog.entries()][0][1]
+  assert.equal(tomb.memoryId, m.id)
+  assert.equal(tomb.mode, 'owner')
+  assert.equal('content' in tomb, false)
+  assert.equal('summary' in tomb, false)
+  assert.equal('keywords' in tomb, false)
+  assert.equal(JSON.stringify(tomb).includes(m.content), false, '墓碑绝不能序列化出正文')
+})
+
+await ta('自动遗忘同样先清引用再删本体；guard 拒绝时任何引用都不动', async () => {
+  const store = freshStore()
+  const denied = await mem(store, { content: '保留的自动清理对象', validity: 'stale' })
+  await store.recordExposure('sess-a', [denied.id])
+  const refused = await store.forgetMemories([denied.id], {
+    mode: 'auto', reason: 'retention-expired', guard: () => false,
+  })
+  assert.equal(refused.forgotten, 0)
+  assert.ok(store.getMemory(denied.id))
+  assert.equal([...store.feedback.entries()].filter(([, r]) => r.memoryId === denied.id).length, 1)
+  assert.equal(store.forgetlog.size, 0)
+
+  const m = await mem(store, { content: '自动清理的原正文', validity: 'invalid' })
+  await store.recordExposure('sess-a', [m.id])
+  const origDeleteMany = store.memories.deleteMany.bind(store.memories)
+  store.memories.deleteMany = async () => { throw new Error('injected delete failure') }
+  await assert.rejects(
+    () => store.forgetMemories([m.id], { mode: 'auto', reason: 'retention-expired', guard: () => true }),
+    /injected delete failure/,
+  )
+  store.memories.deleteMany = origDeleteMany
+  assert.ok(store.getMemory(m.id), '删本体失败时记忆仍在')
+  assert.equal([...store.feedback.entries()].filter(([, r]) => r.memoryId === m.id).length, 0, '引用已先清')
+  assert.equal(store.forgetlog.size, 0)
+  const retry = await store.forgetMemories([m.id], {
+    mode: 'auto', reason: 'retention-expired', guard: () => true,
+  })
+  assert.equal(retry.forgotten, 1)
+  assert.equal(store.getMemory(m.id), null)
+  const tomb = [...store.forgetlog.entries()][0][1]
+  assert.equal(tomb.mode, 'auto')
+  assert.equal(tomb.reason, 'retention-expired')
 })
 
 console.log('[P1#8 memory_merge tool validation]')

@@ -122,6 +122,15 @@ export class Store {
     this.reinforce = reinforce
     this.forgetlog = forgetlog
     this.mergeproposals = mergeproposals
+    // 正在物理遗忘、但尚未删掉本体（先清引用）的记忆 id。其他短锁写入方据此拒绝
+    // 把已进入遗忘流程的记忆重新挂回 B 名单、候选料或审查结论。
+    this._forgettingMemoryIds = new Set()
+  }
+
+  /** 记忆仍存在且没有处在"清理引用→删除本体"的途中。 */
+  isMemoryAlive(id) {
+    const key = String(id ?? '')
+    return Boolean(key && this.memories?.get(key) && !this._forgettingMemoryIds.has(key))
   }
 
   getProgress(sessionId) {
@@ -215,7 +224,10 @@ export class Store {
     await withKey('cand:' + id, async () => {
       const cur = this.candidates.get(id)
       if (!cur) return
-      await this.candidates.update(id, () => ({ ...cur, ...patch }))
+      const next = { ...cur, ...patch }
+      // 并发写入的候选料不能再指向一条正在被遗忘的记忆。
+      if (next.memoryId != null && !this.isMemoryAlive(next.memoryId)) delete next.memoryId
+      await this.candidates.update(id, () => next)
     })
   }
 
@@ -409,6 +421,36 @@ export class Store {
         updatedAt: Date.now(),
       }
       if (typeof confidence === 'number') next.confidence = Math.max(0, Math.min(1, confidence))
+      await this.memories.update(id, () => next)
+      return this.memories.get(id)
+    })
+  }
+
+  /**
+   * S2 的 memory_confirm：摘掉"待复核"与"被质疑"两类旗标，可顺带更新置信度。
+   * 这三项必须一次写完：分开写时，第二步冲突会留下"已结清待复核、却重新被质疑"
+   * 的半确认状态。只做一次 update；写入失败则原记录与版本都保持不变。
+   */
+  async confirmMemory(id, { confidence, by = 's2', note } = {}) {
+    return withKey('mem:' + id, async () => {
+      const cur = this.memories.get(id)
+      if (!cur) return null
+      const next = {
+        ...cur,
+        needsReview: false,
+        questioned: false,
+        questionedBy: null,
+        questionedNote: null,
+        questionedAt: null,
+        version: cur.version + 1,
+        updatedAt: Date.now(),
+      }
+      if (typeof confidence === 'number' && Number.isFinite(confidence)) {
+        next.confidence = Math.max(0, Math.min(1, confidence))
+      }
+      // 保留可选说明字段的接口形态（当前确认不写备注，确认后旗标一律清空）。
+      void by
+      void note
       await this.memories.update(id, () => next)
       return this.memories.get(id)
     })
@@ -743,6 +785,11 @@ export class Store {
   // ---------------- findings / runs / 主流程状态 ----------------
 
   async addFinding(rec) {
+    if (Array.isArray(rec?.memoryIds) && this._forgettingMemoryIds.size > 0) {
+      const remaining = rec.memoryIds.filter((id) => !this._forgettingMemoryIds.has(String(id)))
+      if (remaining.length === 0) return null
+      if (remaining.length !== rec.memoryIds.length) rec = { ...rec, memoryIds: remaining }
+    }
     await withKey('finding:' + rec.id, () => this.findings.put(rec.id, rec))
     return rec
   }
@@ -1165,7 +1212,7 @@ export class Store {
     await withKey('bplan:' + sessionId, async () => {
       const cur = this.bplans.get(sessionId)
       // ⑧：已遗忘的记忆不得借名单写回；顺手清掉旧名单里指向已不存在记忆的条目。
-      const alive = (x) => Boolean(x?.id && this.memories?.get(x.id))
+      const alive = (x) => Boolean(x?.id && this.isMemoryAlive(x.id))
       const kept = (cur?.items || []).filter((x) => x.source !== source && alive(x))
       const fresh = (Array.isArray(items) ? items : []).filter(alive)
       const all = [...kept, ...fresh]
@@ -1182,13 +1229,13 @@ export class Store {
   /** 加/改一条名单条目（同 source 同 id 覆盖）。 */
   async upsertBPlanItem(sessionId, item) {
     if (!this.bplans || !sessionId || !item?.id) return
-    if (!this.memories?.get(item.id)) return
+    if (!this.isMemoryAlive(item.id)) return
     await withKey('bplan:' + sessionId, async () => {
       const cur = this.bplans.get(sessionId)
       // ⑧：写名单前在锁内复核记忆仍存在；同时剔除指向已遗忘记忆的旧条目。
-      if (!this.memories?.get(item.id)) return
+      if (!this.isMemoryAlive(item.id)) return
       const kept = (cur?.items || []).filter(
-        (x) => x.id !== item.id && Boolean(this.memories?.get(x.id)),
+        (x) => x.id !== item.id && this.isMemoryAlive(x.id),
       )
       const record = { sessionId, items: [...kept, item], updatedAt: Date.now() }
       if (cur) await this.bplans.update(sessionId, () => record)
@@ -1669,10 +1716,15 @@ export class Store {
    * 删除一批记忆并清理指向它们的活跃状态/衍生文本。仅由 ⑧ 的自动清理与 owner API 调用；
    * 不对模型开工具。返回实际删除的 id、各类清理计数与墓碑。
    *
-   * 并发：整个操作持有反馈账本锁 FEEDBACK_LOCK_KEY，再按 `mem:<id>` → `bplan:*` /
-   * `cand:*` / `finding:*` / `run:*` 的顺序取锁；其他写入方要么只拿后面的单锁，
-   * 要么先拿 FEEDBACK_LOCK_KEY（recordExposure / recordFeedbackEvent / fold / reinforce），
-   * 不会形成反向等待。锁内对每条关联记录都重读后再判断，避免删掉刚写入的其他记忆数据。
+   * 顺序：先为每条记忆做可重复的关联清理（反馈、B 名单、候选料、finding、run 审计文本、
+   * 引用它的 pending 合并申请），全部成功后才删除记忆本体并写无正文墓碑。中途任何一步
+   * 抛错，记忆正文仍在，重试可以继续清掉剩余引用；不会出现"本体已没、关联清不掉"。
+   *
+   * 并发：持有反馈账本锁 FEEDBACK_LOCK_KEY，再按 `mergeproposal` → `mem:<id>` →
+   * `bplan:*` / `cand:*` / `finding:*` / `run:*` 的顺序取锁。审批路径也是
+   * `mergeproposal` → `mem`，同序不互等；其他写入方要么只拿后面的单锁，要么先拿
+   * FEEDBACK_LOCK_KEY。锁内对每条关联记录都重读后再判断，避免删掉刚写入的其他记忆数据。
+   * 清理期间用 `_forgettingMemoryIds` 挡住短锁写入方把该记忆重新挂回引用。
    */
   async forgetMemories(rawIds, { mode = 'owner', reason = '', now = Date.now(), guard = null } = {}) {
     const ids = [...new Set((Array.isArray(rawIds) ? rawIds : [rawIds]).filter(Boolean).map(String))]
@@ -1685,204 +1737,213 @@ export class Store {
 
     await withKey(FEEDBACK_LOCK_KEY, async () => {
       for (const id of ids) {
-        // 1) 在记忆锁内复核资格并删除本体；删除后其他写反馈的路径（锁内查 memories）会拒绝新写入。
-        let removed = null
-        await withKey('mem:' + id, async () => {
-          const cur = this.memories.get(id)
-          if (!cur) return
-          if (typeof guard === 'function' && !(await guard({ ...cur, id }))) return
-          await this.memories.deleteMany([id])
-          removed = { ...cur, id }
-        })
-        if (!removed) continue
-
         const counts = emptyForgetCounts()
-        const tokens = forgetTokens([removed])
-        let textFields = 0
+        let removed = null
+        let tombstone = null
 
-        // 2) 纯反馈派生的表：整行属于这条记忆，直接删。
-        if (this.feedback) {
-          const keys = []
-          for (const [key, row] of this.feedback.entries()) {
-            if (row && String(row.memoryId) === id) keys.push(key)
-          }
-          if (keys.length > 0) {
-            await this.feedback.deleteMany(keys)
-            counts.feedbackRows += keys.length
-          }
-        }
-        if (this.feedbackstats) {
-          const keys = []
-          for (const [key, row] of this.feedbackstats.entries()) {
-            if (key === id || String(row?.memoryId) === id) keys.push(key)
-          }
-          if (keys.length > 0) {
-            await this.feedbackstats.deleteMany(keys)
-            counts.feedbackStats += keys.length
-          }
-        }
-        if (this.reinforce) {
-          const keys = []
-          for (const [key, row] of this.reinforce.entries()) {
-            if (key === id || String(row?.memoryId) === id) keys.push(key)
-          }
-          if (keys.length > 0) {
-            await this.reinforce.deleteMany(keys)
-            counts.reinforce += keys.length
-          }
-        }
+        const run = async () => {
+          await withKey('mem:' + id, async () => {
+            const cur = this.memories.get(id)
+            if (!cur) return
+            if (typeof guard === 'function' && !(await guard({ ...cur, id }))) return
+            this._forgettingMemoryIds.add(id)
+            try {
+              const snapshot = { ...cur }
+              const tokens = forgetTokens([snapshot])
+              let textFields = 0
 
-        // 3) 会话级 B 名单：删掉指向它的条目，空名单整行清掉；在 bplan 锁内重读。
-        if (this.bplans) {
-          for (const [sessionId, plan] of [...this.bplans.entries()]) {
-            if (!(plan?.items || []).some((x) => String(x.id) === id)) continue
-            await withKey('bplan:' + sessionId, async () => {
-              const cur = this.bplans.get(sessionId)
-              if (!cur) return
-              const before = Array.isArray(cur.items) ? cur.items : []
-              const after = before.filter((x) => String(x.id) !== id)
-              const dropped = before.length - after.length
-              if (dropped <= 0) return
-              counts.bplanItems += dropped
-              if (after.length === 0) await this.bplans.deleteMany([sessionId])
-              else await this.bplans.update(sessionId, () => ({ ...cur, items: after, updatedAt: now }))
-            })
-          }
-        }
-
-        // 4) 由它生成的那条候选料：整行属于该记忆，删。其他候选料（包括其他记忆的）不碰。
-        if (this.candidates) {
-          for (const [candId, c] of [...this.candidates.entries()]) {
-            if (String(c?.memoryId ?? '') !== id) continue
-            await withKey('cand:' + candId, async () => {
-              const cur = this.candidates.get(candId)
-              if (!cur || String(cur.memoryId ?? '') !== id) return
-              await this.candidates.deleteMany([candId])
-              counts.candidates++
-            })
-          }
-        }
-
-        // 5) findings：全部对象都被遗忘 → 删整条；仍涉及其他记忆 → 摘掉被遗忘的 id，
-        //    open 的结论因失去一方而作废（dismissedBy='forget'），并脱敏文本中的目标原文。
-        if (this.findings) {
-          for (const [findingId] of [...this.findings.entries()]) {
-            await withKey('finding:' + findingId, async () => {
-              const cur = this.findings.get(findingId)
-              if (!cur) return
-              const mids = Array.isArray(cur.memoryIds) ? cur.memoryIds.map(String) : []
-              if (!mids.includes(id)) return
-              const remaining = [...new Set(mids.filter((x) => x !== id))]
-              if (remaining.length === 0) {
-                await this.findings.deleteMany([findingId])
-                counts.findings++
-                return
-              }
-              const next = { ...cur, memoryIds: remaining }
-              let changed = remaining.length !== mids.length
-              for (const key of ['summary', 'suggestedAction', 'confidence', 'dismissNote']) {
-                if (typeof cur[key] !== 'string') continue
-                const r = redactText(cur[key], tokens)
-                if (r.changed) {
-                  next[key] = r.value
-                  changed = true
-                  textFields++
+              // 1) 纯反馈派生的表：整行属于这条记忆，直接删。
+              if (this.feedback) {
+                const keys = []
+                for (const [key, row] of this.feedback.entries()) {
+                  if (row && String(row.memoryId) === id) keys.push(key)
+                }
+                if (keys.length > 0) {
+                  await this.feedback.deleteMany(keys)
+                  counts.feedbackRows += keys.length
                 }
               }
-              if (cur.status === 'open') {
-                next.status = 'dismissed'
-                next.dismissedAt = now
-                next.dismissedBy = 'forget'
-                next.dismissNote = '相关记忆已遗忘，原结论不再适用'
-                changed = true
+              if (this.feedbackstats) {
+                const keys = []
+                for (const [key, row] of this.feedbackstats.entries()) {
+                  if (key === id || String(row?.memoryId) === id) keys.push(key)
+                }
+                if (keys.length > 0) {
+                  await this.feedbackstats.deleteMany(keys)
+                  counts.feedbackStats += keys.length
+                }
               }
-              if (!changed) return
-              await this.findings.update(findingId, () => next)
-              counts.findingsTrimmed++
-            })
-          }
+              if (this.reinforce) {
+                const keys = []
+                for (const [key, row] of this.reinforce.entries()) {
+                  if (key === id || String(row?.memoryId) === id) keys.push(key)
+                }
+                if (keys.length > 0) {
+                  await this.reinforce.deleteMany(keys)
+                  counts.reinforce += keys.length
+                }
+              }
+
+              // 2) 会话级 B 名单：删掉指向它的条目，空名单整行清掉；在 bplan 锁内重读。
+              if (this.bplans) {
+                for (const [sessionId, plan] of [...this.bplans.entries()]) {
+                  if (!(plan?.items || []).some((x) => String(x.id) === id)) continue
+                  await withKey('bplan:' + sessionId, async () => {
+                    const row = this.bplans.get(sessionId)
+                    if (!row) return
+                    const before = Array.isArray(row.items) ? row.items : []
+                    const after = before.filter((x) => String(x.id) !== id)
+                    const dropped = before.length - after.length
+                    if (dropped <= 0) return
+                    counts.bplanItems += dropped
+                    if (after.length === 0) await this.bplans.deleteMany([sessionId])
+                    else await this.bplans.update(sessionId, () => ({ ...row, items: after, updatedAt: now }))
+                  })
+                }
+              }
+
+              // 3) 由它生成的那条候选料：整行属于该记忆，删。其他候选料（包括其他记忆的）不碰。
+              if (this.candidates) {
+                for (const [candId, c] of [...this.candidates.entries()]) {
+                  if (String(c?.memoryId ?? '') !== id) continue
+                  await withKey('cand:' + candId, async () => {
+                    const row = this.candidates.get(candId)
+                    if (!row || String(row.memoryId ?? '') !== id) return
+                    await this.candidates.deleteMany([candId])
+                    counts.candidates++
+                  })
+                }
+              }
+
+              // 4) findings：全部对象都被遗忘 → 删整条；仍涉及其他记忆 → 摘掉被遗忘的 id，
+              //    open 的结论因失去一方而作废（dismissedBy='forget'），并脱敏文本中的目标原文。
+              if (this.findings) {
+                for (const [findingId] of [...this.findings.entries()]) {
+                  await withKey('finding:' + findingId, async () => {
+                    const row = this.findings.get(findingId)
+                    if (!row) return
+                    const mids = Array.isArray(row.memoryIds) ? row.memoryIds.map(String) : []
+                    if (!mids.includes(id)) return
+                    const remaining = [...new Set(mids.filter((x) => x !== id))]
+                    if (remaining.length === 0) {
+                      await this.findings.deleteMany([findingId])
+                      counts.findings++
+                      return
+                    }
+                    const next = { ...row, memoryIds: remaining }
+                    let changed = remaining.length !== mids.length
+                    for (const key of ['summary', 'suggestedAction', 'confidence', 'dismissNote']) {
+                      if (typeof row[key] !== 'string') continue
+                      const r = redactText(row[key], tokens)
+                      if (r.changed) {
+                        next[key] = r.value
+                        changed = true
+                        textFields++
+                      }
+                    }
+                    if (row.status === 'open') {
+                      next.status = 'dismissed'
+                      next.dismissedAt = now
+                      next.dismissedBy = 'forget'
+                      next.dismissNote = '相关记忆已遗忘，原结论不再适用'
+                      changed = true
+                    }
+                    if (!changed) return
+                    await this.findings.update(findingId, () => next)
+                    counts.findingsTrimmed++
+                  })
+                }
+              }
+
+              // 5) runs 是跨记忆的全局审计：绝不整行删；只在 detail / scan.route / scan.error
+              //    中把目标记忆的 id 与原文片段替换为「[已遗忘]」，其他记忆的审计文本原样保留。
+              if (this.runs) {
+                for (const [runId] of [...this.runs.entries()]) {
+                  await withKey('run:' + runId, async () => {
+                    const row = this.runs.get(runId)
+                    if (!row) return
+                    const next = { ...row }
+                    let changed = false
+                    const scrub = (value) => {
+                      if (typeof value !== 'string') return value
+                      const r = redactText(value, tokens)
+                      if (r.changed) {
+                        changed = true
+                        textFields++
+                      }
+                      return r.value
+                    }
+                    if (typeof row.detail === 'string') next.detail = scrub(row.detail)
+                    if (row.scan && typeof row.scan === 'object') {
+                      const scan = { ...row.scan }
+                      let scanChanged = false
+                      for (const key of ['route', 'error']) {
+                        if (typeof scan[key] !== 'string') continue
+                        const before = scan[key]
+                        scan[key] = scrub(scan[key])
+                        if (scan[key] !== before) scanChanged = true
+                      }
+                      if (scanChanged) next.scan = scan
+                    }
+                    if (!changed) return
+                    await this.runs.update(runId, () => next)
+                    counts.runsRedacted++
+                  })
+                }
+              }
+              counts.textFieldsRedacted += textFields
+
+              // 6) 合并申请：正文给面板看/删除，绝不删除或改写；只把仍 pending 且引用
+              //    本条记忆的申请标成 rejected，已决定（approved/rejected）的记录保留。
+              //    与审批/恢复共用全局 'mergeproposal' 锁；调用方已经先拿了这把锁。
+              if (this.mergeproposals) {
+                for (const [proposalId, proposal] of [...this.mergeproposals.entries()]) {
+                  if (!proposal || proposal.status !== 'pending') continue
+                  const refs = [proposal.keepId, ...(Array.isArray(proposal.mergeIds) ? proposal.mergeIds : [])].map(String)
+                  if (!refs.includes(id)) continue
+                  const row = this.mergeproposals.get(proposalId)
+                  if (!row || row.status !== 'pending') continue
+                  await this.mergeproposals.update(proposalId, () => ({
+                    ...row,
+                    status: 'rejected',
+                    decidedAt: now,
+                    decidedBy: 'system',
+                    decideNote: '相关记忆已被遗忘，申请不再适用',
+                  }))
+                }
+              }
+
+              // 7) 引用全部清干净，最后才删本体。
+              await this.memories.deleteMany([id])
+              removed = { ...snapshot, id }
+
+              // 8) 无正文墓碑：只有元数据与清理计数，绝不写回正文/摘要/关键词。
+              tombstone = {
+                id: shortId('fg', `${id}:${mode}:${now}:${Math.random()}`),
+                memoryId: id,
+                mode: mode === 'auto' ? 'auto' : 'owner',
+                reason: String(reason || (mode === 'auto' ? 'retention-expired' : 'owner-explicit')).slice(0, 200),
+                origin: snapshot.origin === 'owner' ? 'owner' : 'derived',
+                domain: snapshot.domain || '',
+                validity: snapshot.validity ?? null,
+                recall: snapshot.recall ?? null,
+                deletedAt: now,
+                cleaned: { ...counts },
+              }
+              if (this.forgetlog) await this.forgetlog.put(tombstone.id, tombstone)
+            } finally {
+              this._forgettingMemoryIds.delete(id)
+            }
+          })
         }
 
-        // 6) runs 是跨记忆的全局审计：绝不整行删；只在 detail / scan.route / scan.error
-        //    中把目标记忆的 id 与原文片段替换为「[已遗忘]」，其他记忆的审计文本原样保留。
-        if (this.runs) {
-          for (const [runId] of [...this.runs.entries()]) {
-            await withKey('run:' + runId, async () => {
-              const cur = this.runs.get(runId)
-              if (!cur) return
-              const next = { ...cur }
-              let changed = false
-              const scrub = (value) => {
-                if (typeof value !== 'string') return value
-                const r = redactText(value, tokens)
-                if (r.changed) {
-                  changed = true
-                  textFields++
-                }
-                return r.value
-              }
-              if (typeof cur.detail === 'string') next.detail = scrub(cur.detail)
-              if (cur.scan && typeof cur.scan === 'object') {
-                const scan = { ...cur.scan }
-                let scanChanged = false
-                for (const key of ['route', 'error']) {
-                  if (typeof scan[key] !== 'string') continue
-                  const before = scan[key]
-                  scan[key] = scrub(scan[key])
-                  if (scan[key] !== before) scanChanged = true
-                }
-                if (scanChanged) next.scan = scan
-              }
-              if (!changed) return
-              await this.runs.update(runId, () => next)
-              counts.runsRedacted++
-            })
-          }
-        }
-        counts.textFieldsRedacted += textFields
-
-        // 7) 无正文墓碑：只有元数据与清理计数，绝不写回正文/摘要/关键词。
-        const tombstone = {
-          id: shortId('fg', `${id}:${mode}:${now}:${Math.random()}`),
-          memoryId: id,
-          mode: mode === 'auto' ? 'auto' : 'owner',
-          reason: String(reason || (mode === 'auto' ? 'retention-expired' : 'owner-explicit')).slice(0, 200),
-          origin: removed.origin === 'owner' ? 'owner' : 'derived',
-          domain: removed.domain || '',
-          validity: removed.validity ?? null,
-          recall: removed.recall ?? null,
-          deletedAt: now,
-          cleaned: { ...counts },
-        }
-        if (this.forgetlog) await this.forgetlog.put(tombstone.id, tombstone)
+        // 批准/恢复也先拿 `mergeproposal` 再进 `mem`；遗忘清理同样按这个顺序。
+        if (this.mergeproposals) await withKey('mergeproposal', run)
+        else await run()
+        if (!removed || !tombstone) continue
         tombstones.push(tombstone)
         forgottenIds.push(id)
         for (const key of Object.keys(totals)) totals[key] += counts[key]
-      }
-
-      // 8) 合并申请：正文稍后还要给面板看/删除，所以这里绝不删除或改写申请记录，
-      //    也不动已决定（approved/rejected）的记录。只把仍 pending 且引用了已遗忘
-      //    记忆的申请标成 rejected，避免面板继续提供无法执行的批准按钮。
-      if (this.mergeproposals && forgottenIds.length > 0) {
-        const forgotten = new Set(forgottenIds)
-        // 与 merge-proposals 的审批/恢复共用同一把全局申请锁（键 'mergeproposal'），
-        // 保证不会在读 pending 与写 rejected 之间插入一次批准。
-        await withKey('mergeproposal', async () => {
-          for (const [proposalId, proposal] of [...this.mergeproposals.entries()]) {
-            if (!proposal || proposal.status !== 'pending') continue
-            const refs = [proposal.keepId, ...(Array.isArray(proposal.mergeIds) ? proposal.mergeIds : [])].map(String)
-            if (!refs.some((ref) => forgotten.has(ref))) continue
-            const cur = this.mergeproposals.get(proposalId)
-            if (!cur || cur.status !== 'pending') continue
-            await this.mergeproposals.update(proposalId, () => ({
-              ...cur,
-              status: 'rejected',
-              decidedAt: now,
-              decidedBy: 'system',
-              decideNote: '相关记忆已被遗忘，申请不再适用',
-            }))
-          }
-        })
       }
     })
     return { forgotten: forgottenIds.length, ids: forgottenIds, cleaned: totals, tombstones }

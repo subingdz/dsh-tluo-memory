@@ -348,11 +348,17 @@ await t('P1#6 buildMaterial: candidates mode budgets every session and only mark
 })
 
 // ── P1#7 archive binding sync ────────────────────────────────────────────────
-function regCtx({ open = ['D:\\open'], archived = [], listThrows = null, archivedThrows = null, archivedMissing = false, sessions = [{ id: 's1', cwd: 'D:\\open' }], sessionsThrows = null, noQuery = false, regMissing = false } = {}) {
+function regCtx({ open = ['D:\\open'], workspaceItems = null, archived = [], listThrows = null, archivedThrows = null, archivedMissing = false, sessions = [{ id: 's1', cwd: 'D:\\open' }], sessionsThrows = null, noQuery = false, regMissing = false } = {}) {
+  // 官方 Workspace 直接成员：workspaceItems 显式给定；未给时按 sessions 的 cwd 归到同名打开工作区。
+  // 注意这仅是测试造数的默认便捷规则，生产代码只认 registry 的 sessionIds（见 readWorkspaceBindings）。
+  const workspaceRows = workspaceItems ?? open.map((p) => ({
+    path: p,
+    sessionIds: sessions.filter((s) => s.cwd === p).map((s) => s.id),
+  }))
   const registry = {
     list() {
       if (listThrows) throw new Error(listThrows)
-      return open.map((p) => ({ path: p }))
+      return workspaceRows
     },
     async archiveSession() {},
   }
@@ -410,8 +416,14 @@ await t('P1#7 archive sync: project/task closed/open/owner/merged/global/manual/
   seed('t-arch-rule', { domain: 'task', domainKey: 's-arch', archivedAt: 2, archivedReason: 'workspace-closed:session:s-arch' })
   const ctx = regCtx({
     open: ['D:\\open', 'D:\\reopen'],
+    // 官方直接成员，而不是 header.cwd：s-open 故意不在 D:\open 的 cwd 仍应是有效成员；
+    // s-closedws 故意 cwd=D:\open 但不是任何工作区成员，仍应归档。
+    workspaceItems: [
+      { path: 'D:\\open', sessionIds: ['s-open', 's-arch'] },
+      { path: 'D:\\reopen', sessionIds: [] },
+    ],
     archived: ['s-arch'],
-    sessions: [{ id: 's-open', cwd: 'D:\\open' }, { id: 's-closedws', cwd: 'D:\\gone' }, { id: 's-arch', cwd: 'D:\\open' }],
+    sessions: [{ id: 's-open', cwd: 'D:\\unrelated' }, { id: 's-closedws', cwd: 'D:\\open' }, { id: 's-arch', cwd: 'D:\\open' }],
   })
   const r = await archiveClosedWorkspaceMemories({ ctx, store })
   assert.equal(r.archived, 4, JSON.stringify(r))
@@ -439,16 +451,23 @@ await t('P1#7 archive sync: project/task closed/open/owner/merged/global/manual/
   assert.ok(get('t-arch-rule').archivedAt, 'rule archive with archived session remains archived')
 })
 
-await t('P1#7 session unarchive does NOT restore when its workspace is removed', async () => {
+await t('P1#7 session unarchive restores only while it is still a direct workspace member', async () => {
   const { store } = makeStore()
   put(store, baseMem('t1', { domain: 'task', domainKey: 's-gone', archivedAt: 9, archivedReason: 'workspace-closed:session:s-gone' }))
-  put(store, baseMem('t2', { domain: 'task', domainKey: 's-missing' }))
-  const r = await archiveClosedWorkspaceMemories({ ctx: regCtx({ open: ['D:\\open'], archived: [], sessions: [{ id: 's-gone', cwd: 'D:\\gone' }] }), store })
-  assert.equal(r.restored, 0)
-  assert.equal(r.archived, 1, 'missing-session task is archived; already archived t1 stays archived')
+  put(store, baseMem('t2', { domain: 'task', domainKey: 's-missing', archivedAt: 7, archivedReason: 'workspace-closed:session:s-missing' }))
+  put(store, baseMem('t3', { domain: 'task', domainKey: 's-member', archivedAt: 8, archivedReason: 'workspace-closed:session:s-member' }))
+  const ctx = regCtx({
+    open: ['D:\\open'],
+    archived: [],
+    workspaceItems: [{ path: 'D:\\open', sessionIds: ['s-member'] }],
+    sessions: [{ id: 's-gone', cwd: 'D:\\open' }, { id: 's-member', cwd: 'D:\\unrelated' }],
+  })
+  const r = await archiveClosedWorkspaceMemories({ ctx, store })
+  assert.equal(r.restored, 1, 'only unarchived direct member restores, even if its cwd differs')
+  assert.equal(r.archived, 0)
   assert.ok(store.getMemory('t1').archivedAt)
   assert.ok(store.getMemory('t2').archivedAt)
-  assert.ok(store.getMemory('t2').archivedReason.startsWith('workspace-closed:session:s-missing'))
+  assert.ok(!store.getMemory('t3').archivedAt)
 })
 
 await t('P1#7 empty successful lists are legitimate: open=[] archives; sessions=[] makes tasks missing', async () => {
@@ -483,7 +502,7 @@ await t('P1#7 registry unavailable/failure => no mass archive (zero writes)', as
   }
 })
 
-await t('P1#7 sessionQuery failure => skip all task mutations, project still syncs safely, explicit diag', async () => {
+await t('P1#7 archive sync uses official membership without touching sessionQuery; malformed membership skips all writes', async () => {
   const { store } = makeStore()
   put(store, baseMem('p1', { domain: 'project', domainKey: 'D:\\closed' }))
   put(store, baseMem('p2', { domain: 'project', domainKey: 'D:\\open' }))
@@ -491,12 +510,25 @@ await t('P1#7 sessionQuery failure => skip all task mutations, project still syn
   put(store, baseMem('t2', { domain: 'task', domainKey: 's1', archivedAt: 5, archivedReason: 'workspace-closed:session:s1' }))
   const r = await archiveClosedWorkspaceMemories({ ctx: regCtx({ open: ['D:\\open'], sessionsThrows: 'SESS_FAIL', archived: [] }), store })
   assert.equal(r.archived, 1)
-  assert.equal(r.restored, 0)
-  assert.ok(r.skipped.includes('session-list-unavailable'), r.skipped)
-  assert.ok(String(r.error).includes('SESS_FAIL'), r.error)
+  assert.equal(r.restored, 1)
+  assert.equal(r.skipped, null)
+  assert.equal(r.error, null)
   assert.ok(store.getMemory('p1').archivedAt && !store.getMemory('p2').archivedAt)
-  assert.ok(!store.getMemory('t1').archivedAt, 'task not archived on session query failure')
-  assert.ok(store.getMemory('t2').archivedAt, 'rule-archived task not restored on query failure')
+  assert.ok(!store.getMemory('t1').archivedAt, 'member task stays active independent of sessionQuery')
+  assert.ok(!store.getMemory('t2').archivedAt, 'unarchived member task restores independent of sessionQuery')
+
+  for (const bad of [{ path: 'D:\\open' }, { path: 'D:\\open', sessionIds: 's1' }, { path: 'D:\\open', sessionIds: 3 }, { sessionIds: ['s1'] }, { path: '', sessionIds: ['s1'] }]) {
+    const { store: bstore } = makeStore()
+    put(bstore, baseMem('p1', { domain: 'project', domainKey: 'D:\\closed' }))
+    put(bstore, baseMem('t1', { domain: 'task', domainKey: 's1' }))
+    const rbad = await archiveClosedWorkspaceMemories({ ctx: regCtx({ workspaceItems: [bad] }), store: bstore })
+    assert.equal(rbad.archived, 0)
+    assert.equal(rbad.restored, 0)
+    assert.equal(rbad.skipped, 'no-workspace-registry')
+    assert.match(String(rbad.error), /sessionIds|path/)
+    assert.ok(!bstore.getMemory('p1').archivedAt)
+    assert.ok(!bstore.getMemory('t1').archivedAt)
+  }
 })
 
 await t('P1#7 archivedSessionIds missing/throws => skip task mutations, project still syncs', async () => {
@@ -515,33 +547,98 @@ await t('P1#7 archivedSessionIds missing/throws => skip task mutations, project 
   }
 })
 
-await t('P1#7 migrate/revert preserve behavior (dry run, reject non-open target, owner skipped, archive sync after revert)', async () => {
+await t('P1#7 workspace migration: removed source workspace has no known task members; project still migrates/reverts', async () => {
   const { store } = makeStore()
   put(store, baseMem('p1', { domain: 'project', domainKey: 'D:\\closed' }))
   put(store, baseMem('t1', { domain: 'task', domainKey: 's2' }))
   put(store, baseMem('own1', { domain: 'project', domainKey: 'D:\\closed', origin: 'owner' }))
-  const ctx = regCtx({ open: ['D:\\open'], sessions: [{ id: 's2', cwd: 'D:\\closed' }], archived: [] })
+  // 源工作区已从注册表删除：只保留了 project 记忆的 domainKey 路径，官方无法再给出旧成员。
+  const ctx = regCtx({ workspaceItems: [{ path: 'D:\\open', sessionIds: [] }], archived: [] })
   const dry = await migrateWorkspaceMemories({ ctx, store, from: 'D:\\closed', to: 'D:\\open', dryRun: true })
-  assert.equal(dry.candidates, 2)
+  assert.equal(dry.candidates, 1)
+  assert.deepEqual(dry.ids, ['p1'])
   assert.equal(dry.moved, 0)
   const bad = await migrateWorkspaceMemories({ ctx, store, from: 'D:\\closed', to: 'D:\\nope' })
   assert.ok(String(bad.error).includes('target workspace is not open'))
   const moved = await migrateWorkspaceMemories({ ctx, store, from: 'D:\\closed', to: 'D:\\open' })
-  assert.equal(moved.moved, 2)
+  assert.equal(moved.moved, 1)
   assert.equal(store.getMemory('p1').domainKey, 'D:\\open')
-  assert.equal(store.getMemory('t1').domainKey, 'D:\\open')
+  assert.equal(store.getMemory('t1').domain, 'task')
+  assert.equal(store.getMemory('t1').domainKey, 's2')
   assert.equal(store.getMemory('own1').domainKey, 'D:\\closed')
   const rev = await revertWorkspaceMemories({ ctx, store, from: 'D:\\closed', to: 'D:\\open' })
-  // Existing revert matching is workspace-keyed: project memories revert; a migrated task
-  // carries `session:<id>` in migratedFrom and is not matched by the old-workspace filter.
   assert.equal(rev.reverted, 1)
-  assert.equal(rev.archived, 1, 'reverted closed-workspace project memory is archived again')
+  assert.equal(rev.archived, 2, 'source workspace and its removed session are both unbound now')
   assert.equal(store.getMemory('p1').domainKey, 'D:\\closed')
+  assert.equal(store.getMemory('t1').domain, 'task')
+  assert.equal(store.getMemory('t1').domainKey, 's2')
+  assert.ok(store.getMemory('p1').archivedAt)
+  assert.ok(store.getMemory('t1').archivedAt)
+  assert.ok(!store.getMemory('own1').archivedAt)
+})
+
+await t('P1#7 session migration by id works after workspace removal; revert by source session id', async () => {
+  const { store } = makeStore()
+  put(store, baseMem('p1', { domain: 'project', domainKey: 'D:\\closed' }))
+  put(store, baseMem('t1', { domain: 'task', domainKey: 's2' }))
+  put(store, baseMem('t2', { domain: 'task', domainKey: 's3' }))
+  const ctx = regCtx({
+    workspaceItems: [{ path: 'D:\\open', sessionIds: [] }],
+    archived: [],
+    sessions: [{ id: 's2', cwd: 'D:\\closed' }, { id: 's3', cwd: 'D:\\closed' }],
+  })
+  const dry = await migrateWorkspaceMemories({ ctx, store, from: 's2', to: 'D:\\open', scope: 'session', dryRun: true })
+  assert.equal(dry.candidates, 1)
+  assert.deepEqual(dry.ids, ['t1'])
+  const moved = await migrateWorkspaceMemories({ ctx, store, from: 's2', to: 'D:\\open', scope: 'session' })
+  assert.equal(moved.moved, 1)
+  assert.equal(store.getMemory('p1').domainKey, 'D:\\closed', 'scope=session leaves project domain alone')
   assert.equal(store.getMemory('t1').domain, 'project')
   assert.equal(store.getMemory('t1').domainKey, 'D:\\open')
+  assert.equal(store.getMemory('t1').migratedFrom, 'session:s2')
+  assert.equal(store.getMemory('t2').domain, 'task')
+  assert.equal(store.getMemory('t2').domainKey, 's3')
+  const rev = await revertWorkspaceMemories({ ctx, store, from: 's2', to: 'D:\\open' })
+  assert.equal(rev.reverted, 1)
+  assert.equal(rev.archived, 3, 'neither source workspace nor its sessions remain bound')
+  assert.equal(store.getMemory('t1').domain, 'task')
+  assert.equal(store.getMemory('t1').domainKey, 's2')
+  assert.ok(store.getMemory('t1').archivedAt)
   assert.ok(store.getMemory('p1').archivedAt)
-  assert.ok(!store.getMemory('t1').archivedAt)
-  assert.ok(!store.getMemory('own1').archivedAt)
+  assert.ok(store.getMemory('t2').archivedAt)
+})
+
+await t('P1#7 scope=all migrates direct task members of a still-registered source workspace; revert by workspace path', async () => {
+  const { store } = makeStore()
+  put(store, baseMem('p1', { domain: 'project', domainKey: 'D:\\closed' }))
+  put(store, baseMem('t2', { domain: 'task', domainKey: 's2' }))
+  put(store, baseMem('t3', { domain: 'task', domainKey: 's3' }))
+  put(store, baseMem('t4', { domain: 'task', domainKey: 's4' }))
+  const ctx = regCtx({
+    workspaceItems: [
+      { path: 'D:\\closed', sessionIds: ['s2', 's3'] },
+      { path: 'D:\\open', sessionIds: [] },
+    ],
+    archived: [],
+    sessions: [{ id: 's2', cwd: 'D:\\anywhere' }, { id: 's3', cwd: 'D:\\closed' }, { id: 's4', cwd: 'D:\\closed' }],
+  })
+  const moved = await migrateWorkspaceMemories({ ctx, store, from: 'D:\\closed', to: 'D:\\open' })
+  assert.equal(moved.moved, 3)
+  for (const id of ['p1', 't2', 't3']) {
+    assert.equal(store.getMemory(id).domain, 'project')
+    assert.equal(store.getMemory(id).domainKey, 'D:\\open')
+  }
+  assert.equal(store.getMemory('t4').domain, 'task', 'cwd-only is never treated as membership')
+  assert.equal(store.getMemory('t4').domainKey, 's4')
+  const rev = await revertWorkspaceMemories({ ctx, store, from: 'D:\\closed', to: 'D:\\open' })
+  assert.equal(rev.reverted, 3)
+  assert.equal(rev.archived, 1, 'the untouched non-member t4 is archived; rebound memories remain active')
+  for (const id of ['p1', 't2', 't3']) assert.equal(store.getMemory(id).archivedAt, null)
+  assert.ok(store.getMemory('t4').archivedAt)
+  assert.equal(store.getMemory('p1').domainKey, 'D:\\closed')
+  assert.equal(store.getMemory('t2').domain, 'task')
+  assert.equal(store.getMemory('t2').domainKey, 's2')
+  assert.equal(store.getMemory('t3').domainKey, 's3')
 })
 
 // ── P2#11 tidy budget: per-call 12 independent; s2TidyBatchSize total ───────
@@ -722,7 +819,14 @@ function makeSchedulerFixture({ tidyStream, coreHang = false, openWorkspaces = [
   const sessionRows = sessionIds.map((id) => ({ header: { id, cwd: 'D:\\open' }, live: true, persisted: false }))
   const open = new Set(openWorkspaces.map((p) => normalizePath(p)))
   const registry = {
-    list() { return openWorkspaces.map((p) => ({ path: p })) },
+    list() {
+      return openWorkspaces.map((p) => ({
+        path: p,
+        sessionIds: sessionRows
+          .filter((r) => normalizePath(r.header.cwd) === normalizePath(p))
+          .map((r) => r.header.id),
+      }))
+    },
     archivedSessionIds: [],
     async archiveSession() {},
   }
@@ -1211,6 +1315,28 @@ await t('review#3 trigger() reflects collection failure: accepted=false, skipped
   } finally {
     await scheduler.disposeAll()
   }
+})
+
+await t('P2#14 full ctx never falls back to live-only sessions when sessionQuery is unavailable', async () => {
+  let liveCalls = 0
+  const sessions = { list: () => { liveCalls++; return [{ id: 'live-only', header: { id: 'live-only', cwd: 'D:\\p' } }] } }
+  for (const get of [
+    () => { throw new Error('GET_DOWN') },
+    () => undefined,
+    () => ({ listSessions: 'not-a-function' }),
+    () => ({ listSessions: async () => { throw new Error('QUERY_DOWN') } }),
+    () => ({ listSessions: async () => ({ rows: [] }) }),
+  ]) {
+    const r = await querySessionRows({ get, sessions })
+    assert.equal(r.ok, false, JSON.stringify(r))
+    assert.equal(liveCalls, 0, 'a live-only list must not mask an unavailable unified session query')
+  }
+  // 只有连平台 get 都没有的精简上下文才允许用活会话列表。
+  const fallback = await querySessionRows({ sessions })
+  assert.equal(fallback.ok, true)
+  assert.equal(fallback.source, 'sessions')
+  assert.equal(fallback.rows.length, 1)
+  assert.equal(liveCalls, 1)
 })
 
 console.log('\n' + passed + ' assertions passed' + (failures.length ? ', ' + failures.length + ' FAILED' : ''))
