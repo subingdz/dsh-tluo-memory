@@ -8,6 +8,7 @@ import { createState, resetState, buildTaskPrompt } from '../src/s2/task.js'
 import { buildS2ToolSpecs } from '../src/s2/tools.js'
 import { createMergeProposalApi } from '../src/merge-proposals.js'
 import { LIMITS } from '../src/schema.js'
+import { runReinforce } from '../src/reinforce.js'
 
 let pass = 0
 let failed = 0
@@ -911,6 +912,114 @@ await ta('archiveMemory 递增版本；unarchiveMemory 清 archivedAt/archivedRe
   const restored2 = await store.unarchiveMemory(a.id)
   assert.equal(restored2.version, vBefore + 3)
   assert.equal(restored2.archivedAt, null)
+})
+
+console.log('[legacy judged discard]')
+
+await ta('旧 judged 一次性丢弃：保留规范行与其他反馈，只回退能确认来自旧分的强化，重跑幂等', async () => {
+  const store = freshStore()
+  const a = await mem(store, { content: '旧 0.8 分记忆' })
+  const b = await mem(store, { content: '旧 0.7 分记忆' })
+  const c = await mem(store, { content: '旧空分记忆' })
+  const baseA = Number(store.getMemory(a.id).salience) || 0.5
+  const baseB = Number(store.getMemory(b.id).salience) || 0.5
+  const old = (id, memoryId, score) => store.feedback.put(id, {
+    id, sessionId: 'sess-legacy', memoryId, kind: 'judged', source: 'idle',
+    count: 1, score, note: '旧格式', createdAt: 1, updatedAt: 1,
+  })
+  await old('fb-aa', a.id, 0.8)
+  await old('fb-bb', b.id, 0.7)
+  await old('fb-cc', c.id, null)
+  await store.feedback.put('read:keep', { id: 'read:keep', sessionId: 'sess-legacy', memoryId: c.id, kind: 'read', count: 1, createdAt: 1, updatedAt: 1 })
+  await runReinforce({ store })
+  assert.equal(store.getMemory(a.id).salience, 0.54)
+  assert.equal(store.getMemory(b.id).salience, 0.535)
+  assert.equal(store.reinforce.get(a.id).positiveApplied, 0.04)
+  assert.equal(store.reinforce.get(b.id).positiveApplied, 0.035)
+  // 新规范行使用固定键，即使在同一记忆上也必须原样保留
+  const canonical = {
+    id: 'fbj:sess-new:' + a.id, sessionId: 'sess-new', memoryId: a.id, kind: 'judged',
+    source: 'idle', count: 1, score: 0.6, note: '规范行', createdAt: 2, updatedAt: 2,
+  }
+  await store.feedback.put(canonical.id, canonical)
+
+  const r = await store.dropLegacyJudgedFeedback({ now: 100 })
+  assert.equal(r.removed, 3)
+  assert.deepEqual(r.rolledBack.slice().sort(), [a.id, b.id].sort())
+  assert.deepEqual(r.retainedReinforcement, [])
+  assert.equal(store.feedback.get('fb-aa'), undefined)
+  assert.equal(store.feedback.get('fb-bb'), undefined)
+  assert.equal(store.feedback.get('fb-cc'), undefined)
+  assert.deepEqual(store.feedback.get(canonical.id), canonical)
+  assert.equal(store.feedback.get('read:keep').kind, 'read')
+  assert.equal(store.getMemory(a.id).salience, baseA)
+  assert.equal(store.getMemory(b.id).salience, baseB)
+  assert.equal(store.getMemory(a.id).version, a.version + 2)
+  assert.equal(store.getMemory(b.id).version, b.version + 2)
+  assert.equal(store.getMemory(a.id).updatedAt, 100)
+  assert.equal(store.reinforce.get(a.id), undefined)
+  assert.equal(store.reinforce.get(b.id), undefined)
+  // 再次执行是纯 no-op
+  const snap = snapshot(store)
+  const again = await store.dropLegacyJudgedFeedback()
+  assert.deepEqual(again, { removed: 0, rolledBack: [], retainedReinforcement: [] })
+  assert.deepEqual(snapshot(store), snap)
+})
+
+await ta('旧分的强化台账混有其他应用时只删旧反馈，不猜测回退 salience，并显式报告保留项', async () => {
+  const store = freshStore()
+  const m = await mem(store, { content: '混有其他贡献' })
+  await store.feedback.put('fb-old', {
+    id: 'fb-old', sessionId: 's', memoryId: m.id, kind: 'judged', source: 'idle',
+    count: 1, score: 0.8, createdAt: 1, updatedAt: 1,
+  })
+  const cur = store.getMemory(m.id)
+  await store.memories.update(m.id, () => ({ ...cur, salience: 0.58, version: cur.version + 1 }))
+  await store.reinforce.put(m.id, {
+    memoryId: m.id, positiveApplied: 0.08, negativeApplied: 0, lastDelta: 0.04,
+    lastSalience: 0.58, lastAppliedAt: 10, updatedAt: 10,
+  })
+  const r = await store.dropLegacyJudgedFeedback({ now: 200 })
+  assert.equal(r.removed, 1)
+  assert.deepEqual(r.rolledBack, [])
+  assert.deepEqual(r.retainedReinforcement, [m.id])
+  assert.equal(store.feedback.get('fb-old'), undefined)
+  assert.equal(store.getMemory(m.id).salience, 0.58)
+  assert.equal(store.reinforce.get(m.id).positiveApplied, 0.08)
+})
+
+await ta('回退已改 salience 但删强化台账失败后，重试完成清理且不重复扣分', async () => {
+  const store = freshStore()
+  const m = await mem(store, { content: '回退中断重试' })
+  const base = Number(store.getMemory(m.id).salience) || 0.5
+  await store.feedback.put('fb-crash', {
+    id: 'fb-crash', sessionId: 's', memoryId: m.id, kind: 'judged', source: 'idle',
+    count: 1, score: 0.8, createdAt: 1, updatedAt: 1,
+  })
+  await runReinforce({ store })
+  assert.equal(store.getMemory(m.id).salience, 0.54)
+  const del = store.reinforce.deleteMany.bind(store.reinforce)
+  let failOnce = true
+  store.reinforce.deleteMany = async (keys) => {
+    if (failOnce) {
+      failOnce = false
+      throw new Error('injected reinforcement ledger delete failure')
+    }
+    return del(keys)
+  }
+  await assert.rejects(() => store.dropLegacyJudgedFeedback({ now: 300 }), /injected reinforcement ledger delete failure/)
+  assert.ok(store.feedback.get('fb-crash'), '反馈行尚未删除，供重试')
+  assert.equal(store.getMemory(m.id).salience, base)
+  assert.equal(store.getMemory(m.id).version, m.version + 2)
+  assert.ok(store.reinforce.get(m.id).positiveApplied > 0, '台账仍在，模拟删除失败')
+  const retry = await store.dropLegacyJudgedFeedback({ now: 301 })
+  assert.equal(retry.removed, 1)
+  assert.deepEqual(retry.rolledBack, [m.id])
+  assert.deepEqual(retry.retainedReinforcement, [])
+  assert.equal(store.feedback.get('fb-crash'), undefined)
+  assert.equal(store.getMemory(m.id).salience, base)
+  assert.equal(store.getMemory(m.id).version, m.version + 2, '重试不得再次递增或扣分')
+  assert.equal(store.reinforce.get(m.id), undefined)
 })
 
 console.log(`\n${pass} passed, ${failed} failed`)

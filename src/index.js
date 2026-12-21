@@ -69,6 +69,20 @@ export async function apply(ctx, config) {
     forgetlog: domain.table('forgetlog'),
     mergeproposals: domain.table('mergeproposals'),
   })
+  try {
+    const dropped = await store.dropLegacyJudgedFeedback()
+    if (dropped.removed > 0) {
+      info(ctx, `dropped ${dropped.removed} legacy judged feedback row(s)`)
+      if (dropped.rolledBack.length > 0) {
+        info(ctx, `rolled back legacy reinforcement for ${dropped.rolledBack.length} memory entries`)
+      }
+      if (dropped.retainedReinforcement.length > 0) {
+        warn(ctx, 'legacy reinforcement kept for manual review', dropped.retainedReinforcement)
+      }
+    }
+  } catch (err) {
+    warn(ctx, 'drop legacy judged feedback', err)
+  }
 
   // ⑥ owner 人工记忆（2026-12-16 用户纠正拆成两个程序 API，均不给 agent 开工具）：
   //   - memoryManual：人工填写的**普通**记忆（origin='owner'，未置顶）→ 进 memories，

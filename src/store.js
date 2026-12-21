@@ -1710,6 +1710,88 @@ export class Store {
     return { folded, memories }
   }
 
+  /**
+   * 一次性丢弃开发期旧格式 judged（`fb-*`），不作为历史证据保留。
+   * 只匹配 feedback 表中 kind='judged' 且键不是 `fbj:<sessionId>:<memoryId>` 的行；
+   * 新规范行、exposed/read/picked 等非 judged 行一概不动。重复执行是幂等的。
+   *
+   * 旧行在修复前已经可能被 runReinforce 折算过。若 reinforce 台账恰好只记着
+   * 这批旧分数的积分（正/负累计一致），连同最后一次实际折算的 salience 差额一起回退，
+   * 并删除该台账；若台账还包含其他证据或 salience 已被别处改动，则保守地不猜、
+   * 不覆盖，留在 retainedReinforcement 中交给人工确认。先更新记忆再删台账再删反馈：
+   * 中途失败后重试时，salience 已回到回退值，不会再次扣减。
+   */
+  async dropLegacyJudgedFeedback({ now = Date.now() } = {}) {
+    const empty = { removed: 0, rolledBack: [], retainedReinforcement: [] }
+    if (!this.feedback) return empty
+    return withKey(FEEDBACK_LOCK_KEY, async () => {
+      const legacyKeys = []
+      const effects = new Map()
+      for (const [key, row] of this.feedback.entries()) {
+        if (!row || row.kind !== 'judged' || String(key).startsWith('fbj:')) continue
+        legacyKeys.push(key)
+        const memoryId = row.memoryId == null ? '' : String(row.memoryId)
+        if (!memoryId) continue
+        const credit = creditOfScore(row.score)
+        const penalty = penaltyOfScore(row.score)
+        if (credit === 0 && penalty === 0) continue
+        const effect = effects.get(memoryId) || { positive: 0, negative: 0 }
+        effect.positive = round4(effect.positive + credit)
+        effect.negative = round4(effect.negative + penalty)
+        effects.set(memoryId, effect)
+      }
+      if (legacyKeys.length === 0) return empty
+
+      const rolledBack = []
+      const retainedReinforcement = []
+      for (const [memoryId, effect] of effects) {
+        const cur = this.memories?.get(memoryId)
+        const ledger = this.reinforce?.get(memoryId)
+        if (!cur || !ledger) continue
+        const positive = round4(effect.positive)
+        const negative = round4(effect.negative)
+        const appliedPositive = round4(Number(ledger.positiveApplied) || 0)
+        const appliedNegative = round4(Number(ledger.negativeApplied) || 0)
+        const lastDelta = round4(Number(ledger.lastDelta) || 0)
+        const lastSalience = Number(ledger.lastSalience)
+        const currentSalience = Number(cur.salience)
+        if (
+          appliedPositive !== positive ||
+          appliedNegative !== negative ||
+          lastDelta !== round4(positive - negative) ||
+          !Number.isFinite(lastSalience) ||
+          !Number.isFinite(currentSalience)
+        ) {
+          retainedReinforcement.push(memoryId)
+          continue
+        }
+        const previousSalience = round4(
+          Math.min(0.95, Math.max(0.05, lastSalience - lastDelta)),
+        )
+        // 兼容上次执行在“已改 salience、未删台账”之间中断：已是回退值就不再扣。
+        if (round4(currentSalience) === lastSalience) {
+          if (previousSalience !== currentSalience) {
+            await this.memories.update(memoryId, () => ({
+              ...cur,
+              salience: previousSalience,
+              version: (cur.version || 0) + 1,
+              updatedAt: now,
+            }))
+          }
+          await this.reinforce.deleteMany([memoryId])
+          rolledBack.push(memoryId)
+        } else if (round4(currentSalience) === previousSalience) {
+          await this.reinforce.deleteMany([memoryId])
+          rolledBack.push(memoryId)
+        } else {
+          retainedReinforcement.push(memoryId)
+        }
+      }
+      await this.feedback.deleteMany(legacyKeys)
+      return { removed: legacyKeys.length, rolledBack, retainedReinforcement }
+    })
+  }
+
   // ─────────────────────────── ⑧ 遗忘（物理删除 + 关联清理 + 无正文墓碑） ───────────────────────────
 
   /**
