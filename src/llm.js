@@ -1,4 +1,4 @@
-import { readBudget } from './s2/budget.js'
+import { planModelUsage, readBudget } from './s2/budget.js'
 
 /**
  * 辅助 LLM 调用。全部走 ctx.llm.stream() 旁挂调用，不进任何 agent 的对话。
@@ -206,24 +206,34 @@ export async function completeJson(deps) {
   }
   let effectiveMaxTokens = maxTokens
   if (Number.isFinite(maxTokens) && maxTokens > 0) {
+    let window = 32768
     try {
       const info = await ctx.llm.resolveModelInfo?.(provider, model, outerSignal)
       const w = Number(info?.context?.contextWindow ?? info?.contextWindow)
-      if (Number.isFinite(w) && w > 0) {
-        effectiveMaxTokens = Math.max(256, Math.min(maxTokens, Math.floor(w * 0.25)))
-      }
+      if (Number.isFinite(w) && w > 0) window = Math.floor(w)
     } catch {
-      /* metadata unavailable: keep caller's explicitly chosen cap */
+      /* metadata unavailable: apply the conservative 32k fallback */
     }
+    // 模型窗口不固定：显式配置只作为请求上限，最终输出仍不得超过当前窗口的 20%。
+    effectiveMaxTokens = Math.max(256, Math.min(maxTokens, Math.floor(window * 0.2)))
   }
   try {
     if (ac.signal.aborted) throw abortError()
     const budget = await readBudget(ctx)
-    if (budget.exhausted) {
-      const err = new Error(`daily memory model token budget reached (${budget.limits.dailyTokens})`)
-      err.code = 'TLUO_BUDGET_DAILY'
+    if (budget.guard?.paused) {
+      const err = new Error(`memory model spending paused: ${budget.guard.reason || 'owner confirmation required'}`)
+      err.code = 'TLUO_USAGE_PAUSED'
       throw err
     }
+    // 请求前先登记本次事前预期；调用结束后由 onUsage 记真实用量并检查异常偏离。
+    await planModelUsage(ctx, deps.budgetMeter || null, {
+      role: deps.budgetRole || 'hook',
+      kind: deps.budgetKind || deps.purpose || 'aux',
+      promptChars: String(system || '').length + String(user || '').length,
+      maxOutput: typeof effectiveMaxTokens === 'number' ? effectiveMaxTokens : 0,
+      calls: 1,
+      now: Date.now(),
+    })
     const request = {
       provider,
       model,

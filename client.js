@@ -1114,6 +1114,7 @@ window.__ModuleLoader__.load({
       const [loading, setLoading] = useState(true);
       const [error, setError] = useState('');
       const [notice, setNotice] = useState(null);
+      const [acking, setAcking] = useState(false);
       const noticeTimer = useRef(null);
       const requestSeq = useRef(0);
 
@@ -1147,6 +1148,18 @@ window.__ModuleLoader__.load({
       }, []);
 
       const refresh = useCallback(() => { load(); }, [load]);
+      const acknowledgeUsage = useCallback(async () => {
+        setAcking(true);
+        try {
+          await rpc('usage.ack');
+          flash('已确认本次用量；后续调用将按新的预期基线重新统计。', 'ok');
+          await load();
+        } catch (err) {
+          flash('恢复调用失败：' + ((err && err.message) || String(err)), 'bad');
+        } finally {
+          setAcking(false);
+        }
+      }, [flash, load]);
       if (!data) {
         return h('div', { className: 'tluo-mem' },
           h('div', { className: 'tluo-mem-panel-head' },
@@ -1157,6 +1170,19 @@ window.__ModuleLoader__.load({
       }
 
       const counts = data.proposals || {};
+      const usageGuard = data.s2 && data.s2.state && data.s2.state.usageGuard;
+      const guardBanner = usageGuard && usageGuard.paused
+        ? h('div', { className: 'tluo-mem-banner tluo-mem-banner-warn', role: 'alert' },
+            h('strong', null, '记忆模型调用已暂停，等你确认花费'),
+            h('div', null, usageGuard.reason || '实际花费明显高于事前预期。'),
+            h('div', { className: 'tluo-mem-muted tluo-mem-small' },
+              '暂停覆盖自动整理、手动整理与对话旁挂调用；不会中断正在生成的主对话。' +
+              (usageGuard.at ? '触发时间：' + fmtDate(usageGuard.at) + '。' : '')),
+            h('span', { className: 'tluo-mem-muted tluo-mem-small' },
+              '请先核对用量或模型账单；确认接受本次花费后，再恢复记忆调用。'),
+            h(Btn, { size: 'sm', tone: 'primary', disabled: acking, onClick: acknowledgeUsage },
+              acking ? '正在恢复…' : '已核对，恢复调用'))
+        : null;
       const tabs = TABS.map((t) => {
         const badge = t.id === 'proposals' && counts.pending ? String(counts.pending) : '';
         return h('button', { key: t.id, type: 'button', className: 'tluo-mem-tab' + (tab === t.id ? ' tluo-mem-tab-active' : ''), onClick: () => setTab(t.id), 'aria-current': tab === t.id ? 'page' : undefined },
@@ -1181,6 +1207,7 @@ window.__ModuleLoader__.load({
             h('span', { className: 'tluo-mem-muted tluo-mem-small' }, loading ? '同步中…' : '已同步 · 8 秒自动刷新'),
             h(Btn, { size: 'sm', onClick: () => load(), disabled: loading }, '刷新'))),
         error ? h(ErrorBox, { message: '刷新总览失败：' + error, onRetry: load }) : null,
+        guardBanner,
         notice ? h('div', { className: 'tluo-mem-toast tluo-mem-toast-' + notice.tone, role: 'status' },
           h('span', null, notice.message),
           h('button', { type: 'button', className: 'tluo-mem-toast-close', onClick: () => setNotice(null), 'aria-label': '关闭提示' }, '×')) : null,

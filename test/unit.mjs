@@ -3830,11 +3830,11 @@ await ta('UI 路由注册：只注入 webServer，随后取 connection；卸载�
   assert.equal(bridgeAuthRejection({}, { admit: () => { throw new Error('x') } }), 503)
 })
 
-await ta('运行配置元数据：65 个键、8 组、类型、默认值与 src/config.js 逐项对齐', async () => {
+await ta('运行配置元数据：57 个键、8 组、类型、默认值与 src/config.js 逐项对齐', async () => {
   const src = readFileSync(new URL('../src/config.js', import.meta.url), 'utf8')
   const declared = [...src.matchAll(/^\s{2}([a-zA-Z]\w*): Schema\.(boolean|number|string)\(\)\.default\((.+?)\),\s*$/gm)]
   assert.equal(declared.length, CONFIG_FIELDS.length, '元数据与 schema 的配置项数量必须一致')
-  assert.equal(CONFIG_FIELDS.length, 65)
+  assert.equal(CONFIG_FIELDS.length, 57)
   assert.equal(CONFIG_GROUPS.length, 8)
   assert.ok(CONFIG_GROUPS.some((g) => g.id === 'models'), '应有模型路由分组')
   assert.ok(CONFIG_GROUPS.some((g) => g.id === 'ui'), '应有面板入口分组')
@@ -4019,7 +4019,7 @@ await ta('设置面板配置：dashboard 暴露全部字段，config.save 经 co
   let bridge = build()
   const dash = await bridge.handlers.dashboard()
   assert.equal(dash.version, DOMAIN_VERSION)
-  assert.equal(dash.configFields.length, 65)
+  assert.equal(dash.configFields.length, 57)
   assert.deepEqual(dash.configGroups, CONFIG_GROUPS)
   assert.equal(dash.configEditable, true)
   assert.equal(dash.config.mode, 'default')
@@ -4078,7 +4078,7 @@ await ta('设置面板配置：dashboard 暴露全部字段，config.save 经 co
   let d = await bridge.handlers.dashboard()
   assert.equal(d.configEditable, false)
   assert.match(d.configEditReason, /configEditor/)
-  assert.equal(d.configFields.length, 65)
+  assert.equal(d.configFields.length, 57)
   await assert.rejects(() => bridge.handlers['config.save']({ patch: { mode: 'eco' } }), /configEditor/)
   // 没有 entry 或 entry 不在可编辑列表 → 只读 + 明确原因。
   bridge = build({ configEntry: null })

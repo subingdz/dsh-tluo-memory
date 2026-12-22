@@ -263,12 +263,15 @@ export const s2StateSchema = z.object({
    */
   lastCollectError: z.string().nullable().default(null),
   /**
-   * 当日全部记忆模型调用（含主对话旁挂的 detect/audit/verify 与 S2 的 scan/tidy）
-   * 的累计用量。按本地自然日滚动；total.tokens 与上游用量同口径（含缓存读）。
+   * 记忆模型调用（含主对话旁挂的 detect/audit/verify 与 S2 的 scan/tidy/主代理）
+   * 的真实用量与事前预期。日、月各一套；实际 tokens 与上游同口径（优先上游
+   * totalTokens，缺失时含缓存读写）。
+   * 不设固定累计额度，仅作为异常偏离判断的依据。
    */
   usage: z
     .object({
       day: z.string(),
+      month: z.string().default(''),
       total: z.object({
         calls: z.number().default(0),
         tokens: z.number().default(0),
@@ -276,6 +279,17 @@ export const s2StateSchema = z.object({
         outputTokens: z.number().default(0),
         cacheReadTokens: z.number().default(0),
       }),
+      monthTotal: z.object({
+        calls: z.number().default(0),
+        tokens: z.number().default(0),
+        inputTokens: z.number().default(0),
+        outputTokens: z.number().default(0),
+        cacheReadTokens: z.number().default(0),
+      }).default({}),
+      forecast: z.object({
+        day: z.object({ calls: z.number().default(0), tokens: z.number().default(0) }).default({}),
+        month: z.object({ calls: z.number().default(0), tokens: z.number().default(0) }).default({}),
+      }).default({}),
       byRole: z.record(z.object({
         calls: z.number().default(0),
         tokens: z.number().default(0),
@@ -283,6 +297,28 @@ export const s2StateSchema = z.object({
         outputTokens: z.number().default(0),
         cacheReadTokens: z.number().default(0),
       })).default({}),
+    })
+    .nullable()
+    .default(null),
+  /**
+   * 实际花费明显高于事前预期时，暂停记忆模型调用并等待 owner 在面板确认。
+   * guard 独立于 autoBackoff：后者只控制自动触发的失败重试，仍允许 owner 手动排查。
+   */
+  usageGuard: z
+    .object({
+      paused: z.boolean().default(false),
+      code: z.string().default('usage-deviation'),
+      scope: z.string().default('day'),
+      reason: z.string().default(''),
+      at: z.number().default(0),
+      day: z.string().nullable().default(null),
+      month: z.string().nullable().default(null),
+      actualTokens: z.number().default(0),
+      plannedTokens: z.number().default(0),
+      ratio: z.number().default(0),
+      role: z.string().nullable().default(null),
+      kind: z.string().nullable().default(null),
+      acknowledgedAt: z.number().nullable().default(null),
     })
     .nullable()
     .default(null),

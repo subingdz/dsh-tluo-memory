@@ -1128,14 +1128,14 @@ await ta('设置面板全链路：总览、人工记忆 CRUD、置顶、合并�
   console.log('  (checked ' + harness.requests.length + ' RPC calls in main workflow; ' + harness.confirmations.length + ' confirmations)');
 });
 
-await ta('设置面板配置编辑：61 个可见控件/65 个配置键全部管理、校验、风险确认、保存等待宿主重启、刷新恢复一致', async () => {
+await ta('设置面板配置编辑：53 个可见控件/57 个配置键全部管理、校验、风险确认、保存等待宿主重启、刷新恢复一致', async () => {
   const { harness, state, calls } = createBackendHarness();
   harness.mountView('page');
   await harness.flush();
   openTab(harness, '运行配置');
   await harness.flush();
   let tree = harness.getTree();
-  assert.match(nodeText(tree), /运行配置（可编辑）· 共 61 项，8 组统一管理/);
+  assert.match(nodeText(tree), /运行配置（可编辑）· 共 53 项，8 组统一管理/);
   assert.match(nodeText(tree), /经济/);
   assert.match(nodeText(tree), /默认/);
   assert.match(nodeText(tree), /增强/);
@@ -1148,7 +1148,7 @@ await ta('设置面板配置编辑：61 个可见控件/65 个配置键全部管
   const controls = findAll(tree, (n) => ['input', 'select', 'textarea'].includes(n.type));
   const visibleConfigFields = CONFIG_FIELDS.filter((f) => f.control !== 'hidden' && f.hidden !== true);
   assert.equal(controls.length, visibleConfigFields.length, 'every visible config field should have exactly one control');
-  assert.equal(controls.length, 61);
+  assert.equal(controls.length, 53);
   const readOnlyControls = controls.filter((c) => c.props.disabled === true);
   assert.equal(readOnlyControls.length, 1, 'only enabled is read-only');
   assert.equal(configControl(tree, 'enabled').props.disabled, true);
@@ -1372,14 +1372,14 @@ await ta('设置面板模型路由：DSH 目录成对写入/清空、手输校�
   tree = down.harness.getTree();
   assert.match(nodeText(tree), /读取 DSH 模型目录失败：模型目录不可用 已切换为手动输入/);
   assert.equal(findAll(tree, (n) => hasClass(n, 'tluo-mem-model-manual')).length, 4);
-  assert.equal(findAll(tree, (n) => ['input', 'select', 'textarea'].includes(n.type)).length, 65);
+  assert.equal(findAll(tree, (n) => ['input', 'select', 'textarea'].includes(n.type)).length, 57);
   down.handlers['models.list'] = backend.handlers['models.list'];
   clickButton(down.harness, '刷新模型目录', { exact: true });
   await down.harness.flush();
   tree = down.harness.getTree();
   assert.equal(findAll(tree, (n) => hasClass(n, 'tluo-mem-model-manual')).length, 0);
   assert.equal(findAll(tree, (n) => hasClass(n, 'tluo-mem-model-select')).length, 4);
-  assert.equal(findAll(tree, (n) => ['input', 'select', 'textarea'].includes(n.type)).length, 61);
+  assert.equal(findAll(tree, (n) => ['input', 'select', 'textarea'].includes(n.type)).length, 53);
 });
 
 await ta('设置面板风险确认与只读降级：打开自动整理/回退提示额外风险，不支持编辑时全部禁用', async () => {
@@ -1419,7 +1419,7 @@ await ta('设置面板风险确认与只读降级：打开自动整理/回退提
   assert.match(nodeText(tree), /运行配置（当前只读）/);
   assert.match(nodeText(tree), /宿主未提供 configEditor 或插件配置入口/);
   const roControls = findAll(tree, (n) => ['input', 'select', 'textarea'].includes(n.type));
-  assert.equal(roControls.length, 61);
+  assert.equal(roControls.length, 53);
   assert.ok(roControls.every((c) => c.props.disabled === true), 'all controls disabled in read-only mode');
   assert.equal(hasButton(roBackend.harness, '保存并重启插件'), false, 'no save button in read-only mode');
   assert.match(nodeText(tree), /常驻块预算/);

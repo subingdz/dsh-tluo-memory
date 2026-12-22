@@ -158,6 +158,9 @@ export async function runScan({ ctx, store, config, runId, memories, signal, sta
       timeoutMs: Number(config.auditTimeoutMs) || 60000,
       reasoningEffort: effort,
       signal,
+      budgetMeter: meter || null,
+      budgetRole: meter?.role || 'timer',
+      budgetKind: 'scan',
       onUsage: (usage) => meter
         ? recordModelUsage(ctx, meter, { role: meter.role || 'timer', kind: 'scan', usage })
         : recordModelUsage(ctx, null, { role: 'timer', kind: 'scan', usage }),

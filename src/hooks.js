@@ -55,6 +55,8 @@ function makeAux(ctx, config, slot) {
       maxTokens,
       timeoutMs,
       reasoningEffort,
+      budgetRole: 'idle',
+      budgetKind: slot || 's1',
       onUsage: (usage) => recordModelUsage(ctx, null, { role: 'idle', kind: slot || 's1', usage }),
     })
     return { obj, route }

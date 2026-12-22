@@ -74,6 +74,10 @@ export function s2AdminToolSpecs({ store, runner, config, ctx }) {
             )
           }
         }
+        const guard = state.usageGuard
+        if (guard?.paused) {
+          lines.push(`⚠ 记忆模型调用已暂停，等待 owner 在面板确认：${guard.reason || '花费超出事前预期'}`)
+        }
         return {
           text: lines.join('\n'),
           memories: s.memories,

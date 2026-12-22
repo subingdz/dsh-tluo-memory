@@ -488,6 +488,13 @@ export function createUiBridge({
       })
     },
 
+    async 'usage.ack'() {
+      if (!store?.ackUsageGuard) throw new Error('usage guard is unavailable')
+      const guard = await store.ackUsageGuard(Date.now())
+      if (!guard) throw new Error('usage guard is not active')
+      return { acknowledgedAt: guard.acknowledgedAt, guard }
+    },
+
     async 'feedback.summary'() {
       return feedbackSummary()
     },

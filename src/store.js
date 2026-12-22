@@ -103,6 +103,47 @@ function sanitizePatch(patch) {
   return out
 }
 
+function storedCounter(v) {
+  const c = { calls: 0, tokens: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 }
+  for (const key of Object.keys(c)) {
+    const n = Number(v?.[key])
+    c[key] = Number.isFinite(n) && n > 0 ? Math.floor(n) : 0
+  }
+  return c
+}
+
+function storedPlan(v) {
+  const c = { calls: 0, tokens: 0 }
+  for (const key of Object.keys(c)) {
+    const n = Number(v?.[key])
+    c[key] = Number.isFinite(n) && n > 0 ? Math.floor(n) : 0
+  }
+  return c
+}
+
+function localDateKey(now) {
+  const d = new Date(now)
+  const p = (n) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+}
+
+/** Keep today within today's counters and this month within the month's; old periods roll over. */
+function usageLedgerFor(prior, day, month) {
+  const sameDay = !!prior && prior.day === day
+  const sameMonth = !!prior && prior.month === month
+  return {
+    day,
+    month,
+    total: sameDay ? storedCounter(prior.total) : storedCounter(),
+    monthTotal: sameMonth ? storedCounter(prior.monthTotal) : storedCounter(),
+    byRole: sameDay && prior.byRole ? { ...prior.byRole } : {},
+    forecast: {
+      day: sameDay ? storedPlan(prior.forecast?.day) : storedPlan(),
+      month: sameMonth ? storedPlan(prior.forecast?.month) : storedPlan(),
+    },
+  }
+}
+
 /**
  * 记忆库读写层：两张业务表 + 一张水位表。所有写都在 withKey(会话/记忆) 内做，
  * 保证与 DSH 的"每 domain 一条写入链"叠加后，get→判→put/update 无竞态。
@@ -1200,11 +1241,13 @@ export class Store {
   }
 
   /**
-   * 合并一次模型用量到当日账本。读取-修改-写回都在 s2state 锁内，
-   * 所以主对话旁挂调用与 S2 子流程并发记账不会互相覆盖。
+   * 合并一次真实模型用量到当日/当月账本，同时保留既有的事前预期与暂停状态。
+   * 读取-修改-写回都在 s2state 锁内，所有入口并发记账不会互相覆盖。
    * 只读全局单行，不新增表、不升域版本。
    */
-  async recordUsage({ day, role = 'unknown', kind = 'unknown', usage = {}, now = Date.now() } = {}) {
+  async recordUsage({ day, month, role = 'unknown', kind = 'unknown', usage = {}, now = Date.now() } = {}) {
+    const ymd = day || localDateKey(now)
+    const ym = month || ymd.slice(0, 7)
     await withKey('s2state', async () => {
       const cur = this.s2state.get('global')
       const base = cur || {
@@ -1215,25 +1258,122 @@ export class Store {
         lastCollectError: null,
         updatedAt: now,
       }
-      const prior = base.usage && base.usage.day === day ? base.usage : null
-      const total = { calls: 0, tokens: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, ...(prior?.total || {}) }
-      total.calls += 1
-      total.tokens += Number(usage.totalTokens) || 0
-      total.inputTokens += Number(usage.inputTokens) || 0
-      total.outputTokens += Number(usage.outputTokens) || 0
-      total.cacheReadTokens += Number(usage.cacheReadTokens) || 0
-      const roleOld = { calls: 0, tokens: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, ...(prior?.byRole?.[role] || {}) }
-      roleOld.calls += 1
-      roleOld.tokens += Number(usage.totalTokens) || 0
-      roleOld.inputTokens += Number(usage.inputTokens) || 0
-      roleOld.outputTokens += Number(usage.outputTokens) || 0
-      roleOld.cacheReadTokens += Number(usage.cacheReadTokens) || 0
-      const byRole = { ...(prior?.byRole || {}), [role]: roleOld }
-      const next = { ...base, usage: { day, total, byRole }, updatedAt: now }
+      const ledger = usageLedgerFor(base.usage, ymd, ym)
+      const inputTokens = Number(usage.inputTokens) || 0
+      const outputTokens = Number(usage.outputTokens) || 0
+      const cacheReadTokens = Number(usage.cacheReadTokens) || 0
+      const cacheWriteTokens = Number(usage.cacheWriteTokens) || 0
+      const u = {
+        calls: 1,
+        tokens: Number(usage.totalTokens) || inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens,
+        inputTokens,
+        outputTokens,
+        cacheReadTokens,
+      }
+      for (const field of ['calls', 'tokens', 'inputTokens', 'outputTokens', 'cacheReadTokens']) {
+        ledger.total[field] += u[field]
+        ledger.monthTotal[field] += u[field]
+      }
+      const priorRole = storedCounter(ledger.byRole[role])
+      for (const field of ['calls', 'tokens', 'inputTokens', 'outputTokens', 'cacheReadTokens']) priorRole[field] += u[field]
+      ledger.byRole = { ...ledger.byRole, [role]: priorRole }
+      const next = { ...base, usage: ledger, updatedAt: now }
       if (cur) await this.s2state.update('global', () => next)
       else await this.s2state.put('global', next)
     })
     return this.s2state.get('global')?.usage || null
+  }
+
+  /**
+   * 每次模型请求发出前登记事前预期。日/月各自累计；轮转日/月时旧周期不计入
+   * 新周期，预期也从新周期重新累计，避免昨天的高估豁免今天。
+   */
+  async planUsage({ day, month, role = 'unknown', kind = 'unknown', tokens = 0, calls = 1, now = Date.now() } = {}) {
+    const ymd = day || localDateKey(now)
+    const ym = month || ymd.slice(0, 7)
+    const t = Math.max(0, Math.floor(Number(tokens) || 0))
+    const c = Math.max(0, Math.floor(Number(calls) || 0))
+    await withKey('s2state', async () => {
+      const cur = this.s2state.get('global')
+      const base = cur || {
+        lastFullScanAt: 0,
+        lastScanCursor: null,
+        lastBacklogScanAt: 0,
+        lastIdleScanAt: 0,
+        lastCollectError: null,
+        updatedAt: now,
+      }
+      const ledger = usageLedgerFor(base.usage, ymd, ym)
+      ledger.forecast.day.tokens += t
+      ledger.forecast.day.calls += c
+      ledger.forecast.month.tokens += t
+      ledger.forecast.month.calls += c
+      const next = { ...base, usage: ledger, updatedAt: now }
+      if (cur) await this.s2state.update('global', () => next)
+      else await this.s2state.put('global', next)
+    })
+    return this.s2state.get('global')?.usage || null
+  }
+
+  /**
+   * 花费大幅偏离事前预期时暂停记忆模型调用。若已有暂停，保留最先触发的告警，
+   * 避免并发记账覆盖原因；同一把 s2state 锁保证只留下一条有效告警。
+   */
+  async pauseUsageGuard(alert = {}) {
+    let saved = null
+    await withKey('s2state', async () => {
+      const cur = this.s2state.get('global')
+      if (cur?.usageGuard?.paused) {
+        saved = cur.usageGuard
+        return
+      }
+      const base = cur || {
+        lastFullScanAt: 0,
+        lastScanCursor: null,
+        lastBacklogScanAt: 0,
+        lastIdleScanAt: 0,
+        lastCollectError: null,
+        updatedAt: alert.at || Date.now(),
+      }
+      saved = { ...alert, paused: true }
+      const next = { ...base, usageGuard: saved, updatedAt: alert.at || Date.now() }
+      if (cur) await this.s2state.update('global', () => next)
+      else await this.s2state.put('global', next)
+    })
+    return saved
+  }
+
+  /**
+   * owner 确认本次异常并恢复自动/助手调用。恢复时把当前周期的预期基线抬到已发生
+   * 的实际花费（接受当前账单为新基线），否则同一笔历史花费会让下一次调用立刻再次暂停。
+   */
+  async ackUsageGuard(now = Date.now()) {
+    let saved = null
+    await withKey('s2state', async () => {
+      const cur = this.s2state.get('global')
+      if (!cur?.usageGuard) {
+        saved = null
+        return
+      }
+      const guard = { ...cur.usageGuard, paused: false, acknowledgedAt: now }
+      let usage = cur.usage
+      if (usage) {
+        const ledger = usageLedgerFor(usage, usage.day, usage.month)
+        if (usage.day === guard.day) {
+          ledger.forecast.day.tokens = Math.max(ledger.forecast.day.tokens, ledger.total.tokens)
+          ledger.forecast.day.calls = Math.max(ledger.forecast.day.calls, ledger.total.calls)
+        }
+        if (usage.month === guard.month) {
+          ledger.forecast.month.tokens = Math.max(ledger.forecast.month.tokens, ledger.monthTotal.tokens)
+          ledger.forecast.month.calls = Math.max(ledger.forecast.month.calls, ledger.monthTotal.calls)
+        }
+        usage = ledger
+      }
+      const next = { ...cur, usage, usageGuard: guard, updatedAt: now }
+      await this.s2state.update('global', () => next)
+      saved = guard
+    })
+    return saved
   }
 
   /**

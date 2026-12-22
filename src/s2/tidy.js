@@ -120,6 +120,9 @@ export async function runTidy({ ctx, store, config, memories, signal, meter = nu
         timeoutMs: Number(config.auditTimeoutMs) || 60000,
         reasoningEffort: effort,
         signal,
+        budgetMeter: meter || null,
+        budgetRole: meter?.role || 'timer',
+        budgetKind: 'tidy',
         onUsage: (usage) => meter
           ? recordModelUsage(ctx, meter, { role: meter.role || 'timer', kind: 'tidy', usage })
           : recordModelUsage(ctx, null, { role: 'timer', kind: 'tidy', usage }),

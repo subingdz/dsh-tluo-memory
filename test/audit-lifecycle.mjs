@@ -13,7 +13,7 @@ import { collectWorkspaces, normalizePath, readOpenWorkspaces, querySessionRows 
 import { completeJson } from '../src/llm.js'
 import { runOnce, makeScheduler } from '../src/s2/scheduler.js'
 import { createManualMemoryApi } from '../src/manual.js'
-import { localDayKey, initUsage, dynamicRequestBudget } from '../src/s2/budget.js'
+import { localDayKey, initUsage, dynamicRequestBudget, normalizeUsage, sampleAgentUsage } from '../src/s2/budget.js'
 import { createMaintenanceApi } from '../src/maintenance.js'
 
 let passed = 0
@@ -1346,31 +1346,35 @@ await t('P2#14 full ctx never falls back to live-only sessions when sessionQuery
   assert.equal(liveCalls, 1)
 })
 
-await t('token guard: each S2 task uses a fresh agent, and a reported usage overrun fails then backs off', async () => {
+await t('usage guard: each S2 task uses a fresh agent; spending far above forecast pauses and backs off', async () => {
   const { store } = makeStore()
   const fx = makeSchedulerFixture({
     tidyStream: constStream({ ops: [] }),
-    assistantUsage: { inputTokens: 1500, outputTokens: 300, cacheReadTokens: 0, totalTokens: 1800 },
+    assistantUsage: { inputTokens: 800000, outputTokens: 200000, cacheReadTokens: 0, totalTokens: 1000000 },
   })
-  const config = schedConfig({ s2AgentMaxOutputTokens: 32000, s2TaskTokenBudget: 1000 })
+  const config = schedConfig({ s2AgentMaxOutputTokens: 32000 })
   const scheduler = makeScheduler({ ctx: fx.ctx, store, config, defineTool: (spec) => spec })
   try {
     const first = await scheduler.tickTimer()
     assert.equal(first.status, 'failed', JSON.stringify({ detail: first?.detail, usage: first?.usage }))
-    assert.match(String(first.detail), /budget guard: task token budget reached/)
-    assert.equal(first.usage.tokens, 1800)
+    assert.equal(first.status, 'failed')
+    assert.match(String(first.detail), /usage guard paused/)
+    assert.equal(first.usage.tokens, 1000000)
     assert.equal(first.usage.calls, 1)
     const slot = scheduler.slots.get('timer')
     assert.equal(slot.requestBudget.window, 32768)
     assert.equal(slot.requestBudget.maxOutput, 6553, 'requested 32000 output must fit the model window')
     assert.equal(fx.created.length, 1, 'one fresh session for the first task')
+    assert.equal(store.getS2State().usageGuard.paused, true)
+    assert.equal(store.getS2State().usageGuard.scope, 'day')
     assert.equal(store.getS2State().autoBackoff.timer.failures, 1)
     assert.ok(store.getS2State().autoBackoff.timer.nextRetryAt > Date.now())
     const second = await scheduler.tickTimer()
     assert.equal(second.status, 'skipped')
     assert.match(String(second.detail), /auto backoff/)
     assert.equal(fx.created.length, 1, 'backoff prevents creating another model session')
-    assert.equal(scheduler.usageSnapshot().tokens, 1800)
+    assert.equal(scheduler.usageSnapshot().tokens, 1000000)
+    assert.equal(scheduler.usageSnapshot().paused, true)
     // A normal task disposes its session, so a later task gets a different id.
     const okFx = makeSchedulerFixture({ tidyStream: constStream({ ops: [] }) })
     const okStore = makeStore().store
@@ -1395,24 +1399,40 @@ await t('token guard: each S2 task uses a fresh agent, and a reported usage over
   }
 })
 
-await t('token guard: daily ledger stops manual/aux calls before another request is sent', async () => {
+await t('usage guard: anomaly pause stops manual and auxiliary calls before another request; owner ack resumes', async () => {
   const { store } = makeStore()
-  const config = schedConfig({ s2DailyTokenBudget: 500 })
+  const config = schedConfig()
   const { ctx, calls } = fakeLlmCtx(constStream({ ok: true }))
   initUsage(ctx, { store, config })
-  await store.recordUsage({ day: localDayKey(), role: 'idle', kind: 'audit', usage: { totalTokens: 500, inputTokens: 400, outputTokens: 100 }, now: Date.now() })
+  const now = Date.now()
+  await store.planUsage({ day: localDayKey(now), month: localDayKey(now).slice(0, 7), role: 'idle', kind: 'audit', tokens: 10000, calls: 1, now })
+  await store.recordUsage({ day: localDayKey(now), month: localDayKey(now).slice(0, 7), role: 'idle', kind: 'audit', usage: { totalTokens: 1000000, inputTokens: 700000, outputTokens: 300000 }, now })
+  await store.pauseUsageGuard({
+    paused: true, code: 'usage-deviation', scope: 'day', reason: 'spending far above forecast',
+    day: localDayKey(now), month: localDayKey(now).slice(0, 7), at: now, actualTokens: 1000000, plannedTokens: 10000,
+  })
   await assert.rejects(
     completeJson({ ctx, provider: 'fake', model: 'm', system: 's', user: 'u', timeoutMs: 600000 }),
-    (err) => err?.code === 'TLUO_BUDGET_DAILY',
+    (err) => err?.code === 'TLUO_USAGE_PAUSED',
   )
-  assert.equal(calls.length, 0, 'exhausted daily ledger must stop the request before llm.stream')
+  assert.equal(calls.length, 0, 'paused guard must stop the request before llm.stream')
+  const pendingMeter = { role: 'timer', calls: 0, tokens: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, plannedTokens: 1, exceeded: null }
+  await sampleAgentUsage(ctx, pendingMeter, { snapshotEvents() { throw new Error('paused task must stop before reading session usage') } }, 0, {})
+  assert.match(String(pendingMeter.exceeded), /usage guard paused|spending far above forecast/, 'a paused guard also stops a task with no new usage event')
+  const counted = normalizeUsage({ inputTokens: 100, outputTokens: 20, cacheReadTokens: 30, cacheWriteTokens: 40 })
+  assert.equal(counted.totalTokens, 190, 'when upstream omits totalTokens, cache writes count too')
+  assert.equal(normalizeUsage({ inputTokens: 100, outputTokens: 20, cacheReadTokens: 30, cacheWriteTokens: 40, totalTokens: 150 }).totalTokens, 150, 'an authoritative upstream total is preserved')
   const fx = makeSchedulerFixture({ tidyStream: constStream({ ops: [] }) })
   const scheduler = makeScheduler({ ctx: fx.ctx, store, config, defineTool: (spec) => spec })
   try {
     const r = await scheduler.manual({ kind: 'workspace', cwd: 'D:\\open' })
     assert.equal(r.status, 'skipped')
-    assert.match(String(r.detail), /daily token budget reached/)
-    assert.equal(fx.created.length, 0, 'manual runs also respect the daily hard stop')
+    assert.match(String(r.detail), /usage guard paused/)
+    assert.equal(fx.created.length, 0, 'manual runs also respect the stop')
+    const ack = await store.ackUsageGuard(now + 1000)
+    assert.equal(ack.paused, false)
+    assert.equal(ack.acknowledgedAt, now + 1000)
+    assert.equal(store.getS2State().usage.forecast.day.tokens >= store.getS2State().usage.total.tokens, true)
   } finally {
     await scheduler.disposeAll()
   }
@@ -1435,31 +1455,31 @@ await t('token guard: usage emitted before a stream error is still reported', as
   assert.equal(observed, 123, 'failed model calls must still contribute their reported usage')
 })
 
-await t('token guard: scan usage can abort the task before the main agent receives a prompt', async () => {
+await t('usage guard: scan spending can pause and abort before the main agent receives a prompt', async () => {
   const { store } = makeStore()
   put(store, baseMem('mem-scan-budget'))
   const fx = makeSchedulerFixture({
     tidyStream: constStream({ ops: [] }),
-    scanUsage: { inputTokens: 150, outputTokens: 50, totalTokens: 200 },
+    scanUsage: { inputTokens: 800000, outputTokens: 200000, totalTokens: 1000000 },
   })
-  const config = schedConfig({ auditEnabled: true, s2TaskTokenBudget: 100 })
+  const config = schedConfig({ auditEnabled: true })
   const scheduler = makeScheduler({ ctx: fx.ctx, store, config, defineTool: (spec) => spec })
   try {
     const r = await scheduler.tickTimer()
     assert.equal(r.status, 'failed')
-    assert.match(String(r.detail), /budget guard: task token budget reached/)
-    assert.equal(r.usage.tokens, 200)
+    assert.match(String(r.detail), /usage guard paused/)
+    assert.equal(r.usage.tokens, 1000000)
     assert.equal(r.usage.calls, 1)
     assert.equal(fx.calls.scan.length, 1)
-    assert.equal(fx.followups.length, 0, 'no main-agent request after the scan already exhausted the task budget')
+    assert.equal(fx.followups.length, 0, 'no main-agent request after the scan tripped the spending guard')
     assert.equal(store.getS2State().autoBackoff.timer.failures, 1)
-    const budget = dynamicRequestBudget(32768, 32000, 1024)
+    const budget = dynamicRequestBudget(32768, 32000)
     assert.equal(budget.maxOutput, 6553)
-    assert.equal(budget.availableInput, 10446)
-    assert.equal(budget.promptChars, 12535)
+    assert.equal(budget.availableInput, 8194)
+    assert.equal(budget.promptChars, 9832)
     const maintenance = createMaintenanceApi({
       ctx: {}, store, config,
-      runner: { trigger: async () => ({ accepted: false, status: 'blocked', detail: 'daily token budget reached' }) },
+      runner: { trigger: async () => ({ accepted: false, status: 'blocked', detail: 'usage guard paused' }) },
     })
     const blocked = await maintenance.trigger({ scope: 'all' })
     assert.equal(blocked.accepted, false, 'a budget-blocked trigger is not an accepted job')

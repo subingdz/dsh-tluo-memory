@@ -47,5 +47,10 @@ export function createMaintenanceApi({ ctx, store, config, runner }) {
         autoBackoff: runner.autoBackoff ? runner.autoBackoff() : null,
       }
     },
+    /** owner 已核对异常花费，接受当前用量作为新的预期基线并恢复调用。 */
+    async acknowledgeUsage() {
+      if (!store?.ackUsageGuard) return null
+      return store.ackUsageGuard(Date.now())
+    },
   }
 }

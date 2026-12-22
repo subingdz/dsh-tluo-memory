@@ -28,15 +28,15 @@ import { runReinforce, reinforceSummaryLine } from '../reinforce.js'
 import { runAutoForget, forgetSummaryLine } from '../forget.js'
 import {
   beginTask,
-  budgetLimits,
   dynamicRequestBudget,
   initUsage,
-  localDayKey,
   meterUsage,
+  planModelUsage,
   readBudget,
-  recordModelUsage,
+  reliabilityPolicy,
   resolveContextWindow,
   sampleAgentUsage,
+  usageSummary,
 } from './budget.js'
 
 function warn(ctx, tag, err) {
@@ -48,10 +48,9 @@ function warn(ctx, tag, err) {
 }
 
 /**
- * 一个角色 = 一个常驻 agent + 一条自己的队列。
+ * 一个角色 = 一个串行槽位 + 一条自己的队列；每个任务创建一个一次性 agent。
  *
- * 三个角色之间可以并发（这正是用户要的"各干各的"）；同一个角色内部严格串行，
- * 因为一次任务里"读一批 → 判断 → 改"整段不能被第二次任务插进来。
+ * 同一个角色内部严格串行，因为一次任务里"读一批 → 判断 → 改"整段不能被第二次任务插进来。
  */
 class RoleSlot {
   constructor({ ctx, store, config, defineTool, role }) {
@@ -83,7 +82,7 @@ class RoleSlot {
     return this.singleton.depth
   }
 
-  /** 懒创建常驻 agent。会话带 `origin:"subagent"`，不出现在会话列表。 */
+  /** 为本次任务创建一次性 agent。会话带 `origin:"subagent"`，不出现在会话列表。 */
   async ensure() {
     const sessionId = makeTaskSessionId()
     this.sessionId = sessionId
@@ -91,7 +90,7 @@ class RoleSlot {
 
     const route = resolveRouteForTask(this.ctx, this.config, this.role.id)
     const window = await resolveContextWindow(this.ctx, route.provider, route.model)
-    const req = dynamicRequestBudget(window, this.config.s2AgentMaxOutputTokens, this.config.s2ContextSafetyTokens)
+    const req = dynamicRequestBudget(window, this.config.s2AgentMaxOutputTokens)
     this.requestBudget = { ...req, provider: route.provider, model: route.model }
 
     // 任务 agent 的思考档。
@@ -140,7 +139,7 @@ class RoleSlot {
     return handle
   }
 
-  /** 销毁常驻 agent（重建 / 出错 / 插件卸载都走这里），然后归档它的会话。 */
+  /** 销毁本次任务 agent（结束 / 出错 / 插件卸载都走这里），然后归档它的会话。 */
   async dispose() {
     const handle = this.handle
     const sessionId = this.sessionId
@@ -183,7 +182,6 @@ class RoleSlot {
     const runId = 'run-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8)
     const timeoutMs = Math.max(60000, Number(config.s2RunTimeoutMs) || 600000)
     const stallMs = Math.max(60000, Number(config.s2TaskStallMs) || 1200000)
-    const recreateEvery = Math.max(1, Number(config.s2RoleRecreateEvery) || 20)
 
     this.running = true
     this.state.cwd = task.cwd || ''
@@ -246,8 +244,8 @@ class RoleSlot {
     try {
       try {
       const pre = await readBudget(this.ctx, { store, config })
-      if (pre.exhausted) {
-        throw new Error(`daily token budget reached (${pre.limits.dailyTokens}); today used ${pre.tokens}`)
+      if (pre.guard?.paused) {
+        throw new Error(`usage guard paused: ${pre.guard.reason || 'owner confirmation required'}`)
       }
       const handle = await this.ensure()
       const agent = handle.agent
@@ -309,7 +307,7 @@ class RoleSlot {
           scanDiag.error = String(err?.message || err).slice(0, 200)
           warn(ctx, 'scan failed (task continues)', err)
         }
-        // 审查本身计入同一任务预算；超限后不得再发主代理请求。
+      // 审查用量计入账本；护栏暂停或超时后不得再发主代理请求。
         assertActive()
       }
 
@@ -333,8 +331,8 @@ class RoleSlot {
       }
 
       materialProgress = {}
-      // 单次请求上下文预算是动态的：读取本次实际路由模型的窗口，先扣掉输出与协议余量。
-      const reqBudget = this.requestBudget || dynamicRequestBudget(32768, config.s2AgentMaxOutputTokens, config.s2ContextSafetyTokens)
+      // 单次请求上下文预算是动态的：按本次实际路由模型的窗口分配输出、固定开销与输入材料。
+      const reqBudget = this.requestBudget || dynamicRequestBudget(32768, config.s2AgentMaxOutputTokens)
       const bare = buildTaskPrompt({ role, state: this.state, config, material: '' })
       const promptCharLimit = reqBudget.promptChars
       if (bare.length >= promptCharLimit - 600) {
@@ -362,6 +360,14 @@ class RoleSlot {
       startSeq = agent.session?.seq ?? 0
 
       assertActive()
+      await planModelUsage(ctx, meter, {
+        role: role.id,
+        kind: 'agent',
+        promptChars: prompt.length,
+        maxOutput: reqBudget.maxOutput,
+        calls: reliabilityPolicy().plannedAgentCalls,
+        now: Date.now(),
+      })
       agent.followup({ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: prompt }] })
       await waitIdle({ agent, startSeq, signal: ctl.signal, stallMs, onSample: sample })
 
@@ -383,6 +389,14 @@ class RoleSlot {
             ? '上一条回复被输出上限截断了，工作没做完。接着做：不要重复已经读过的记忆，直接处理剩下的，做完调用 memory_report 收尾。'
             : '你还没有调用 memory_report。本轮结束的唯一方式是调用一次 memory_report：即使什么都没改，也用一句话说明本轮无改动的原因。现在调用它，然后结束。'
         assertActive()
+        await planModelUsage(ctx, meter, {
+          role: role.id,
+          kind: 'agent-nudge',
+          promptChars: text.length,
+          maxOutput: reqBudget.maxOutput,
+          calls: 2,
+          now: Date.now(),
+        })
         agent.followup({ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] })
         // 补推的那一轮也得跑完才能判。实测一次 turn 要 100~300s，原来 120s 的
         // 窗口会让刚发出去的补推被判成"没回应"（2026-12-09 只记了"补推 1 次"，
@@ -454,7 +468,7 @@ class RoleSlot {
     this.taskCount++
     this.runs++
 
-    // 每 N 次任务重建一次：把常驻会话的历史清零，避免上下文无限变长。
+    // 记录本次窗口预算，并确保一次性会话已销毁（异常路径也会再次安全调用）。
     this.lastRequestBudget = this.requestBudget || null
     await this.dispose()
 
@@ -692,12 +706,18 @@ export function makeScheduler({ ctx, store, config, defineTool }) {
 
   async function dailyGate() {
     const b = await readBudget(ctx, { store, config })
-    if (b.exhausted) return { status: 'skipped', detail: `daily token budget reached (${b.limits.dailyTokens})` }
+    if (b.guard?.paused) {
+      return {
+        status: 'skipped',
+        detail: `usage guard paused: ${b.guard.reason || 'owner confirmation required'}`,
+        guard: true,
+      }
+    }
     return null
   }
 
   async function noteAutoResult(kind, r, now = Date.now()) {
-    if (!r || (r.status === 'skipped' && /duplicate/.test(String(r.detail || '')))) return r
+    if (!r || r.status === 'skipped' || r.status === 'disabled' || r.status === 'queued') return r
     if (typeof store.setS2State !== 'function' || typeof store.getS2State !== 'function') return r
     const state = store.getS2State()?.autoBackoff || {}
     const prev = state[kind] || { failures: 0, nextRetryAt: 0, circuitOpenUntil: 0, lastError: null, lastFailedAt: 0 }
@@ -710,7 +730,7 @@ export function makeScheduler({ ctx, store, config, defineTool }) {
     // 测试替身可能只返回 {status:'failed'} 而没有真实运行详情；真实 RoleSlot.run
     // 始终带 detail 或 usage。不要把这种桩结果写成生产退避状态。
     if (!r.detail && !r.usage) return r
-    const limits = budgetLimits(config)
+    const limits = reliabilityPolicy()
     const failures = (Number(prev.failures) || 0) + 1
     const exp = Math.min(24 * 3600 * 1000, limits.backoffBaseMs * Math.pow(2, Math.min(10, failures - 1)))
     const circuitOpenUntil = failures >= limits.circuitThreshold ? now + limits.circuitOpenMs : 0
@@ -981,15 +1001,7 @@ export function makeScheduler({ ctx, store, config, defineTool }) {
     snapshot,
     usageSnapshot() {
       try {
-        const st = store.getS2State()
-        const today = localDayKey()
-        const u = st.usage && st.usage.day === today ? st.usage : null
-        return {
-          day: today,
-          ...(u?.total || { calls: 0, tokens: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 }),
-          byRole: u?.byRole || {},
-          limits: budgetLimits(config),
-        }
+        return usageSummary(store.getS2State(), config)
       } catch {
         return null
       }

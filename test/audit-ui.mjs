@@ -590,6 +590,26 @@ await ta('client.js：ProposalsTab 已决定记录展示存储正文 + 删除记
   assert.doesNotMatch(CLIENT_SOURCE, /目前 88 条 judged 主要来自测试与整理自查/, '移除写死的开发期计数声明')
 })
 
+await ta('usage.ack 桥接与面板：暂停告警可确认恢复；无活动护栏时拒绝；客户端经 RPC 确认', async () => {
+  let clock = 0
+  const fakeStore = {
+    async ackUsageGuard(now) {
+      clock = now
+      return { paused: false, acknowledgedAt: now }
+    },
+  }
+  const bridge = createUiBridge({ store: fakeStore, config: configSnapshot({}) })
+  const result = await bridge.handlers['usage.ack']()
+  assert.equal(clock, result.acknowledgedAt)
+  assert.equal(result.guard.paused, false)
+  const idleStore = { async ackUsageGuard() { return null } }
+  const idleBridge = createUiBridge({ store: idleStore, config: configSnapshot({}) })
+  await assert.rejects(() => idleBridge.handlers['usage.ack'](), /usage guard is not active/)
+  assert.match(CLIENT_SOURCE, /rpc\('usage\.ack'\)/)
+  assert.match(CLIENT_SOURCE, /记忆模型调用已暂停，等你确认花费/)
+  assert.match(CLIENT_SOURCE, /已核对，恢复调用/)
+})
+
 // ===========================================================================
 console.log(failures.length ? `\nAUDIT UI TESTS FAILED (${failures.length} failed, ${pass} passed)` : `\nAUDIT UI TESTS OK — ${pass} groups passed.`)
 if (failures.length) process.exitCode = 1

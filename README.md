@@ -72,9 +72,9 @@ This project authorizes [DSH Plugin](https://dsh-plugin.org/) to list this repos
 - 设置面板有三个入口：左侧栏「长期记忆」（`uiSidebarEntry`，默认开）、DSH 设置页「长期记忆」（`uiSettingsEntry`，默认关）、插件详情页行配置入口（始终保留的兜底）。入口状态由宿主桥 `ui.entryState` 提供，客户端约每 4 秒同步一次；页面隐藏时暂停轮询，桥失败时保留上次状态。
 - 保存配置由宿主校验并重启本插件；浏览器侧入口显隐会自动同步，无需刷新。如果手动修改了 `client.js`，需要确认客户端热重载/刷新；Host 侧 schema 变化必须重启 DSH 才完全生效。
 
-### 配置模型路由（58 键 / 8 组）
+### 配置模型路由（57 键 / 8 组）
 
-- 配置元数据在 `src/config-meta.js`，实际 schema 在 `src/config.js`。当前共 58 个键、8 个分组，其中 54 个在面板可见、4 个是模型 Model 隐藏键（由同一选择器成对写入）。分组计数：`general` 3、`models` 8、`s1` 9、`s2-trigger` 9、`s2-agent` 13、`recall` 8、`governance` 6、`ui` 2。
+- 配置元数据在 `src/config-meta.js`，实际 schema 在 `src/config.js`。当前共 57 个键、8 个分组，其中 53 个在面板可见、4 个是模型 Model 隐藏键（由同一选择器成对写入）。分组计数：`general` 3、`models` 8、`s1` 9、`s2-trigger` 9、`s2-agent` 12、`recall` 8、`governance` 6、`ui` 2。
 - 面板的「模型路由（DSH 模型目录）」组有 4 个选择器：1 个全局兜底（`llmProvider`/`llmModel`）加 3 个常驻整理角色。每个位置存为扁平的两个字符串键 `<prefix>Provider` / `<prefix>Model`，所以配置可手工编辑，也保持宿主 schema 兼容。S1 与辅助子步骤不单独暴露配置，而是通过 `MODEL_ROUTE_ALIASES` 跟随所属角色，避免用户要为十来个调用点逐一选模型。
 
 | 配置位置 | Provider / Model 键 | 覆盖的辅助调用 |
@@ -97,8 +97,8 @@ This project authorizes [DSH Plugin](https://dsh-plugin.org/) to list this repos
 | 总开关与模式 | 3 | `enabled`（面板只读，需从插件管理关闭）、`mode`（eco/default/enhance）、`preferLowestReasoning`（辅助调用压到最低推理档） |
 | 模型路由 | 4 | 上述 4 个选择器（另有 4 个隐藏 Model 键） |
 | S1 | 9 | 提取、审核、复核的开关与调用预算 |
-| S2 自动触发 | 12 | `s2Enabled`、`s2AutoTriggers`、idle/backlog/timer 节奏，以及失败退避/熔断与阈值；自动触发默认关 |
-| S2 常驻角色与预算 | 17 | idle/backlog/timer 角色的输出、超时、材料、批次上限，单任务/每日累计 token 与调用上限、上下文安全余量 |
+| S2 自动触发 | 9 | `s2Enabled`、`s2AutoTriggers`、idle/backlog/timer 节奏；自动触发默认关 |
+| S2 常驻角色与预算 | 13 | idle/backlog/timer 角色的输出、超时、材料、批次上限 |
 | 召回与常驻层预算 | 8 | A 常驻块、B 任务线索引的预算、条数与重发间隔，以及 idle 提名条目的数量与停留回合 |
 | 维护、反馈与遗忘 | 6 | 打分写入限额、迁移撤销、反馈保留期、每日自动遗忘巡检（纯程序） |
 | 面板入口 | 2 | `uiSidebarEntry`、`uiSettingsEntry` |
@@ -107,20 +107,21 @@ This project authorizes [DSH Plugin](https://dsh-plugin.org/) to list this repos
 
 ### 架构速览
 
-- **S1 会话侧**：挂载 DSH 的 `agent/pre-step` 与 `agent/turn-stopping` 钩子。turn-stopping 抽取候选材料并保存会话指针与摘要；pre-step 用下一轮用户消息复核、升级或举旗。辅助调用不阻断主对话，也不向会话日志写入事件。S1 的 `detect`/`audit`/`verify`、S2 的 `scan`/`tidy` 旁挂调用使用 `ctx.llm.stream`，它们的 `onUsage` 现在写入插件的每日用量账本；任务内调用同时计入该任务的预算。
+- **S1 会话侧**：挂载 DSH 的 `agent/pre-step` 与 `agent/turn-stopping` 钩子。turn-stopping 抽取候选材料并保存会话指针与摘要；pre-step 用下一轮用户消息复核、升级或举旗。辅助调用不阻断主对话，也不向会话日志写入事件。S1 的 `detect`/`audit`/`verify`、S2 的 `scan`/`tidy` 旁挂调用使用 `ctx.llm.stream`，请求前登记事前预期，收到 usage 后记入插件当日/当月用量账本。
 - **召回**：A 常驻层（owner 置顶文本 + 高价值记忆）、B 任务线层（会话索引与热条目）、C 按需层（`memory_search`/`memory_get`/`memory_use`）。使用事实 `exposed`/`read`/`picked`/`judged` 进入反馈与强化。
-- **S2 整理侧**：`src/s2/` 下是角色、队列、调度器、扫描、合并、整理与任务会话。单例、串行，优先级 `idle > backlog > timer`；触发方式 `idle`/`backlog`/`timer`/`manual`。每个角色一个槽位，但**每个任务新建独立 agent/会话**（`tluo-memory-task-v1-*`），结束即销毁并归档，不复用上一任务的历史。主代理每一步的 usage 以及 `scan`/`tidy` 的 usage 都计入任务与当日账本。
+- **S2 整理侧**：`src/s2/` 下是角色、队列、调度器、扫描、合并、整理与任务会话。单例、串行，优先级 `idle > backlog > timer`；触发方式 `idle`/`backlog`/`timer`/`manual`。每个角色一个槽位，但**每个任务新建独立 agent/会话**（`tluo-memory-task-v1-*`），结束即销毁并归档，不复用上一任务的历史。主代理每一步的 usage 以及 `scan`/`tidy` 的 usage 都计入运行明细与当日/当月账本。
 - **工具**：对话 agent 可用的 `memory_write`、`memory_search`、`memory_get`、`memory_use` 等；S2 角色共用 15 个整理工具（`memory_search`、`memory_get`、`memory_source`、`memory_save`、`memory_update`、`memory_merge`、`memory_split`、`memory_question`、`memory_forget`、`memory_confirm`、`memory_dismiss`、`memory_close_candidate`、`memory_report`、`memory_b_plan`、`memory_feedback`），运行时按角色白名单限制（集成测试捕获的 idle 角色可用工具为 13 个）。设置面板通过宿主桥 `/api/tluo-memory/rpc` 调用 `dashboard`、`config.save`、`models.list`、`ui.entryState`、`runs.list` 等白名单动作。
 - **反馈、强化与遗忘**：反馈记录曝光/读取/采用与 idle 判定；按反馈调整 salience，低质量自动举旗；到期自动遗忘由独立每日巡检执行（`s2ForgetSweepEnabled`，默认开，纯程序不调用模型），只清理满足条件的非人工派生记忆，墓碑不含正文、摘要、关键词。
 - **人工保护**：`origin='owner'` 的原文、摘要、关键词与归属不可被 agent 改写、合并、归档或删除；人工与系统的合并必须由 owner 在面板批准。
-- **Token 消耗护栏**：S2 代理请求前按当前路由模型的 `contextWindow` 动态计算输入/输出预算（系统提示/常驻记忆/工具定义预留最多 45%，输出最多占窗口 20%，另留安全余量）；缺少模型窗口元数据时按 32768 保守回退。辅助 JSON 调用有输出上限，已知窗口时不超过窗口 25%。单任务累计预算默认 500000 token、24 次模型调用（含该任务的 scan/tidy），全部旁挂与 S2 调用共享的每日账本默认 10000000 token（按本机自然日）。自动 idle/backlog/timer 失败后指数退避（默认首等 5 分钟，连续 3 次打开 6 小时熔断），失败不推进扫描水位；手动入口不退回退避但同样受每日硬上限约束。用量账本是插件侧本地口径，provider 账单为准。
+- **按窗口的请求预算**：每次模型调用，插件都按该次路由的模型 `contextWindow` 计算能装多少内容，不假设窗口固定为 32K。S2 请求预留最多 45% 给系统提示/常驻材料/工具定义、协议与封装余量约 10%、输出最多 20%，余下留给任务提示；实现上用字符数保守估算，是留有余量的边界，不是精确 tokenizer。S2 输出不得超过窗口 20%；其他辅助 JSON 调用的输出也按窗口 20% 封顶（显式配置只会更低）。缺少模型窗口元数据时按 32768 保守回退；S2 每任务仍新建一次会话，不沿用历史上下文。
+- **按预期对照的累计花费护栏**：不设固定单任务、每日或每月 token 额度，也不新增配置项。每次发请求前，插件按本次提示规模、输出上限与预计调用轮数登记“事前预期”；收到真实 usage 后累计到本地自然日与自然月两本账。实际花费超过事前预期约 3 倍且超出额至少 10 万 tokens 时，自动暂停记忆模型调用，不再继续发自动、手动或旁挂请求（不会中断正在生成的主对话）；面板顶部持续告警，用户核对模型账单并点「已核对，恢复调用」后，以当前用量重新建立预期基线再恢复。跨日/跨月时实际计数换新周期、预期清零重算；重启不丢暂停状态。自动 idle/backlog/timer 连续失败时内部按 5 分钟起、最多 6 小时退避，连续 3 次打开 6 小时熔断，失败不推进扫描水位；手动入口不被自动退避拦住，但同样遵守花费暂停。模型服务商账单与上游配额为准，插件账本只是收到 usage 后的本地记账。
 
 ### 数据与隐私
 
 - 存储使用 DSH 本地 storage domain `tluo_memory`，当前 schema version 8，共 13 张表：`memories`、`candidates`、`progress`、`findings`、`runs`、`s2state`、`bplans`、`pins`、`feedback`、`feedbackstats`、`reinforce`、`forgetlog`、`mergeproposals`。不另起数据库或外部服务。
 - 插件只读取会话日志，不向会话日志追加事件；记忆与会话分离。会话日志解析依赖 DSH 的会话格式，升级 DSH 后需回归。
 - 自动触发默认关闭，避免空闲时产生模型调用；手动 S2 与自动整理会真实调用模型，面板在保存高风险/产生费用的配置前会要求确认。每日遗忘巡检是纯程序，不调用 LLM，与 S2 开关独立。
-- `s2state.usage` 按本地自然日保存累计用量（含缓存读）；`runs.usage` 保存单次运行的主代理与辅助调用用量。达到每日上限后，旁挂调用与 S2（含手动）停止再发请求。当前轮询清理/自动遗忘仍是纯程序，不会调用模型。
+- `s2state.usage` 分别保存本日/本月实际累计用量（优先上游 totalTokens，缺失时含缓存读写）及事前预期，`s2state.usageGuard` 保存暂停原因与确认时间；`runs.usage` 保存单次运行的主代理与辅助调用用量。检测到异常或护栏处于暂停状态后，旁挂调用与 S2（含手动）停止再发请求，直到在面板确认恢复。当前轮询清理/自动遗忘仍是纯程序，不会调用模型。
 - 模型调用只把插件构造的材料（会话片段、记忆/候选摘要等）发给所选模型通道，具体数据流向由 DSH provider 决定；本插件不自行联网。
 
 ### 开发与测试
@@ -129,19 +130,19 @@ This project authorizes [DSH Plugin](https://dsh-plugin.org/) to list this repos
 node test/unit.mjs       # 纯逻辑单测（当前 115 项断言）
 node test/ui-client.mjs  # 面板客户端交互测试（7 组，无需浏览器）
 node test/audit-core.mjs     # 审计回归：确认原子性、合并锁内派生、遗忘持久意图与恢复、反馈凭据（31 项断言）
-node test/audit-lifecycle.mjs # 审计回归：扫描/归档/超时/游标/独立预算、token 护栏（45 项断言）
-node test/audit-ui.mjs       # 审计回归：常驻标签、预算 0、整理运行状态、申请单（14 组）
+node test/audit-lifecycle.mjs # 审计回归：扫描/归档/超时/游标/独立预算、用量护栏（45 项断言）
+node test/audit-ui.mjs       # 审计回归：常驻标签、预算 0、整理运行状态、申请单与暂停确认（15 组）
 node test/e2e.mjs        # S1 离线端到端冒烟（需 Node >= 24 的 zstd；Node 22 可用下方 Electron 运行时执行）
 ```
 
 - Electron 插件冒烟与 S2 集成测试需要本机已安装 DSH，并使用其 Electron 运行时（`ELECTRON_RUN_AS_NODE=1`，Node.js >= 24）。命令形态：`ELECTRON_RUN_AS_NODE=1 "<DSH 可执行文件>" --import ./test/asar-loader.mjs test/plugin-smoke.mjs`（`test/s2-run.mjs` 同理）。`test/asar-loader.mjs` 中的 asar 根路径是安装位置相关的，其他机器运行前需按本机 DSH 安装位置调整。
 - 在 Windows 上直接用 `& "<DSH 可执行文件>" ...` 可能因 GUI 子系统没有捕获到输出；用 `Start-Process -Wait -RedirectStandardOutput/-RedirectStandardError` 并设置环境变量 `ELECTRON_RUN_AS_NODE=1` 可拿到退出码和输出。测试脚本内的 `test abort`/`s2 agent never called memory_report` 警告是集成测试刻意覆盖的中止/无报告路径，最终看 `S2 RUN OK` 与退出码 0。
-- 当前改动验证记录（2026-12-23）：unit 115 断言、ui-client 7 组、audit-core 31 项、audit-lifecycle 45 项、audit-ui 14 组全部通过；在 DSH 的 Electron 运行时（Node 24.22.3，带 zstd）下 `e2e` `SMOKE OK`、`PLUGIN SMOKE OK`、`S2 RUN OK`（退出码均为 0）。本机 PATH 默认 Node 22.13.1 不带 zstd，直接运行 `node test/e2e.mjs` 会因读不了会话日志而报 `no suitable session found`，不是业务失败。`test/probe-meta.mjs` 是维护者本地探测脚本，不纳入提交与发布包。
+- 当前改动验证记录（2026-12-23）：unit 115 断言、ui-client 7 组、audit-core 31 项、audit-lifecycle 45 项、audit-ui 15 组全部通过；在 DSH 的 Electron 运行时（Node 24.22.3，带 zstd）下 `e2e` `SMOKE OK`、`PLUGIN SMOKE OK`、`S2 RUN OK`（退出码均为 0）。本机 PATH 默认 Node 22.13.1 不带 zstd，直接运行 `node test/e2e.mjs` 会因读不了会话日志而报 `no suitable session found`，不是业务失败。`test/probe-meta.mjs` 是维护者本地探测脚本，不纳入提交与发布包。
 - 目录：`src/` 宿主实现（config、config-meta、llm、hooks、store、ui-bridge、s2/、recall/、tools/ 等）；`client.js` 浏览器面板与样式；`cordis.patch.yml` 插件包声明；`test/` 测试。无构建产物，修改后直接跑测试。
 
 ### 维护者注意事项
 
-- 改配置键时同步 `src/config.js`（schema/默认值）与 `src/config-meta.js`（面板元数据/分组），并更新单测中的键数、可见项与默认值对齐断言；再检查 README 的 65 键（61 个可见控件 + 4 个隐藏 Model 键）/8 组说明。
+- 改配置键时同步 `src/config.js`（schema/默认值）与 `src/config-meta.js`（面板元数据/分组），并更新单测中的键数、可见项与默认值对齐断言；再检查 README 的 57 键（53 个可见控件 + 4 个隐藏 Model 键）/8 组说明。
 - 改模型路由时同时检查 `src/llm.js` 的槽位表与 `MODEL_ROUTE_ALIASES`、`src/hooks.js` 的 S1 路由、`src/s2/{scan,merge,tidy,scheduler}.js` 的 S2 路由以及 `test/ui-client.mjs` 的模型选择交互测试。不要让全局路由意外影响主对话模型。
 - 入口开关、滚动样式、配置元数据都有 ui-client 回归断言；面板改动需保持 `client.js` 无构建、可直接被 `__ModuleLoader__` 加载。
 - 发布前请确认 git 工作区干净、未跟踪的本地探测脚本不被误提交，并核对 LICENSE 与 package.json 的 MIT 声明。
