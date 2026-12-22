@@ -109,6 +109,21 @@ export const Config = Schema.object({
    */
   s2RunTimeoutMs: Schema.number().default(45 * 60 * 1000),
   /**
+   * 固定累计预算（与按模型窗口动态计算的“单次请求上下文预算”不同）：
+   * 单次 S2 任务累计最多消耗多少 token / 调用模型多少次；跨子代理与 scan/tidy
+   * 全部计入。达到上限会中止本任务，不推进调度水位。
+   */
+  s2TaskTokenBudget: Schema.number().default(500000),
+  s2TaskMaxCalls: Schema.number().default(24),
+  /** 插件今日全部模型调用（主对话旁挂 + S2 全部角色/辅助调用）的累计 token 安全阀。 */
+  s2DailyTokenBudget: Schema.number().default(10000000),
+  /** 自动触发失败后的退避：首次等待、连续失败达到阈值后熔断及其开启时长。 */
+  s2AutoBackoffBaseMs: Schema.number().default(5 * 60 * 1000),
+  s2AutoCircuitThreshold: Schema.number().default(3),
+  s2AutoCircuitOpenMs: Schema.number().default(6 * 60 * 60 * 1000),
+  /** 每次请求动态扣掉的安全余量（token），用于系统提示与协议开销。 */
+  s2ContextSafetyTokens: Schema.number().default(1024),
+  /**
    * 存量审查每批发多少条记忆。
    *
    * 教训（2026-12-09 首次真机全库审查）：默认 40 条时 5 批全部失败，原因不是路由

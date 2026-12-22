@@ -33,11 +33,19 @@ export function createMaintenanceApi({ ctx, store, config, runner }) {
         priority: source === 'auto' ? 'auto' : 'owner',
       })
       const status = result?.status || 'queued'
-      return { accepted: status !== 'skipped', status, detail: result?.detail || '' }
+      const accepted = typeof result?.accepted === 'boolean'
+        ? result.accepted === true && status !== 'skipped' && status !== 'blocked'
+        : status !== 'skipped' && status !== 'blocked'
+      return { accepted, status, detail: result?.detail || '' }
     },
     /** 只读快照：设置面板与 `memory_s2_status` 共用（不调模型、不写库）。 */
     snapshot() {
-      return { running: runner.snapshot(), lastRun: runner.lastRun || null }
+      return {
+        running: runner.snapshot(),
+        lastRun: runner.lastRun || null,
+        usage: runner.usageSnapshot ? runner.usageSnapshot() : null,
+        autoBackoff: runner.autoBackoff ? runner.autoBackoff() : null,
+      }
     },
   }
 }

@@ -1,3 +1,5 @@
+import { readBudget } from './s2/budget.js'
+
 /**
  * 辅助 LLM 调用。全部走 ctx.llm.stream() 旁挂调用，不进任何 agent 的对话。
  * 三条硬规矩（见 ARCHITECTURE 8.3.5）：
@@ -171,7 +173,17 @@ export async function completeJson(deps) {
   }, limit)
   let out = ''
   let usage
+  let usageReported = false
   let finishKind
+  const reportUsage = async () => {
+    if (usageReported || !usage || typeof onUsage !== 'function') return
+    usageReported = true
+    try {
+      await onUsage(usage)
+    } catch {
+      /* usage callbacks never break the call */
+    }
+  }
   let iterator = null
   let rejectAborted
   // 有些适配器/测试流不会立刻响应 request.signal；同一个中止信号同时打断
@@ -192,14 +204,32 @@ export async function completeJson(deps) {
       /* ignore */
     }
   }
+  let effectiveMaxTokens = maxTokens
+  if (Number.isFinite(maxTokens) && maxTokens > 0) {
+    try {
+      const info = await ctx.llm.resolveModelInfo?.(provider, model, outerSignal)
+      const w = Number(info?.context?.contextWindow ?? info?.contextWindow)
+      if (Number.isFinite(w) && w > 0) {
+        effectiveMaxTokens = Math.max(256, Math.min(maxTokens, Math.floor(w * 0.25)))
+      }
+    } catch {
+      /* metadata unavailable: keep caller's explicitly chosen cap */
+    }
+  }
   try {
     if (ac.signal.aborted) throw abortError()
+    const budget = await readBudget(ctx)
+    if (budget.exhausted) {
+      const err = new Error(`daily memory model token budget reached (${budget.limits.dailyTokens})`)
+      err.code = 'TLUO_BUDGET_DAILY'
+      throw err
+    }
     const request = {
       provider,
       model,
       messages: [{ role: 'user', content: [{ type: 'text', text: user }] }],
       ...(system ? { system } : {}),
-      ...(typeof maxTokens === 'number' ? { maxTokens } : {}),
+      ...(typeof effectiveMaxTokens === 'number' ? { maxTokens: effectiveMaxTokens } : {}),
       ...(typeof reasoningEffort === 'string' && reasoningEffort ? { reasoningEffort } : {}),
       ...(sessionId ? { sessionId } : {}),
       purpose: 'tluo-memory',
@@ -233,6 +263,8 @@ export async function completeJson(deps) {
     }
   } catch (err) {
     stopStream()
+    // 上游可能先发 usage 再报错/中止；失败请求同样消耗了配额，也要记账。
+    await reportUsage()
     if (ac.signal.aborted) throw abortError()
     throw err
   } finally {
@@ -241,13 +273,7 @@ export async function completeJson(deps) {
     if (onAcAbort) ac.signal.removeEventListener('abort', onAcAbort)
   }
   if (ac.signal.aborted) throw abortError()
-  if (typeof onUsage === 'function' && usage) {
-    try {
-      onUsage(usage)
-    } catch {
-      /* usage callbacks never break the call */
-    }
-  }
+  await reportUsage()
   if (ac.signal.aborted) throw abortError()
   try {
     return parseJsonLoose(out)

@@ -11,6 +11,7 @@ import { DETECT_SYSTEM, buildDetectUser, normalizeDetect } from './detect.js'
 import { AUDIT_SYSTEM, buildAuditUser, normalizeAudit } from './audit.js'
 import { VERIFY_SYSTEM, buildVerifyUserFromCandidates, buildVerifyUserFromMaterial, normalizeVerify } from './verify.js'
 import { LIMITS } from './schema.js'
+import { recordModelUsage } from './s2/budget.js'
 
 function warn(ctx, tag, err) {
   try {
@@ -54,6 +55,7 @@ function makeAux(ctx, config, slot) {
       maxTokens,
       timeoutMs,
       reasoningEffort,
+      onUsage: (usage) => recordModelUsage(ctx, null, { role: 'idle', kind: slot || 's1', usage }),
     })
     return { obj, route }
   }

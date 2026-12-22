@@ -88,13 +88,18 @@ function loadPromptSafe(name) {
  * 为什么不用 `agent.whenIdle()`：它只等"当前这轮活动"，本来就空闲时立刻返回，
  * 不构成"我们刚投的任务跑完了"的判据；而且它不接受 signal，超时中断后不会 reject。
  */
-export async function waitIdle({ agent, startSeq, signal, stallMs }) {
+export async function waitIdle({ agent, startSeq, signal, stallMs, onSample }) {
   let sawActivity = false
   let stable = 0
   let lastSeq = startSeq
   let lastChangeAt = Date.now()
 
   for (;;) {
+    // Sample usage before checking abort: a task can cross its token/call cap
+    // between two tool steps, in which case onSample aborts the signal.
+    if (typeof onSample === 'function') {
+      try { await onSample() } catch { /* metering must not break waiting */ }
+    }
     if (signal?.aborted) throw signal.reason || new Error('aborted')
     const seq = agent.session?.seq ?? 0
     if (seq > startSeq) sawActivity = true

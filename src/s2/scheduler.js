@@ -8,7 +8,7 @@ function revisionMap(list) {
   for (const s of list || []) if (s && s.sessionId && s.revision) out[s.sessionId] = String(s.revision)
   return out
 }
-import { buildMaterial } from './material.js'
+import { buildMaterial, numberSetting } from './material.js'
 import {
   archiveTaskSession,
   classifyRunEnd,
@@ -26,6 +26,18 @@ import { needsTidy, runTidy, tidyLimit } from './tidy.js'
 import { archiveClosedWorkspaceMemories } from './archive.js'
 import { runReinforce, reinforceSummaryLine } from '../reinforce.js'
 import { runAutoForget, forgetSummaryLine } from '../forget.js'
+import {
+  beginTask,
+  budgetLimits,
+  dynamicRequestBudget,
+  initUsage,
+  localDayKey,
+  meterUsage,
+  readBudget,
+  recordModelUsage,
+  resolveContextWindow,
+  sampleAgentUsage,
+} from './budget.js'
 
 function warn(ctx, tag, err) {
   try {
@@ -73,12 +85,14 @@ class RoleSlot {
 
   /** 懒创建常驻 agent。会话带 `origin:"subagent"`，不出现在会话列表。 */
   async ensure() {
-    if (this.handle) return this.handle
     const sessionId = makeTaskSessionId()
     this.sessionId = sessionId
     this.state.taskSessionId = sessionId
 
     const route = resolveRouteForTask(this.ctx, this.config, this.role.id)
+    const window = await resolveContextWindow(this.ctx, route.provider, route.model)
+    const req = dynamicRequestBudget(window, this.config.s2AgentMaxOutputTokens, this.config.s2ContextSafetyTokens)
+    this.requestBudget = { ...req, provider: route.provider, model: route.model }
 
     // 任务 agent 的思考档。
     //
@@ -103,7 +117,7 @@ class RoleSlot {
         ...(route.provider ? { provider: route.provider } : {}),
         ...(route.model ? { model: route.model } : {}),
         ...(reasoningEffort ? { reasoningEffort } : {}),
-        maxTokens: this.config.s2AgentMaxOutputTokens,
+        maxTokens: req.maxOutput,
       },
       setup: makeSetup({
         ctx: this.ctx,
@@ -219,9 +233,22 @@ class RoleSlot {
       if (task.signal.aborted) onOuterAbort()
       else task.signal.addEventListener('abort', onOuterAbort, { once: true })
     }
+    const meter = beginTask(this.ctx, { role: role.id, controller: ctl })
+    let startSeq = 0
+    const usageState = { seen: new Set() }
+    const sample = () => sampleAgentUsage(this.ctx, meter, this.handle?.agent?.session, startSeq, usageState)
+    const assertActive = () => {
+      if (!ctl.signal.aborted) return
+      const reason = ctl.signal.reason
+      throw reason instanceof Error ? reason : new Error('s2 task aborted')
+    }
 
     try {
       try {
+      const pre = await readBudget(this.ctx, { store, config })
+      if (pre.exhausted) {
+        throw new Error(`daily token budget reached (${pre.limits.dailyTokens}); today used ${pre.tokens}`)
+      }
       const handle = await this.ensure()
       const agent = handle.agent
 
@@ -258,6 +285,7 @@ class RoleSlot {
             signal: ctl.signal,
             stats: scanDiag,
             cursor: auditCursor,
+            meter,
           })
           // 增量审查游标：审完（含失败批次）的进度持久化到 s2state；中止/超时发生时
           // runScan 返回的 nextCursor 停在上一个已尝试完的批次，绝不越过未审部分。
@@ -281,6 +309,8 @@ class RoleSlot {
           scanDiag.error = String(err?.message || err).slice(0, 200)
           warn(ctx, 'scan failed (task continues)', err)
         }
+        // 审查本身计入同一任务预算；超限后不得再发主代理请求。
+        assertActive()
       }
 
       // 工作区关闭 → 存档它的记忆（ARCHITECTURE 12.2.2）。放在建材料之前：
@@ -303,12 +333,37 @@ class RoleSlot {
       }
 
       materialProgress = {}
-      const material = await buildMaterial({ ctx, store, config, role, task, progress: materialProgress })
+      // 单次请求上下文预算是动态的：读取本次实际路由模型的窗口，先扣掉输出与协议余量。
+      const reqBudget = this.requestBudget || dynamicRequestBudget(32768, config.s2AgentMaxOutputTokens, config.s2ContextSafetyTokens)
+      const bare = buildTaskPrompt({ role, state: this.state, config, material: '' })
+      const promptCharLimit = reqBudget.promptChars
+      if (bare.length >= promptCharLimit - 600) {
+        throw new Error(`task prompt exceeds dynamic context budget (${bare.length}/${promptCharLimit} chars)`)
+      }
+      const configuredTotal = Math.max(4000, numberSetting(config.s2MaterialMaxChars, 90000))
+      const configuredPerSession = Math.max(2000, numberSetting(config.s2MaterialPerSessionChars, 20000))
+      const materialChars = Math.min(Math.max(600, promptCharLimit - bare.length), configuredTotal)
+      const material = await buildMaterial({
+        ctx,
+        store,
+        config,
+        role,
+        task,
+        progress: materialProgress,
+        limits: {
+          totalChars: materialChars,
+          perSessionChars: Math.min(materialChars, configuredPerSession),
+        },
+      })
       const prompt = buildTaskPrompt({ role, state: this.state, config, material })
-      const startSeq = agent.session?.seq ?? 0
+      if (prompt.length > promptCharLimit) {
+        throw new Error(`built prompt exceeds dynamic context budget (${prompt.length}/${promptCharLimit} chars)`)
+      }
+      startSeq = agent.session?.seq ?? 0
 
+      assertActive()
       agent.followup({ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: prompt }] })
-      await waitIdle({ agent, startSeq, signal: ctl.signal, stallMs })
+      await waitIdle({ agent, startSeq, signal: ctl.signal, stallMs, onSample: sample })
 
       // 收尾补推。
       //
@@ -327,12 +382,14 @@ class RoleSlot {
           lastKind === 'max-tokens'
             ? '上一条回复被输出上限截断了，工作没做完。接着做：不要重复已经读过的记忆，直接处理剩下的，做完调用 memory_report 收尾。'
             : '你还没有调用 memory_report。本轮结束的唯一方式是调用一次 memory_report：即使什么都没改，也用一句话说明本轮无改动的原因。现在调用它，然后结束。'
+        assertActive()
         agent.followup({ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] })
         // 补推的那一轮也得跑完才能判。实测一次 turn 要 100~300s，原来 120s 的
         // 窗口会让刚发出去的补推被判成"没回应"（2026-12-09 只记了"补推 1 次"，
         // 其实后面两轮都在跑）。上限取 stallMs，另封顶 10 分钟。
         const deadline = Date.now() + Math.min(600_000, Math.max(60_000, stallMs))
         while (Date.now() < deadline && !this.state.reported && !ctl.signal.aborted) {
+          await sample()
           const e = lastTurnEnd(agent.session, nudgeStart)
           if (e && agent.status === 'idle') break
           await new Promise((r) => setTimeout(r, 500))
@@ -358,6 +415,11 @@ class RoleSlot {
             ? `agent 输出撞上 maxTokens 被截断，补推 ${nudges} 次仍未调用 memory_report`
             : 'agent finished without calling memory_report'
       }
+      await sample()
+      if (meter.exceeded) {
+        status = 'failed'
+        detail = 'budget guard: ' + meter.exceeded
+      }
     } catch (err) {
       const aborted = ctl.signal.aborted
       const stalled = !!err?.stalled
@@ -371,6 +433,12 @@ class RoleSlot {
       else if (aborted) detail = `task timeout after ${Math.round((Date.now() - startedAt) / 1000)}s`
       else detail = String(err?.message || err)
       this.lastError = detail
+      await sample().catch(() => {})
+      if (meter.exceeded) {
+        status = 'failed'
+        detail = 'budget guard: ' + meter.exceeded
+        this.lastError = detail
+      }
       // 卡死兜底：取消当前 turn 并丢弃这个 agent，下一次任务重建。
       try {
         this.handle?.agent?.cancel?.(new Error('s2 task stopped'))
@@ -387,19 +455,18 @@ class RoleSlot {
     this.runs++
 
     // 每 N 次任务重建一次：把常驻会话的历史清零，避免上下文无限变长。
-    if (this.handle && this.taskCount >= recreateEvery) {
-      await this.dispose()
-      this.taskCount = 0
-    }
+    this.lastRequestBudget = this.requestBudget || null
+    await this.dispose()
 
     const report = {
       runId,
       role: role.id,
       status,
-      detail: this.state.report?.summary || detail || '（无报告）',
+      detail: meter.exceeded ? detail : (this.state.report?.summary || detail || '（无报告）'),
       changes: this.state.changes,
       findings: this.state.findings.length,
       scan: scanDiag,
+      usage: meterUsage(meter),
       startedAt,
       endedAt: Date.now(),
       taskCount: this.taskCount,
@@ -440,7 +507,7 @@ class RoleSlot {
           } else {
             let r
             try {
-              r = await runTidy({ ctx, store, config, memories: targets, signal: ctl.signal })
+              r = await runTidy({ ctx, store, config, memories: targets, signal: ctl.signal, meter })
             } catch (err) {
               warn(ctx, 'tidy failed', err)
               r = { applied: 0, skipped: timedOut ? 'timeout' : ctl.signal.aborted ? 'aborted' : 'error' }
@@ -498,6 +565,7 @@ class RoleSlot {
         findings: report.findings,
         changes: report.changes,
         scan: scanDiag,
+        usage: report.usage || meterUsage(meter),
         side: report.side || null,
         endedAt: report.endedAt,
       })
@@ -588,6 +656,7 @@ class RoleSlot {
  * 触发端只负责"这件事该谁做、范围是什么"，材料与并发都在这里收口。
  */
 export function makeScheduler({ ctx, store, config, defineTool }) {
+  initUsage(ctx, { store, config })
   const slots = new Map()
   for (const role of ROLES) slots.set(role.id, new RoleSlot({ ctx, store, config, defineTool, role }))
 
@@ -599,14 +668,75 @@ export function makeScheduler({ ctx, store, config, defineTool }) {
     return s
   }
 
+  /** 自动触发专用的失败退避/熔断；手动入口不读取它。 */
+  async function autoGate(kind, now = Date.now()) {
+    let backoff = {}
+    try {
+      backoff = store.getS2State()?.autoBackoff || {}
+    } catch {
+      backoff = {}
+    }
+    const b = backoff[kind]
+    if (b && Number(b.nextRetryAt) > now) {
+      const mins = Math.ceil((Number(b.nextRetryAt) - now) / 60000)
+      const circuit = Number(b.circuitOpenUntil) > now
+      return {
+        status: 'skipped',
+        detail: `${kind} auto ${circuit ? 'circuit open' : 'backoff'}: retry in ${mins}m (${b.lastError || 'recent failure'})`,
+        nextRetryAt: b.nextRetryAt,
+        circuitOpenUntil: b.circuitOpenUntil || 0,
+      }
+    }
+    return null
+  }
+
+  async function dailyGate() {
+    const b = await readBudget(ctx, { store, config })
+    if (b.exhausted) return { status: 'skipped', detail: `daily token budget reached (${b.limits.dailyTokens})` }
+    return null
+  }
+
+  async function noteAutoResult(kind, r, now = Date.now()) {
+    if (!r || (r.status === 'skipped' && /duplicate/.test(String(r.detail || '')))) return r
+    if (typeof store.setS2State !== 'function' || typeof store.getS2State !== 'function') return r
+    const state = store.getS2State()?.autoBackoff || {}
+    const prev = state[kind] || { failures: 0, nextRetryAt: 0, circuitOpenUntil: 0, lastError: null, lastFailedAt: 0 }
+    if (r.status === 'completed') {
+      if (!prev.failures && !prev.nextRetryAt && !prev.circuitOpenUntil) return r
+      const next = { ...state, [kind]: { failures: 0, nextRetryAt: 0, circuitOpenUntil: 0, lastError: null, lastFailedAt: 0 } }
+      await store.setS2State({ autoBackoff: next })
+      return r
+    }
+    // 测试替身可能只返回 {status:'failed'} 而没有真实运行详情；真实 RoleSlot.run
+    // 始终带 detail 或 usage。不要把这种桩结果写成生产退避状态。
+    if (!r.detail && !r.usage) return r
+    const limits = budgetLimits(config)
+    const failures = (Number(prev.failures) || 0) + 1
+    const exp = Math.min(24 * 3600 * 1000, limits.backoffBaseMs * Math.pow(2, Math.min(10, failures - 1)))
+    const circuitOpenUntil = failures >= limits.circuitThreshold ? now + limits.circuitOpenMs : 0
+    const nextRetryAt = Math.max(now + exp, circuitOpenUntil)
+    const lastError = String(r.reason || r.detail || r.status || 'failed').slice(0, 300)
+    await store.setS2State({
+      autoBackoff: {
+        ...state,
+        [kind]: { failures, nextRetryAt, circuitOpenUntil, lastError, lastFailedAt: now },
+      },
+    })
+    return { ...r, backoff: { failures, nextRetryAt, circuitOpenUntil } }
+  }
+
   async function submit(roleId, task) {
     if (!config.s2Enabled) return { status: 'skipped', detail: 's2 disabled' }
+    const dg = await dailyGate()
+    if (dg) return dg
     return slotOf(roleId).submit({ ...task, role: roleId })
   }
 
   /** idle：某个会话刚安静下来。材料固定为候选料 + 记忆库。 */
   async function tickIdle(sessionId, cwd) {
     if (!config.s2Enabled) return null
+    const gate = await autoGate('idle')
+    if (gate) return gate
     const last = lastIdleAt.get(sessionId) || 0
     const cooldown = Math.max(0, Number(config.s2IdleCooldownMs) || 0)
     if (cooldown > 0 && Date.now() - last < cooldown) {
@@ -614,12 +744,15 @@ export function makeScheduler({ ctx, store, config, defineTool }) {
     }
     lastIdleAt.set(sessionId, Date.now())
     await store.setS2State({ lastIdleScanAt: Date.now() })
-    return submit('idle', { scope: 'idle:' + sessionId, cwd: cwd || '', sessionIds: [sessionId] })
+    const r = await submit('idle', { scope: 'idle:' + sessionId, cwd: cwd || '', sessionIds: [sessionId] })
+    return noteAutoResult('idle', r)
   }
 
   /** backlog：某工作区积压超过阈值。范围 = 该工作区全部会话 + 卡住的候选。 */
   async function tickBacklog() {
     if (!config.s2Enabled) return null
+    const gate = await autoGate('backlog')
+    if (gate) return gate
     const st = store.getS2State()
     if (Date.now() - st.lastBacklogScanAt < config.s2BacklogCooldownMs) return null
 
@@ -649,7 +782,7 @@ export function makeScheduler({ ctx, store, config, defineTool }) {
     } else if (r && r.status === 'failed') {
       await store.setS2State({ lastCollectError: String(r.detail || 'backlog run failed').slice(0, 300) })
     }
-    return r
+    return noteAutoResult('backlog', r)
   }
 
   /**
@@ -660,6 +793,8 @@ export function makeScheduler({ ctx, store, config, defineTool }) {
    */
   async function tickTimer() {
     if (!config.s2Enabled) return null
+    const gate = await autoGate('timer')
+    if (gate) return gate
     const st = store.getS2State()
     const now = Date.now()
     if (now - st.lastFullScanAt < config.s2FullScanIntervalMs) return null
@@ -689,13 +824,13 @@ export function makeScheduler({ ctx, store, config, defineTool }) {
     })
     // 同一角色槽已有本批任务在跑时 submit 会 skipped；失败/部分完成同样不能把这一批记成已扫，
     // 否则游标越过了没处理完的会话，下次也就是 7 天后了。只有完整 completed 才推进。
-    if (!r || r.status !== 'completed') return r
+    if (!r || r.status !== 'completed') return noteAutoResult('timer', r)
     await store.setS2State({
       lastScanCursor: picked.nextCursor,
       ...(picked.done ? { lastFullScanAt: now } : {}),
       lastCollectError: null,
     })
-    return r
+    return noteAutoResult('timer', r)
   }
 
   async function disposeAll() {
@@ -717,6 +852,9 @@ export function makeScheduler({ ctx, store, config, defineTool }) {
    * 采集失败/不可用时绝不把空清单按正常任务入队，返回 accepted=false。
    */
   async function trigger({ scope = 'session', sessionId = '', cwd = '', priority = 'owner' } = {}) {
+    if (!config.s2Enabled) return { accepted: false, status: 'disabled', detail: 's2 disabled' }
+    const dg = await dailyGate()
+    if (dg) return { accepted: false, status: 'blocked', detail: dg.detail }
     const kind = ['session', 'workspace', 'all'].includes(scope) ? scope : 'session'
     if (kind === 'session' && !sessionId) {
       return { accepted: false, status: 'invalid', detail: 'sessionId is required for scope=session' }
@@ -841,6 +979,28 @@ export function makeScheduler({ ctx, store, config, defineTool }) {
     tickTimer,
     disposeAll,
     snapshot,
+    usageSnapshot() {
+      try {
+        const st = store.getS2State()
+        const today = localDayKey()
+        const u = st.usage && st.usage.day === today ? st.usage : null
+        return {
+          day: today,
+          ...(u?.total || { calls: 0, tokens: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 }),
+          byRole: u?.byRole || {},
+          limits: budgetLimits(config),
+        }
+      } catch {
+        return null
+      }
+    },
+    autoBackoff() {
+      try {
+        return store.getS2State()?.autoBackoff || {}
+      } catch {
+        return {}
+      }
+    },
     slots,
     get busy() {
       return isBusy()

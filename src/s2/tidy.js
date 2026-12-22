@@ -12,6 +12,7 @@
 import { completeJson, describeFailure, resolveAuxRoute, resolveLowestEffort } from '../llm.js'
 import { loadTidy } from './prompts.js'
 import { LIMITS } from '../schema.js'
+import { recordModelUsage } from './budget.js'
 
 const TIDY_OPS = ['refresh', 'keywords']
 
@@ -79,7 +80,7 @@ export function checkTidyPlan(obj, byId) {
  * 跑一次整理。落 `refresh`（摘要）与 `keywords`（关键词）。
  * 两者都是就地改已有记忆，只动元数据，不动正文、不动置信度。
  */
-export async function runTidy({ ctx, store, config, memories, signal }) {
+export async function runTidy({ ctx, store, config, memories, signal, meter = null }) {
   // 调用方可能直接传全库快照；在落笔前再筛一次，保证任何入口都不会整理已退场或 owner 人工记忆。
   const eligible = (Array.isArray(memories) ? memories : []).filter(needsTidy)
   if (eligible.length === 0) return { applied: 0, skipped: 'empty' }
@@ -119,6 +120,9 @@ export async function runTidy({ ctx, store, config, memories, signal }) {
         timeoutMs: Number(config.auditTimeoutMs) || 60000,
         reasoningEffort: effort,
         signal,
+        onUsage: (usage) => meter
+          ? recordModelUsage(ctx, meter, { role: meter.role || 'timer', kind: 'tidy', usage })
+          : recordModelUsage(ctx, null, { role: 'timer', kind: 'tidy', usage }),
       })
     } catch (err) {
       if (signal?.aborted || err?.code === 'TLUO_ABORTED' || err?.name === 'AbortError') {

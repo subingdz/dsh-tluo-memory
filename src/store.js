@@ -1200,6 +1200,43 @@ export class Store {
   }
 
   /**
+   * 合并一次模型用量到当日账本。读取-修改-写回都在 s2state 锁内，
+   * 所以主对话旁挂调用与 S2 子流程并发记账不会互相覆盖。
+   * 只读全局单行，不新增表、不升域版本。
+   */
+  async recordUsage({ day, role = 'unknown', kind = 'unknown', usage = {}, now = Date.now() } = {}) {
+    await withKey('s2state', async () => {
+      const cur = this.s2state.get('global')
+      const base = cur || {
+        lastFullScanAt: 0,
+        lastScanCursor: null,
+        lastBacklogScanAt: 0,
+        lastIdleScanAt: 0,
+        lastCollectError: null,
+        updatedAt: now,
+      }
+      const prior = base.usage && base.usage.day === day ? base.usage : null
+      const total = { calls: 0, tokens: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, ...(prior?.total || {}) }
+      total.calls += 1
+      total.tokens += Number(usage.totalTokens) || 0
+      total.inputTokens += Number(usage.inputTokens) || 0
+      total.outputTokens += Number(usage.outputTokens) || 0
+      total.cacheReadTokens += Number(usage.cacheReadTokens) || 0
+      const roleOld = { calls: 0, tokens: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, ...(prior?.byRole?.[role] || {}) }
+      roleOld.calls += 1
+      roleOld.tokens += Number(usage.totalTokens) || 0
+      roleOld.inputTokens += Number(usage.inputTokens) || 0
+      roleOld.outputTokens += Number(usage.outputTokens) || 0
+      roleOld.cacheReadTokens += Number(usage.cacheReadTokens) || 0
+      const byRole = { ...(prior?.byRole || {}), [role]: roleOld }
+      const next = { ...base, usage: { day, total, byRole }, updatedAt: now }
+      if (cur) await this.s2state.update('global', () => next)
+      else await this.s2state.put('global', next)
+    })
+    return this.s2state.get('global')?.usage || null
+  }
+
+  /**
    * B 通道的会话级名单（`bplans` 表，键 = 会话 id）。
    *
    * 两个写入方各写自己那部分：idle 慢判断整份替换 `source='idle'` 的条目；

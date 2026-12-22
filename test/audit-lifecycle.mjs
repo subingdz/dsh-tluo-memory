@@ -13,6 +13,8 @@ import { collectWorkspaces, normalizePath, readOpenWorkspaces, querySessionRows 
 import { completeJson } from '../src/llm.js'
 import { runOnce, makeScheduler } from '../src/s2/scheduler.js'
 import { createManualMemoryApi } from '../src/manual.js'
+import { localDayKey, initUsage, dynamicRequestBudget } from '../src/s2/budget.js'
+import { createMaintenanceApi } from '../src/maintenance.js'
 
 let passed = 0
 const failures = []
@@ -811,10 +813,12 @@ await t('P2#12 completeJson internal timeout still aborts and normal call still 
 })
 
 // ── Fake scheduler context for P1#6 watermark + P2#12 timeout/abort ────────
-function makeSchedulerFixture({ tidyStream, coreHang = false, openWorkspaces = ['D:\\open'], sessionIds = ['s1'], liveSessions = {} } = {}) {
+function makeSchedulerFixture({ tidyStream, coreHang = false, openWorkspaces = ['D:\\open'], sessionIds = ['s1'], liveSessions = {}, assistantUsage = null, scanUsage = null } = {}) {
   const calls = { scan: [], tidy: [] }
   const registered = new Map()
   const agents = new Map()
+  const created = []
+  const followups = []
   const warnings = []
   const sessionRows = sessionIds.map((id) => ({ header: { id, cwd: 'D:\\open' }, live: true, persisted: false }))
   const open = new Set(openWorkspaces.map((p) => normalizePath(p)))
@@ -833,12 +837,13 @@ function makeSchedulerFixture({ tidyStream, coreHang = false, openWorkspaces = [
   const ctx = {
     logger: { info() {}, warn(msg) { warnings.push(String(msg)) }, error(msg) { warnings.push(String(msg)) } },
     llm: {
-      async resolveModelInfo() { return { reasoning: { efforts: [{ id: 'low' }] } } },
+      async resolveModelInfo() { return { context: { contextWindow: 32768 }, reasoning: { efforts: [{ id: 'low' }] } } },
       async *stream(req) {
         const sid = String(req.sessionId || '')
         if (sid.startsWith('tluo-memory-scan-')) {
           calls.scan.push(req)
           yield { type: 'text-delta', text: JSON.stringify({ findings: [] }) }
+          if (scanUsage) yield { type: 'usage', usage: scanUsage }
           yield { type: 'finish', reason: { kind: 'stop' } }
           return
         }
@@ -853,6 +858,7 @@ function makeSchedulerFixture({ tidyStream, coreHang = false, openWorkspaces = [
     agents: {
       get(id) { return agents.get(id) },
       async create(opts) {
+        created.push(opts.sessionId)
         const events = []
         const session = {
           header: { id: opts.sessionId, cwd: 'D:\\open', origin: 'subagent' },
@@ -868,6 +874,7 @@ function makeSchedulerFixture({ tidyStream, coreHang = false, openWorkspaces = [
           session,
           status: 'idle',
           followup(msg) {
+            followups.push(msg)
             session.append('user/message', msg)
             if (coreHang) {
               agent.status = 'running'
@@ -877,7 +884,7 @@ function makeSchedulerFixture({ tidyStream, coreHang = false, openWorkspaces = [
               try {
                 const report = registered.get('memory_report')
                 if (report && typeof report.execute === 'function') await report.execute({ summary: 'fixture report', skipped: '' })
-                session.append('assistant/message', { message: { content: [{ type: 'text', text: 'done' }] } })
+                session.append('assistant/message', { message: { content: [{ type: 'text', text: 'done' }] }, ...(assistantUsage ? { usage: assistantUsage } : {}) })
                 session.append('turn/end', { reason: { kind: 'completed' } })
                 agent.status = 'idle'
               } catch (err) {
@@ -907,7 +914,7 @@ function makeSchedulerFixture({ tidyStream, coreHang = false, openWorkspaces = [
       get(sid) { return liveSessions[sid] },
     },
   }
-  return { ctx, calls, warnings }
+  return { ctx, calls, warnings, created, followups }
 }
 
 function schedConfig(extra = {}) {
@@ -1337,6 +1344,128 @@ await t('P2#14 full ctx never falls back to live-only sessions when sessionQuery
   assert.equal(fallback.source, 'sessions')
   assert.equal(fallback.rows.length, 1)
   assert.equal(liveCalls, 1)
+})
+
+await t('token guard: each S2 task uses a fresh agent, and a reported usage overrun fails then backs off', async () => {
+  const { store } = makeStore()
+  const fx = makeSchedulerFixture({
+    tidyStream: constStream({ ops: [] }),
+    assistantUsage: { inputTokens: 1500, outputTokens: 300, cacheReadTokens: 0, totalTokens: 1800 },
+  })
+  const config = schedConfig({ s2AgentMaxOutputTokens: 32000, s2TaskTokenBudget: 1000 })
+  const scheduler = makeScheduler({ ctx: fx.ctx, store, config, defineTool: (spec) => spec })
+  try {
+    const first = await scheduler.tickTimer()
+    assert.equal(first.status, 'failed', JSON.stringify({ detail: first?.detail, usage: first?.usage }))
+    assert.match(String(first.detail), /budget guard: task token budget reached/)
+    assert.equal(first.usage.tokens, 1800)
+    assert.equal(first.usage.calls, 1)
+    const slot = scheduler.slots.get('timer')
+    assert.equal(slot.requestBudget.window, 32768)
+    assert.equal(slot.requestBudget.maxOutput, 6553, 'requested 32000 output must fit the model window')
+    assert.equal(fx.created.length, 1, 'one fresh session for the first task')
+    assert.equal(store.getS2State().autoBackoff.timer.failures, 1)
+    assert.ok(store.getS2State().autoBackoff.timer.nextRetryAt > Date.now())
+    const second = await scheduler.tickTimer()
+    assert.equal(second.status, 'skipped')
+    assert.match(String(second.detail), /auto backoff/)
+    assert.equal(fx.created.length, 1, 'backoff prevents creating another model session')
+    assert.equal(scheduler.usageSnapshot().tokens, 1800)
+    // A normal task disposes its session, so a later task gets a different id.
+    const okFx = makeSchedulerFixture({ tidyStream: constStream({ ops: [] }) })
+    const okStore = makeStore().store
+    const okScheduler = makeScheduler({ ctx: okFx.ctx, store: okStore, config: schedConfig(), defineTool: (spec) => spec })
+    try {
+      await okStore.setS2State({
+        autoBackoff: { timer: { failures: 2, nextRetryAt: 0, circuitOpenUntil: 0, lastError: 'older failure', lastFailedAt: 1 } },
+      })
+      const a = await okScheduler.tickTimer()
+      assert.equal(a.status, 'completed')
+      assert.equal(okStore.getS2State().autoBackoff.timer.failures, 0, 'a successful automatic run clears the backoff')
+      await okStore.setS2State({ lastFullScanAt: 0 })
+      const b = await okScheduler.tickTimer()
+      assert.equal(b.status, 'completed')
+      assert.equal(okFx.created.length, 2)
+      assert.notEqual(okFx.created[0], okFx.created[1])
+    } finally {
+      await okScheduler.disposeAll()
+    }
+  } finally {
+    await scheduler.disposeAll()
+  }
+})
+
+await t('token guard: daily ledger stops manual/aux calls before another request is sent', async () => {
+  const { store } = makeStore()
+  const config = schedConfig({ s2DailyTokenBudget: 500 })
+  const { ctx, calls } = fakeLlmCtx(constStream({ ok: true }))
+  initUsage(ctx, { store, config })
+  await store.recordUsage({ day: localDayKey(), role: 'idle', kind: 'audit', usage: { totalTokens: 500, inputTokens: 400, outputTokens: 100 }, now: Date.now() })
+  await assert.rejects(
+    completeJson({ ctx, provider: 'fake', model: 'm', system: 's', user: 'u', timeoutMs: 600000 }),
+    (err) => err?.code === 'TLUO_BUDGET_DAILY',
+  )
+  assert.equal(calls.length, 0, 'exhausted daily ledger must stop the request before llm.stream')
+  const fx = makeSchedulerFixture({ tidyStream: constStream({ ops: [] }) })
+  const scheduler = makeScheduler({ ctx: fx.ctx, store, config, defineTool: (spec) => spec })
+  try {
+    const r = await scheduler.manual({ kind: 'workspace', cwd: 'D:\\open' })
+    assert.equal(r.status, 'skipped')
+    assert.match(String(r.detail), /daily token budget reached/)
+    assert.equal(fx.created.length, 0, 'manual runs also respect the daily hard stop')
+  } finally {
+    await scheduler.disposeAll()
+  }
+})
+
+await t('token guard: usage emitted before a stream error is still reported', async () => {
+  let observed = 0
+  const ctx = {
+    llm: {
+      async *stream() {
+        yield { type: 'usage', usage: { inputTokens: 100, outputTokens: 23, totalTokens: 123 } }
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'E_FAIL', message: 'upstream failed after charging' } } }
+      },
+    },
+  }
+  await assert.rejects(
+    completeJson({ ctx, provider: 'fake', model: 'm', system: 's', user: 'u', onUsage: (u) => { observed = u.totalTokens } }),
+    /upstream failed after charging/,
+  )
+  assert.equal(observed, 123, 'failed model calls must still contribute their reported usage')
+})
+
+await t('token guard: scan usage can abort the task before the main agent receives a prompt', async () => {
+  const { store } = makeStore()
+  put(store, baseMem('mem-scan-budget'))
+  const fx = makeSchedulerFixture({
+    tidyStream: constStream({ ops: [] }),
+    scanUsage: { inputTokens: 150, outputTokens: 50, totalTokens: 200 },
+  })
+  const config = schedConfig({ auditEnabled: true, s2TaskTokenBudget: 100 })
+  const scheduler = makeScheduler({ ctx: fx.ctx, store, config, defineTool: (spec) => spec })
+  try {
+    const r = await scheduler.tickTimer()
+    assert.equal(r.status, 'failed')
+    assert.match(String(r.detail), /budget guard: task token budget reached/)
+    assert.equal(r.usage.tokens, 200)
+    assert.equal(r.usage.calls, 1)
+    assert.equal(fx.calls.scan.length, 1)
+    assert.equal(fx.followups.length, 0, 'no main-agent request after the scan already exhausted the task budget')
+    assert.equal(store.getS2State().autoBackoff.timer.failures, 1)
+    const budget = dynamicRequestBudget(32768, 32000, 1024)
+    assert.equal(budget.maxOutput, 6553)
+    assert.equal(budget.availableInput, 10446)
+    assert.equal(budget.promptChars, 12535)
+    const maintenance = createMaintenanceApi({
+      ctx: {}, store, config,
+      runner: { trigger: async () => ({ accepted: false, status: 'blocked', detail: 'daily token budget reached' }) },
+    })
+    const blocked = await maintenance.trigger({ scope: 'all' })
+    assert.equal(blocked.accepted, false, 'a budget-blocked trigger is not an accepted job')
+  } finally {
+    await scheduler.disposeAll()
+  }
 })
 
 console.log('\n' + passed + ' assertions passed' + (failures.length ? ', ' + failures.length + ' FAILED' : ''))

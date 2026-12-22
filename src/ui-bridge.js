@@ -278,6 +278,7 @@ export function createUiBridge({
               detail: text(lastRun.detail, 300),
               changes: lastRun.changes || 0,
               findings: lastRun.findings || 0,
+              usage: lastRun.usage || null,
               startedAt: lastRun.startedAt,
               endedAt: lastRun.endedAt || null,
             }

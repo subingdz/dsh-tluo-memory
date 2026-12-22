@@ -224,6 +224,17 @@ export const runSchema = z.object({
     })
     .nullable()
     .default(null),
+  /** 本次运行实际记账的模型用量（主代理各步 + scan/tidy 辅助调用）。 */
+  usage: z
+    .object({
+      calls: z.number().default(0),
+      tokens: z.number().default(0),
+      inputTokens: z.number().default(0),
+      outputTokens: z.number().default(0),
+      cacheReadTokens: z.number().default(0),
+    })
+    .nullable()
+    .optional(),
   startedAt: z.number(),
   endedAt: z.number().nullable(),
 })
@@ -251,6 +262,44 @@ export const s2StateSchema = z.object({
    * 吞成空数组，S2 空转了整整一天而日志里毫无痕迹（ARCHITECTURE 11.6）。
    */
   lastCollectError: z.string().nullable().default(null),
+  /**
+   * 当日全部记忆模型调用（含主对话旁挂的 detect/audit/verify 与 S2 的 scan/tidy）
+   * 的累计用量。按本地自然日滚动；total.tokens 与上游用量同口径（含缓存读）。
+   */
+  usage: z
+    .object({
+      day: z.string(),
+      total: z.object({
+        calls: z.number().default(0),
+        tokens: z.number().default(0),
+        inputTokens: z.number().default(0),
+        outputTokens: z.number().default(0),
+        cacheReadTokens: z.number().default(0),
+      }),
+      byRole: z.record(z.object({
+        calls: z.number().default(0),
+        tokens: z.number().default(0),
+        inputTokens: z.number().default(0),
+        outputTokens: z.number().default(0),
+        cacheReadTokens: z.number().default(0),
+      })).default({}),
+    })
+    .nullable()
+    .default(null),
+  /**
+   * 自动触发（idle/backlog/timer）的失败退避与熔断状态。失败不推进扫描水位；
+   * 独立记 nextRetryAt/circuitOpenUntil，轮询到点也必须等这里放行。
+   */
+  autoBackoff: z
+    .record(z.object({
+      failures: z.number().default(0),
+      nextRetryAt: z.number().default(0),
+      circuitOpenUntil: z.number().default(0),
+      lastError: z.string().nullable().default(null),
+      lastFailedAt: z.number().default(0),
+    }))
+    .nullable()
+    .default(null),
   updatedAt: z.number(),
 })
 

@@ -15,6 +15,7 @@ import { createMaintenanceApi } from './maintenance.js'
 import { makeScheduler } from './s2/scheduler.js'
 import { buildRecallToolSpecs } from './s2/tools.js'
 import { registerS2Triggers } from './s2/triggers.js'
+import { initUsage } from './s2/budget.js'
 import { makeResident } from './recall/resident.js'
 import { registerPassive } from './recall/passive.js'
 import { createPinnedApi } from './pinned.js'
@@ -69,6 +70,8 @@ export async function apply(ctx, config) {
     forgetlog: domain.table('forgetlog'),
     mergeproposals: domain.table('mergeproposals'),
   })
+  // 所有旁挂与 S2 调用共用一份当日用量账本；失败不影响启动。
+  initUsage(ctx, { store, config })
   // 启动时先重放上次进程中断/写入失败的删除意图；失败只告警，pending 与护栏保留到下次重试。
   try {
     const recovered = await store.recoverForgetJobs()

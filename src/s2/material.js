@@ -21,7 +21,7 @@ import { aggregateFeedbackStats, usageOf, round4 } from '../reinforce.js'
 const MODE_LABEL = { eco: '经济模式', default: '默认模式', enhance: '增强模式' }
 
 /** nullish 感知的数值配置解析：显式 0 保留为 0，缺失/空串/非数才用默认值。 */
-function numberSetting(raw, fallback) {
+export function numberSetting(raw, fallback) {
   if (raw === undefined || raw === null || raw === '') return fallback
   const n = Number(raw)
   return Number.isFinite(n) ? n : fallback
@@ -284,11 +284,14 @@ export async function sessionMaterial({ ctx, config, sessionId, mode, maxChars }
  * 组装一次任务的全部材料。`task.sessionIds` 是本次要读的会话，
  * 由触发端算好（timer 的游标在触发端推进，避免跑的过程中范围漂移）。
  */
-export async function buildMaterial({ ctx, store, config, role, task, progress }) {
+export async function buildMaterial({ ctx, store, config, role, task, progress, limits = null }) {
   const mode = normalizeMode(config.mode)
-  const perSession = Math.max(2000, numberSetting(config.s2MaterialPerSessionChars, 20000))
-  const totalMax = Math.max(4000, numberSetting(config.s2MaterialMaxChars, 90000))
-  const libraryLimit = Math.max(0, Math.floor(numberSetting(config.s2LibraryMaxLines, 400)))
+  // Scheduler may pass a smaller, request-local budget derived from the model's
+  // actual context window. It overrides the static character defaults only for
+  // this build; records that do not fit stay unconsumed for the next run.
+  const perSession = Math.max(400, Number(limits?.perSessionChars) || Math.max(2000, numberSetting(config.s2MaterialPerSessionChars, 20000)))
+  const totalMax = Math.max(600, Number(limits?.totalChars) || Math.max(4000, numberSetting(config.s2MaterialMaxChars, 90000)))
+  const libraryLimit = Math.max(0, Math.floor(limits?.libraryLimit ?? numberSetting(config.s2LibraryMaxLines, 400)))
   const libraryText = libraryBlock(store, { limit: libraryLimit })
   // 先给记忆库和溢出提示留出预算，再装会话。否则先标了 consumed、最后整段
   // clampMaterial 又会把夹在中间/尾部的会话裁掉，水位就会谎报"已经读完"。

@@ -280,7 +280,44 @@ const MODEL_ROUTE_FIELDS = MODEL_ROUTE_CHOICES.flatMap((choice) => [
   },
 ])
 
-CONFIG_FIELDS.push(...MODEL_ROUTE_FIELDS)
+CONFIG_FIELDS.push(
+  {
+    key: 's2TaskTokenBudget', group: 's2-agent', label: 'S2 单任务累计 Token 上限', type: 'number', default: 500000,
+    unit: 'tokens', min: 1000, max: 100000000, integer: true, risk: 'cost',
+    description: '单次 S2 任务内主代理、scan、tidy 等所有模型调用的累计 token 上限（含缓存读）。这是固定安全阀；每次请求能装多少材料另按当前模型上下文窗口动态计算。',
+  },
+  {
+    key: 's2TaskMaxCalls', group: 's2-agent', label: 'S2 单任务模型调用次数上限', type: 'number', default: 24,
+    unit: 'count', min: 1, max: 1000, integer: true, risk: 'cost',
+    description: '单次 S2 任务累计允许的模型响应次数；达到后中止当前任务，不推进自动水位。',
+  },
+  {
+    key: 's2DailyTokenBudget', group: 's2-agent', label: '每日记忆模型累计 Token 上限', type: 'number', default: 10000000,
+    unit: 'tokens', min: 1000, max: 1000000000, integer: true, risk: 'cost',
+    description: '插件每天所有模型调用（主对话旁挂与全部 S2 角色）合计的上限，按本地自然日滚动；达到后停止自动与手动整理。',
+  },
+  {
+    key: 's2AutoBackoffBaseMs', group: 's2-trigger', label: '自动触发失败初始退避', type: 'number', default: 300000,
+    unit: 'ms', min: 1000, max: 86400000, integer: true,
+    description: '自动任务失败后首次等待多久再试，后续按连续失败次数指数增长（封顶 24 小时）。失败不推进扫描水位。',
+  },
+  {
+    key: 's2AutoCircuitThreshold', group: 's2-trigger', label: '自动触发连续失败熔断阈值', type: 'number', default: 3,
+    unit: 'count', min: 1, max: 100, integer: true,
+    description: '同一类自动触发连续失败达到次数后打开熔断，等待熔断时长后才允许再次尝试。',
+  },
+  {
+    key: 's2AutoCircuitOpenMs', group: 's2-trigger', label: '自动触发熔断时长', type: 'number', default: 21600000,
+    unit: 'ms', min: 60000, max: 604800000, integer: true,
+    description: '连续失败触发熔断后，至少等待这么久才允许自动重试；不影响手动入口。',
+  },
+  {
+    key: 's2ContextSafetyTokens', group: 's2-agent', label: '上下文安全余量', type: 'number', default: 1024,
+    unit: 'tokens', min: 0, max: 100000, integer: true,
+    description: '按模型窗口动态计算单次请求预算时预留的协议与消息封装余量；系统提示、常驻记忆与工具定义另按窗口比例预留（最多 45%），输出最多占 20%。',
+  },
+  ...MODEL_ROUTE_FIELDS,
+)
 
 const MODEL_ROUTE_KEYS = new Set(MODEL_ROUTE_FIELDS.map((f) => f.key))
 

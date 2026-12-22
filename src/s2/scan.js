@@ -9,6 +9,7 @@
  * 出诊断之后由主流程 agent 拿工具去改（见 s2-scan.md 的"只出诊断不改"）。
  */
 import { completeJson, describeFailure, resolveAuxRoute, resolveLowestEffort } from '../llm.js'
+import { recordModelUsage } from './budget.js'
 import { FINDING_TYPES } from '../schema.js'
 import { loadScan } from './prompts.js'
 import { digest } from './tools.js'
@@ -86,7 +87,7 @@ export function normalizeFindings(obj, allowedIds) {
  *
  * @param deps { ctx, store, config, runId, memories, signal, stats, cursor }
  */
-export async function runScan({ ctx, store, config, runId, memories, signal, stats, cursor }) {
+export async function runScan({ ctx, store, config, runId, memories, signal, stats, cursor, meter = null }) {
   // 诊断计数。审查是"跑完了但一条没报"最容易骗人的环节：没有这组数字，
   // 就无法区分「查了、没毛病」「路由没解析出来」「每批都调用失败」。
   const diag = stats || {}
@@ -157,6 +158,9 @@ export async function runScan({ ctx, store, config, runId, memories, signal, sta
       timeoutMs: Number(config.auditTimeoutMs) || 60000,
       reasoningEffort: effort,
       signal,
+      onUsage: (usage) => meter
+        ? recordModelUsage(ctx, meter, { role: meter.role || 'timer', kind: 'scan', usage })
+        : recordModelUsage(ctx, null, { role: 'timer', kind: 'scan', usage }),
     })
   }
 
