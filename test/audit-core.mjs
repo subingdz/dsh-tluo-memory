@@ -7,6 +7,8 @@ import { Store } from '../src/store.js'
 import { createState, resetState, buildTaskPrompt } from '../src/s2/task.js'
 import { buildS2ToolSpecs } from '../src/s2/tools.js'
 import { createMergeProposalApi } from '../src/merge-proposals.js'
+import { createForgetApi } from '../src/forget.js'
+import { createUiBridge } from '../src/ui-bridge.js'
 import { LIMITS } from '../src/schema.js'
 
 let pass = 0
@@ -639,8 +641,14 @@ await ta('遗忘中途失败：记忆本体仍在，已清引用不复活，重�
   assert.equal(store.candidates.get(linked.id), undefined, '先做的专属候选料清理不复活')
   assert.ok(store.findings.get('f-forget-1'), '故障点尚未清掉的 finding 保留到重试')
   assert.equal(store.getMergeProposal(p.id).status, 'pending', '本体未删前不能提前决定申请')
-  assert.equal(store.forgetlog.size, 0, '失败不写墓碑')
-  assert.equal(store._forgettingMemoryIds.size, 0, '失败后必须解除遗忘中标记')
+  const pendingRows = [...store.forgetlog.entries()].map(([, r]) => r)
+  assert.equal(pendingRows.length, 1, '失败保留一条无正文待办，不能伪装成已完成墓碑')
+  assert.equal(pendingRows[0].state, 'pending')
+  assert.equal(pendingRows[0].deletedAt, null)
+  assert.equal(pendingRows[0].cleaned.candidates, 1, '已完成阶段的清理计数随待办持久化')
+  assert.equal(pendingRows[0].cleaned.feedbackRows, 1)
+  assert.equal(store._forgettingMemoryIds.has(m.id), true, '未完成遗忘期间继续挡住引用回流')
+  assert.equal((await createForgetApi({ store }).log()).length, 0, 'pending 意图不出现在完成墓碑列表')
 
   const retry = await store.forgetMemories([m.id], { mode: 'owner', reason: '故障测试' })
   assert.equal(retry.forgotten, 1)
@@ -661,6 +669,8 @@ await ta('遗忘中途失败：记忆本体仍在，已清引用不复活，重�
   assert.equal(kept.summary, '待批准保留摘要')
   assert.equal(store.getMemory(other.id).content, '申请另一方的正文')
   const tomb = [...store.forgetlog.entries()][0][1]
+  assert.equal(store.forgetlog.size, 1, '完成墓碑复用同一待办记录，不新增第二条')
+  assert.equal(tomb.state, 'complete')
   assert.equal(tomb.memoryId, m.id)
   assert.equal(tomb.mode, 'owner')
   assert.equal('content' in tomb, false)
@@ -692,15 +702,80 @@ await ta('自动遗忘同样先清引用再删本体；guard 拒绝时任何引�
   store.memories.deleteMany = origDeleteMany
   assert.ok(store.getMemory(m.id), '删本体失败时记忆仍在')
   assert.equal([...store.feedback.entries()].filter(([, r]) => r.memoryId === m.id).length, 0, '引用已先清')
-  assert.equal(store.forgetlog.size, 0)
+  assert.equal(store.forgetlog.size, 1, '删本体失败后保留可恢复的 pending 删除意图')
+  assert.equal([...store.forgetlog.entries()][0][1].state, 'pending')
+  assert.equal(store._forgettingMemoryIds.has(m.id), true)
   const retry = await store.forgetMemories([m.id], {
-    mode: 'auto', reason: 'retention-expired', guard: () => true,
+    mode: 'auto', reason: 'retention-expired', guard: () => false,
   })
   assert.equal(retry.forgotten, 1)
   assert.equal(store.getMemory(m.id), null)
   const tomb = [...store.forgetlog.entries()][0][1]
+  assert.equal(store.forgetlog.size, 1)
+  assert.equal(tomb.state, 'complete')
   assert.equal(tomb.mode, 'auto')
   assert.equal(tomb.reason, 'retention-expired')
+  assert.equal(store._forgettingMemoryIds.size, 0)
+})
+
+await ta('删本体后写完成墓碑前崩溃：重启后按 pending 补完，计数不重复、墓碑无正文', async () => {
+  const store = freshStore()
+  const m = await mem(store, {
+    content: '删后崩溃测试原文片段足够长',
+    summary: '删后崩溃测试摘要',
+    validity: 'stale',
+  })
+  await store.recordExposure('sess-crash', [m.id])
+  await store.replaceBPlan('sess-crash', 'idle', [
+    { id: m.id, score: 0.8, reason: '待清', source: 'idle', ttlTurns: 2, createdAt: Date.now() },
+  ])
+  const origUpdate = store.forgetlog.update.bind(store.forgetlog)
+  let failComplete = true
+  store.forgetlog.update = async (k, fn) => {
+    if (failComplete && fn()?.state === 'complete') throw new Error('crash before complete tombstone')
+    return origUpdate(k, fn)
+  }
+  await assert.rejects(() => store.forgetMemories([m.id], { mode: 'owner', reason: '崩溃测试' }), /crash before complete/)
+  store.forgetlog.update = origUpdate
+  assert.equal(store.getMemory(m.id), null, '本体已删除')
+  const pending = [...store.forgetlog.entries()][0][1]
+  assert.equal(pending.state, 'pending')
+  assert.equal(pending.deletedAt, null)
+  assert.equal(pending.cleaned.feedbackRows, 1)
+  assert.equal(pending.cleaned.bplanItems, 1)
+
+  // 新进程：构造时即从持久化 pending 恢复护栏，再通过启动恢复补完。
+  const restarted = new Store({
+    memories: store.memories,
+    candidates: store.candidates,
+    progress: store.progress,
+    findings: store.findings,
+    runs: store.runs,
+    s2state: store.s2state,
+    bplans: store.bplans,
+    pins: store.pins,
+    feedback: store.feedback,
+    feedbackstats: store.feedbackstats,
+    reinforce: store.reinforce,
+    forgetlog: store.forgetlog,
+    mergeproposals: store.mergeproposals,
+  })
+  assert.equal(restarted._forgettingMemoryIds.has(m.id), true, '重启后未恢复前仍须挡住引用回流')
+  assert.equal((await createForgetApi({ store: restarted }).log()).length, 0)
+  const t = Date.now() + 123
+  const rec = await restarted.recoverForgetJobs({ now: t })
+  assert.equal(rec.total, 1)
+  assert.equal(rec.recovered, 1)
+  assert.equal(rec.failed, 0)
+  assert.equal(restarted._forgettingMemoryIds.size, 0)
+  const done = [...restarted.forgetlog.entries()][0][1]
+  assert.equal(restarted.forgetlog.size, 1, '恢复复用 pending 记录，不重复写墓碑')
+  assert.equal(done.state, 'complete')
+  assert.equal(done.deletedAt, t)
+  assert.equal(done.cleaned.feedbackRows, 1, '保留原阶段计数，不因重放翻倍')
+  assert.equal(done.cleaned.bplanItems, 1)
+  assert.equal(JSON.stringify(done).includes(m.content), false, 'pending/complete 全程都不含正文')
+  assert.equal((await restarted.recoverForgetJobs({ now: t + 1 })).total, 0, '再次恢复是幂等的')
 })
 
 console.log('[P1#8 memory_merge tool validation]')
@@ -778,6 +853,73 @@ await ta('memory_merge 涉及 owner 时只提交申请不改任何原文；合�
   assert.equal(store.getMemory(a.id).content, '合法合并后的正文')
   assert.equal(store.getMemory(b.id).mergedInto, a.id)
   assert.ok(state.changes >= 1)
+})
+
+await ta('memory_merge 并发落旗/变更置信度：锁内派生现态，不在锁外快照后另行改写', async () => {
+  const store = freshStore()
+  const state = createState()
+  const specs = buildS2ToolSpecs({ store, state, ctx: {}, config: {} })
+  const merge = specs.find((s) => s.name === 'memory_merge')
+  const keep = await mem(store, { content: '并发合并主条正文', summary: '主条', confidence: 0.9 })
+  const victim = await mem(store, { content: '并发合并被并条', summary: '被并条', confidence: 0.8 })
+  const origMerge = store.mergeMemories.bind(store)
+  // 模拟工具读到快照后、真正拿参与者 mem 锁前，另一写入改低了被并条并给它举旗。
+  store.mergeMemories = async (args) => {
+    await store.patchMemory(victim.id, { confidence: 0.2 })
+    await store.questionMemory(victim.id, { by: 's2-update', note: '并发写入的疑点' })
+    return origMerge(args)
+  }
+  const r = await merge.execute({ keep: keep.id, merge: [victim.id], content: '并发后最终合并正文' })
+  store.mergeMemories = origMerge
+  assert.equal(r.status, 'merged')
+  const merged = store.getMemory(keep.id)
+  assert.equal(merged.confidence, 0.2, '置信度下限必须包含并发改低后的现态')
+  assert.equal(merged.questioned, true, '并发新增的举旗不能漏挂')
+  assert.equal(merged.questionedBy, 's2-merge')
+  assert.equal(merged.version, 2, '主条仍只写一次、只递增一版')
+  assert.equal(store.getMemory(victim.id).mergedInto, keep.id)
+})
+
+await ta('owner 审批合并：审批等待期间被并条被改低/举旗，批准结果仍含最新置信度与旗标', async () => {
+  const store = freshStore()
+  const proposals = proposalsOf(store)
+  const owner = await mem(store, { content: 'owner 审批并发原文', summary: 'owner 并发摘要', origin: 'owner', confidence: 0.8 })
+  const derived = await mem(store, { content: '派生审批并发正文', summary: '派生并发摘要', confidence: 0.9 })
+  const p = await proposals.request({
+    keepId: derived.id,
+    mergeIds: [owner.id],
+    content: '审批并发合并结果正文',
+    summary: '审批并发合并结果',
+  })
+  const origApply = store.applyProposalMerge.bind(store)
+  store.applyProposalMerge = async (args) => {
+    // 模拟审批人在等待参与者 mem 锁期间，另一并发写入改低并并举起 owner 条。
+    await store.patchMemory(owner.id, { confidence: 0.15 })
+    await store.questionMemory(owner.id, { by: 's2-update', note: '审批等待期间的新疑点' })
+    return origApply(args)
+  }
+  await proposals.approve(p.id, { content: '审批并发合并结果正文', summary: '审批并发合并结果', note: '批准' })
+  store.applyProposalMerge = origApply
+  const keep = store.getMemory(derived.id)
+  assert.equal(keep.origin, 'owner')
+  assert.equal(keep.confidence, 0.15, '不得用审批前快照的 0.8 下限')
+  assert.equal(keep.questioned, true, '不得漏掉等待期间新增的举旗')
+  assert.equal(keep.questionedBy, 'owner-merge')
+  assert.equal(keep.version, 2, '来源、旗标、置信度与正文只在同一次主条写入里更新')
+  const rec = await proposals.get(p.id)
+  assert.equal(rec.status, 'approved')
+  assert.equal(rec.resultMemoryId, derived.id)
+})
+
+await ta('合并置信度只按锁内实际最低值，不接受外部提高后的 confidenceFloor', async () => {
+  const store = freshStore()
+  const a = await mem(store, { content: '外部下限主条', confidence: 0.9 })
+  const b = await mem(store, { content: '外部下限低值条', confidence: 0.2 })
+  const r = await store.mergeMemories({
+    keepId: a.id, mergeIds: [b.id], content: '外部下限合并正文', confidenceFloor: 0.95,
+  })
+  assert.deepEqual(r, { keepId: a.id, merged: [b.id] })
+  assert.equal(store.getMemory(a.id).confidence, 0.2)
 })
 
 console.log('[P2#13 memory_feedback grounding + persistent dedupe]')
@@ -911,6 +1053,23 @@ await ta('archiveMemory 递增版本；unarchiveMemory 清 archivedAt/archivedRe
   const restored2 = await store.unarchiveMemory(a.id)
   assert.equal(restored2.version, vBefore + 3)
   assert.equal(restored2.archivedAt, null)
+})
+
+await ta('待恢复的遗忘意图不伪装成已完成记录：面板计数只统计有墓碑的条目', async () => {
+  const store = freshStore()
+  await store.forgetlog.put('pending-only', {
+    id: 'pending-only', memoryId: 'm1', mode: 'owner', reason: 'test', origin: 'derived',
+    domain: 'project', domainKey: 'D:\\p', validity: 'active', recall: 'normal',
+    state: 'pending', startedAt: Date.now(), deletedAt: null, cleaned: { findings: 2 },
+  })
+  await store.forgetlog.put('done', {
+    id: 'done', memoryId: 'm2', mode: 'owner', reason: 'test', origin: 'derived',
+    domain: 'project', domainKey: 'D:\\p', validity: 'active', recall: 'normal',
+    state: 'complete', startedAt: Date.now(), deletedAt: Date.now(), cleaned: {},
+  })
+  const bridge = createUiBridge({ store })
+  const dash = await bridge.handlers.dashboard()
+  assert.equal(dash.forget.logCount, 1, '恢复中的 pending 不能计入完成遗忘数')
 })
 
 console.log(`\n${pass} passed, ${failed} failed`)

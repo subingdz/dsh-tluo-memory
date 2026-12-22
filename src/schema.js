@@ -390,7 +390,13 @@ export const forgetLogSchema = z.object({
   domain: z.string().default(''),
   validity: z.string().nullable().default(null),
   recall: z.string().nullable().default(null),
-  deletedAt: z.number(),
+  /**
+   * pending = 已受理、尚未确认删除完成的操作意图（同样无正文）；complete = 已完成
+   * 删除的墓碑。旧记录没有 state 时按 complete 读取。pending 的 deletedAt 为 null。
+   */
+  state: z.enum(['pending', 'complete']).default('complete'),
+  startedAt: z.number().default(0),
+  deletedAt: z.number().nullable().default(null),
   cleaned: forgetCountsSchema.default({}),
 })
 

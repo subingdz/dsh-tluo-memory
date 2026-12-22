@@ -12,7 +12,7 @@
  * reinforce 台账、生成它的候选料、以它为唯一对象的 findings）；共享审计记录（runs、
  * 仍涉及其他记忆的 findings）不整行删，只做确定性的字面脱敏（记忆 id 与 ≥12 字的
  * 正文/摘要原文，替换为「[已遗忘]」）。绝不修改其他存活记忆的正文与元数据。
- * 每次删除写一条无正文的 forgetlog 墓碑。
+ * 每次删除先写一条无正文的 pending 意图，清完引用、删完本体后才转为 complete 墓碑。
  */
 export const FORGOTTEN_PLACEHOLDER = '[已遗忘]'
 export const FORGET_RULES = Object.freeze({ defaultRetentionDays: 30, minTextTokenChars: 12 })
@@ -108,6 +108,8 @@ export async function runAutoForget({ store, config = {}, now = Date.now() } = {
   if (!store || typeof store.allMemories !== 'function' || typeof store.forgetMemories !== 'function') {
     return { retentionDays: days, eligible: 0, forgotten: 0, ids, cleaned }
   }
+  // 重放之前已受理但未完成的删除（含本体已删、只差墓碑的记录），再按保留期挑选新的候选。
+  if (typeof store.recoverForgetJobs === 'function') await store.recoverForgetJobs({ now })
   const eligible = store
     .allMemories()
     .filter((m) => isAutoForgetEligible(m, { now, retentionMs: ms }))
@@ -168,7 +170,9 @@ export function createForgetApi({ store, config = {}, sweeper = null } = {}) {
       if (!table || typeof table.entries !== 'function') return []
       const max = Math.max(1, Math.min(500, Number.isFinite(Number(limit)) ? Number(limit) : 50))
       return [...table.entries()]
-        .map(([, rec]) => ({ ...rec }))
+        .map(([, rec]) => rec)
+        .filter((rec) => rec && rec.state !== 'pending')
+        .map((rec) => ({ ...rec }))
         .sort((a, b) => (b.deletedAt || 0) - (a.deletedAt || 0) || String(a.id).localeCompare(String(b.id)))
         .slice(0, max)
     },

@@ -231,7 +231,7 @@ export function createUiBridge({
     const proposals = mergeProposals ? (await mergeProposals.list()) || [] : []
     const forgetLogCount = (() => {
       try {
-        return [...(store.forgetlog?.entries?.() || [])].length
+        return [...(store.forgetlog?.entries?.() || [])].filter(([, rec]) => rec?.state !== 'pending').length
       } catch {
         return 0
       }

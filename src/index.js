@@ -69,6 +69,14 @@ export async function apply(ctx, config) {
     forgetlog: domain.table('forgetlog'),
     mergeproposals: domain.table('mergeproposals'),
   })
+  // 启动时先重放上次进程中断/写入失败的删除意图；失败只告警，pending 与护栏保留到下次重试。
+  try {
+    const recovered = await store.recoverForgetJobs()
+    if (recovered.recovered > 0) info(ctx, `recovered ${recovered.recovered} unfinished forget job(s)`)
+    if (recovered.failed > 0) warn(ctx, 'apply', `forget recovery failed for ${recovered.failed} memory(ies); will retry`)
+  } catch (err) {
+    warn(ctx, 'apply', `forget recovery unavailable at startup: ${err?.message || err}`)
+  }
 
   // ⑥ owner 人工记忆（2026-12-16 用户纠正拆成两个程序 API，均不给 agent 开工具）：
   //   - memoryManual：人工填写的**普通**记忆（origin='owner'，未置顶）→ 进 memories，

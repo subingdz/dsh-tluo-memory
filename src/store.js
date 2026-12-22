@@ -125,6 +125,12 @@ export class Store {
     // 正在物理遗忘、但尚未删掉本体（先清引用）的记忆 id。其他短锁写入方据此拒绝
     // 把已进入遗忘流程的记忆重新挂回 B 名单、候选料或审查结论。
     this._forgettingMemoryIds = new Set()
+    // 启动时就恢复上次崩溃/失败留下的删除意图标记，避免恢复动作开始前有写入把引用挂回去。
+    if (this.forgetlog?.entries) {
+      for (const [, rec] of this.forgetlog.entries()) {
+        if (rec?.state === 'pending' && rec.memoryId) this._forgettingMemoryIds.add(String(rec.memoryId))
+      }
+    }
   }
 
   /** 记忆仍存在且没有处在"清理引用→删除本体"的途中。 */
@@ -572,27 +578,23 @@ export class Store {
    * 合并申请的落地原语：在调用方（merge-proposals）已持有申请锁、并且已通过
    * 同类校验后调用；自己取全部参与者的 mem 锁并做幂等重放。
    * - 受害者已经 mergedInto=keep 视为上一次崩溃前已完成的步骤（重放时跳过）；
-   * - `ownerOrigin`/`questioned` 让 origin 升级与举旗和正文更新在同一个 keep 写入里
-   *   原子完成，不会出现"内容已合并但 origin/questioned 还没写"的半状态；
+   * - origin 升级、举旗、最低置信度全部在锁内从参与者现态派生，并和正文更新在同一
+   *   次 keep 写入里完成；调用方不得传入锁外算好的快照；
    * - 重放时若 keep 已经是目标状态则不再自增版本号；
    * - 任何一步失败都会回滚本轮已写入的参与者，然后抛出带 code=MEMORY_MERGE_INVALID 的错。
    */
-  async applyProposalMerge({ keepId, mergeIds, content, summary, confidenceFloor, ownerOrigin = false, questioned = false }) {
-    const args = { keepId, mergeIds, content, summary, confidenceFloor, actor: 'owner' }
+  async applyProposalMerge({ keepId, mergeIds, content, summary }) {
+    const args = { keepId, mergeIds, content, summary, actor: 'owner' }
     const parsed = this._parseMergeArgs(args)
     return withMemoryLocks([parsed.keepKey, ...parsed.victimIds], () =>
-      this._applyMergeLocked(args, parsed, {
-        idempotent: true,
-        forceOwnerOrigin: !!ownerOrigin,
-        markQuestioned: !!questioned,
-      }),
+      this._applyMergeLocked(args, parsed, { idempotent: true }),
     )
   }
 
   async _applyMergeLocked(
-    { keepId, mergeIds, content, summary, confidence, confidenceFloor, actor = 'system' },
+    { keepId, mergeIds, content, summary, confidence, actor = 'system' },
     parsed,
-    { idempotent = false, forceOwnerOrigin = false, markQuestioned = false } = {},
+    { idempotent = false } = {},
   ) {
     const keepKey = parsed ? parsed.keepKey : String(keepId ?? '')
     const victimIds = parsed
@@ -621,7 +623,8 @@ export class Store {
       }
       victims.push({ id, memory: victim, alreadyApplied })
     }
-    if (actor !== 'owner' && (curKeep.origin === 'owner' || victims.some((v) => v.memory.origin === 'owner'))) {
+    const anyOwner = curKeep.origin === 'owner' || victims.some((v) => v.memory.origin === 'owner')
+    if (actor !== 'owner' && anyOwner) {
       throw fail(
         `owner manual memory cannot be merged or split by agents; ask the owner to edit or approve the merge in the settings panel (${keepKey})`,
       )
@@ -629,14 +632,19 @@ export class Store {
 
     const now = Date.now()
     const targetSummary = typeof summary === 'string' && summary.trim() ? summary : text.slice(0, 120)
-    // 合并不能提高可信度：取被合并各条里最低的那个。
-    // 未传 confidence / confidenceFloor 时保持 keep 自己的置信度，绝不写 undefined。
-    const baseConfidence =
-      typeof confidence === 'number' ? confidence : typeof confidenceFloor === 'number' ? confidenceFloor : curKeep.confidence
-    const targetConfidence =
-      typeof confidenceFloor === 'number' ? Math.min(confidenceFloor, baseConfidence) : baseConfidence
+    // 合并不能提高可信度：取锁内参与者现态的最低置信度；显式 confidence 也只能更低。
+    const confidences = [curKeep, ...victims.map((v) => v.memory)]
+      .map((m) => Number(m.confidence))
+      .filter((v) => Number.isFinite(v))
+    const floor = confidences.length > 0 ? Math.min(...confidences) : curKeep.confidence
+    const requested = typeof confidence === 'number' && Number.isFinite(confidence) ? confidence : Infinity
+    const targetConfidence = Math.min(floor, requested)
     const targetFingerprint = fingerprintOf(text)
-    const targetOrigin = forceOwnerOrigin ? 'owner' : curKeep.origin
+    // owner 批准的人工合并才升级来源；system 合并已在上面拒绝任何含 owner 的参与者。
+    const targetOrigin = actor === 'owner' && anyOwner ? 'owner' : curKeep.origin
+    // 任一参与者被举旗，就在同一次 keep 写入里保留/挂上旗标；标记区分来源，供重放幂等判断。
+    const anyQuestioned = curKeep.questioned === true || victims.some((v) => v.memory.questioned === true)
+    const questionMarker = actor === 'owner' ? 'owner-merge' : 's2-merge'
     const keepAlreadyTarget =
       idempotent &&
       curKeep.content === text &&
@@ -644,7 +652,7 @@ export class Store {
       curKeep.confidence === targetConfidence &&
       curKeep.fingerprint === targetFingerprint &&
       curKeep.origin === targetOrigin &&
-      (!markQuestioned || (curKeep.questioned === true && curKeep.questionedBy === 'owner-merge'))
+      (!anyQuestioned || (curKeep.questioned === true && curKeep.questionedBy === questionMarker))
     const pendingVictims = victims.filter((v) => !v.alreadyApplied)
     if (pendingVictims.length === 0 && keepAlreadyTarget) {
       return { keepId: keepKey, merged: victimIds }
@@ -660,9 +668,9 @@ export class Store {
       version: curKeep.version + 1,
       updatedAt: now,
     }
-    if (markQuestioned) {
+    if (anyQuestioned) {
       nextKeep.questioned = true
-      nextKeep.questionedBy = 'owner-merge'
+      nextKeep.questionedBy = questionMarker
       nextKeep.questionedNote = '合并进来的条目原本被举旗'
       nextKeep.questionedAt = now
     }
@@ -1316,7 +1324,7 @@ export class Store {
     await withKey(FEEDBACK_LOCK_KEY, async () => {
       const now = Date.now()
       for (const memoryId of ids) {
-        if (!this.memories?.get(memoryId)) continue
+        if (!this.isMemoryAlive(memoryId)) continue
         const key = 'exp:' + sessionId + ':' + memoryId
         const cur = this.feedback.get(key)
         if (cur) {
@@ -1370,7 +1378,7 @@ export class Store {
     // 与折叠、强化、⑧ 遗忘共用账本锁；锁内复核记忆仍存在，已遗忘的记忆不再产生新反馈。
     let stored = false
     await withKey(FEEDBACK_LOCK_KEY, async () => {
-      if (!this.memories?.get(rec.memoryId)) return
+      if (!this.isMemoryAlive(rec.memoryId)) return
       await this.feedback.put(id, rec)
       stored = true
     })
@@ -1406,7 +1414,7 @@ export class Store {
     const key = 'fbj:' + sid + ':' + mid
     let result = { status: 'missing' }
     await withKey(FEEDBACK_LOCK_KEY, async () => {
-      if (!this.memories?.get(mid)) {
+      if (!this.isMemoryAlive(mid)) {
         result = { status: 'missing' }
         return
       }
@@ -1712,13 +1720,66 @@ export class Store {
 
   // ─────────────────────────── ⑧ 遗忘（物理删除 + 关联清理 + 无正文墓碑） ───────────────────────────
 
+  /** 找出某条记忆尚未确认完成的删除意图（无正文，存在 forgetlog 中）。 */
+  _findPendingForgetJob(memoryId) {
+    if (!this.forgetlog?.entries) return null
+    const id = String(memoryId)
+    for (const [key, rec] of this.forgetlog.entries()) {
+      if (rec?.state === 'pending' && String(rec.memoryId) === id) {
+        return { ...rec, id: rec.id || key, cleaned: { ...emptyForgetCounts(), ...(rec.cleaned || {}) } }
+      }
+    }
+    return null
+  }
+
+  /** 把已清理的阶段计数持久化到待办本身；崩溃后重试从这份进度继续，不重复计入。 */
+  async _checkpointForgetJob(job, counts) {
+    job.cleaned = { ...counts }
+    if (!this.forgetlog) return
+    const snapshot = { ...job, state: 'pending', deletedAt: null, cleaned: { ...counts } }
+    await this.forgetlog.update(job.id, () => snapshot)
+  }
+
+  /**
+   * 启动或定时整理时重放未完成的遗忘。强制走内部删除（已受理的意图不因保留期重算而取消），
+   * 逐条隔离错误；失败的记录与 `_forgettingMemoryIds` 防护保留，下次重试仍可继续。
+   */
+  async recoverForgetJobs({ now = Date.now() } = {}) {
+    const pending = []
+    if (this.forgetlog?.entries) {
+      for (const [, rec] of this.forgetlog.entries()) {
+        if (rec?.state === 'pending' && rec.memoryId) pending.push(rec)
+      }
+    }
+    let recovered = 0
+    let failed = 0
+    const errors = []
+    for (const rec of pending) {
+      try {
+        const r = await this.forgetMemories([rec.memoryId], {
+          mode: rec.mode === 'auto' ? 'auto' : 'owner',
+          reason: rec.reason || '',
+          now,
+          guard: () => true,
+        })
+        if (r.ids.includes(String(rec.memoryId))) recovered++
+      } catch (err) {
+        failed++
+        errors.push({ memoryId: rec.memoryId, error: err?.message || String(err) })
+      }
+    }
+    return { total: pending.length, recovered, failed, errors }
+  }
+
   /**
    * 删除一批记忆并清理指向它们的活跃状态/衍生文本。仅由 ⑧ 的自动清理与 owner API 调用；
    * 不对模型开工具。返回实际删除的 id、各类清理计数与墓碑。
    *
-   * 顺序：先为每条记忆做可重复的关联清理（反馈、B 名单、候选料、finding、run 审计文本、
-   * 引用它的 pending 合并申请），全部成功后才删除记忆本体并写无正文墓碑。中途任何一步
-   * 抛错，记忆正文仍在，重试可以继续清掉剩余引用；不会出现"本体已没、关联清不掉"。
+   * 顺序：先在 forgetlog 写下无正文的 pending 意图，再为每条记忆做可重复的关联清理
+   * （反馈、B 名单、候选料、finding、run 审计文本、引用它的 pending 合并申请），全部
+   * 成功后才删除记忆本体并把同一意图转成 complete 无正文墓碑。中途任何一步抛错/进程
+   * 退出，pending 与内存防护标记保留；重试从剩余引用继续，即使本体已删也会补完墓碑。
+   * 这是"最终可完成的删除意图"，不是多表原子事务：中途仍可能暂时留有引用。
    *
    * 并发：持有反馈账本锁 FEEDBACK_LOCK_KEY，再按 `mergeproposal` → `mem:<id>` →
    * `bplan:*` / `cand:*` / `finding:*` / `run:*` 的顺序取锁。审批路径也是
@@ -1737,17 +1798,60 @@ export class Store {
 
     await withKey(FEEDBACK_LOCK_KEY, async () => {
       for (const id of ids) {
-        const counts = emptyForgetCounts()
+        let counts = emptyForgetCounts()
         let removed = null
         let tombstone = null
 
         const run = async () => {
           await withKey('mem:' + id, async () => {
             const cur = this.memories.get(id)
-            if (!cur) return
-            if (typeof guard === 'function' && !(await guard({ ...cur, id }))) return
+            const pending = this._findPendingForgetJob(id)
+            if (!cur) {
+              if (!pending) return
+              // 上次已经删掉本体但没来得及写完成标记：直接补完，不重复计分/不要求重新过保留期。
+              this._forgettingMemoryIds.add(id)
+              let finished = false
+              try {
+                counts = { ...emptyForgetCounts(), ...(pending.cleaned || {}) }
+                const completed = { ...pending, state: 'complete', deletedAt: now, cleaned: { ...counts } }
+                if (this.forgetlog) await this.forgetlog.update(pending.id, () => completed)
+                tombstone = completed
+                removed = { id }
+                finished = true
+              } finally {
+                if (finished) this._forgettingMemoryIds.delete(id)
+              }
+              return
+            }
+            // 已经持久化的删除意图不因重算的资格（例如保留期）失效；新请求才检查 guard。
+            if (!pending && typeof guard === 'function' && !(await guard({ ...cur, id }))) return
             this._forgettingMemoryIds.add(id)
+            let recorded = !!pending
+            let finished = false
             try {
+              let job = pending
+              if (job) {
+                counts = { ...emptyForgetCounts(), ...(job.cleaned || {}) }
+              } else {
+                job = {
+                  id: shortId('fg', `${id}:${mode}:${now}:${Math.random()}`),
+                  memoryId: id,
+                  mode: mode === 'auto' ? 'auto' : 'owner',
+                  reason: String(reason || (mode === 'auto' ? 'retention-expired' : 'owner-explicit')).slice(0, 200),
+                  origin: cur.origin === 'owner' ? 'owner' : 'derived',
+                  domain: cur.domain || '',
+                  validity: cur.validity ?? null,
+                  recall: cur.recall ?? null,
+                  state: 'pending',
+                  startedAt: now,
+                  deletedAt: null,
+                  cleaned: emptyForgetCounts(),
+                }
+                if (this.forgetlog) {
+                  await this.forgetlog.put(job.id, { ...job, cleaned: { ...job.cleaned } })
+                  recorded = true
+                }
+              }
               const snapshot = { ...cur }
               const tokens = forgetTokens([snapshot])
               let textFields = 0
@@ -1783,6 +1887,7 @@ export class Store {
                   counts.reinforce += keys.length
                 }
               }
+              await this._checkpointForgetJob(job, counts)
 
               // 2) 会话级 B 名单：删掉指向它的条目，空名单整行清掉；在 bplan 锁内重读。
               if (this.bplans) {
@@ -1801,6 +1906,7 @@ export class Store {
                   })
                 }
               }
+              await this._checkpointForgetJob(job, counts)
 
               // 3) 由它生成的那条候选料：整行属于该记忆，删。其他候选料（包括其他记忆的）不碰。
               if (this.candidates) {
@@ -1814,6 +1920,7 @@ export class Store {
                   })
                 }
               }
+              await this._checkpointForgetJob(job, counts)
 
               // 4) findings：全部对象都被遗忘 → 删整条；仍涉及其他记忆 → 摘掉被遗忘的 id，
               //    open 的结论因失去一方而作废（dismissedBy='forget'），并脱敏文本中的目标原文。
@@ -1854,6 +1961,7 @@ export class Store {
                   })
                 }
               }
+              await this._checkpointForgetJob(job, counts)
 
               // 5) runs 是跨记忆的全局审计：绝不整行删；只在 detail / scan.route / scan.error
               //    中把目标记忆的 id 与原文片段替换为「[已遗忘]」，其他记忆的审计文本原样保留。
@@ -1892,6 +2000,7 @@ export class Store {
                 }
               }
               counts.textFieldsRedacted += textFields
+              await this._checkpointForgetJob(job, counts)
 
               // 6) 合并申请：正文给面板看/删除，绝不删除或改写；只把仍 pending 且引用
               //    本条记忆的申请标成 rejected，已决定（approved/rejected）的记录保留。
@@ -1912,27 +2021,23 @@ export class Store {
                   }))
                 }
               }
+              await this._checkpointForgetJob(job, counts)
 
               // 7) 引用全部清干净，最后才删本体。
               await this.memories.deleteMany([id])
               removed = { ...snapshot, id }
 
-              // 8) 无正文墓碑：只有元数据与清理计数，绝不写回正文/摘要/关键词。
+              // 8) 同一无正文待办转成完成墓碑：只有元数据与清理计数，绝不写回正文/摘要/关键词。
               tombstone = {
-                id: shortId('fg', `${id}:${mode}:${now}:${Math.random()}`),
-                memoryId: id,
-                mode: mode === 'auto' ? 'auto' : 'owner',
-                reason: String(reason || (mode === 'auto' ? 'retention-expired' : 'owner-explicit')).slice(0, 200),
-                origin: snapshot.origin === 'owner' ? 'owner' : 'derived',
-                domain: snapshot.domain || '',
-                validity: snapshot.validity ?? null,
-                recall: snapshot.recall ?? null,
+                ...job,
+                state: 'complete',
                 deletedAt: now,
                 cleaned: { ...counts },
               }
-              if (this.forgetlog) await this.forgetlog.put(tombstone.id, tombstone)
+              if (this.forgetlog) await this.forgetlog.update(job.id, () => tombstone)
+              finished = true
             } finally {
-              this._forgettingMemoryIds.delete(id)
+              if (!recorded || finished) this._forgettingMemoryIds.delete(id)
             }
           })
         }

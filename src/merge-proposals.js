@@ -51,38 +51,29 @@ export function createMergeProposalApi({ store }) {
       throw invalid(`keep memory ${cur.keepId} is no longer active`)
     }
     const mergeIds = Array.isArray(cur.mergeIds) ? cur.mergeIds.map(String) : []
-    const participants = [keep]
     for (const mid of mergeIds) {
       if (mid === cur.keepId) throw invalid(`memory ${mid} is no longer active`)
       const m = store.getMemory(mid)
       if (!m) throw invalid(`memory ${mid} is gone`)
       // 重放时，上一次崩溃前已并入本 keep 的受害者算已完成；并入别的条目的不算。
-      if (m.mergedInto === cur.keepId) {
-        participants.push(m)
-        continue
-      }
+      if (m.mergedInto === cur.keepId) continue
       if (m.mergedInto || m.archivedAt || m.validity === 'invalid' || m.validity === 'stale') {
         throw invalid(`memory ${mid} is no longer active`)
       }
       if (m.domain !== keep.domain || m.domainKey !== keep.domainKey) {
         throw invalid('memories changed scope')
       }
-      participants.push(m)
     }
     const text = String(cur.content ?? '').trim()
     if (!text) throw invalid('merged content is missing')
     const sum = String(cur.summary ?? '').trim() || text.replace(/\s+/g, ' ').slice(0, 120)
-    const anyOwner = participants.some((m) => m.origin === 'owner')
-    const anyQuestioned = participants.some((m) => m.questioned)
-    const floor = Math.min(...participants.map((m) => Number(m.confidence)))
+    // 这里只做审批前校验；origin/举旗/置信度由 store 在参与者 mem 锁内按现态重算，
+    // 避免审批等待内存锁期间并发改动让锁外快照过期，也避免两步写入留下半状态。
     await store.applyProposalMerge({
       keepId: cur.keepId,
       mergeIds,
       content: text,
       summary: sum,
-      confidenceFloor: Number.isFinite(floor) ? floor : undefined,
-      ownerOrigin: anyOwner,
-      questioned: anyQuestioned,
     })
     // findings 结清是幂等的：只有 open 的会变 applied，重放不会重复计数/改状态。
     await store.settleFindingsFor?.([cur.keepId, ...mergeIds])

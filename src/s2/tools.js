@@ -487,8 +487,6 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
         const keep = store.getMemory(keepId)
         if (!keep) throw new Error('memory not found: ' + keepId)
         if (retired(keep)) throw new Error(`memory ${keepId} is no longer active and cannot be merged into`)
-        let floor = keep.confidence
-        let anyQuestioned = !!keep.questioned
         const victimIds = []
         let ownerVictim = false
         for (const id of rawMerge) {
@@ -498,8 +496,6 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
           if (v.domain !== keep.domain || v.domainKey !== keep.domainKey) {
             throw new Error(`refusing cross-domain merge: ${id} is ${v.domain}:${v.domainKey}, keep is ${keep.domain}:${keep.domainKey}`)
           }
-          floor = Math.min(floor, v.confidence)
-          anyQuestioned = anyQuestioned || !!v.questioned
           ownerVictim = ownerVictim || v.origin === 'owner'
           victimIds.push(id)
         }
@@ -520,17 +516,14 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
           // 没有改任何记忆：不计入 changes、不结清 findings；等 owner 决定。
           return { keepId, merged: [], status: 'owner-approval-required', proposalId: proposal.id }
         }
-        // 存储层会再次在 mem 锁内原子校验整组参与者；任一失效/缺失/跨域/owner 都会在写入前失败。
+        // 存储层会在 mem 锁内重读整组参与者，派生置信度下限、owner 来源与举旗状态，
+        // 并和正文一起写在同一次 keep 更新里；任一失效/缺失/跨域/owner 都会在写入前失败。
         const r = await store.mergeMemories({
           keepId,
           mergeIds: victimIds,
           content,
           summary: args?.summary,
-          confidenceFloor: floor,
         })
-        if (anyQuestioned) {
-          await store.questionMemory(keepId, { by: 's2-merge', note: '合并进来的条目原本被举旗' })
-        }
         // 被合并掉的那些条目也挂在同一个结论上，一起结清。
         await bump([keepId, ...victimIds])
         return { ...r, status: 'merged' }
