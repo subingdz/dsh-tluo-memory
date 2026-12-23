@@ -3,6 +3,19 @@
 # The row references the package by name so Node resolution finds installed code;
 # config is omitted so every field takes its plugin schema default (a profile may
 # override the whole config by id).
+# DSH built-in compaction backend for Tluo Memory's own one-shot S2 task sessions.
+# The host owns the summarizer and computes pressure from each task's routed model
+# context window; our plugin only drives pre-step checks for its own sessions.
+# auto:false avoids registering global automatic hooks that could collide with
+# DSH's per-preset compaction. No third-party compaction plugin is needed.
+- id: compaction-basic
+  disabled: false
+  config:
+    auto: false
+    thresholdRatio: 0.75
+    headroomTokens: 0
+    maxTokens: 4096
+    retainRatio: 0.16
 - insert:
     - id: tluo-memory
       name: dsh-tluo-memory

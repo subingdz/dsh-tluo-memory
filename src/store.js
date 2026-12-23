@@ -104,7 +104,7 @@ function sanitizePatch(patch) {
 }
 
 function storedCounter(v) {
-  const c = { calls: 0, tokens: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 }
+  const c = { calls: 0, tokens: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }
   for (const key of Object.keys(c)) {
     const n = Number(v?.[key])
     c[key] = Number.isFinite(n) && n > 0 ? Math.floor(n) : 0
@@ -137,6 +137,8 @@ function usageLedgerFor(prior, day, month) {
     total: sameDay ? storedCounter(prior.total) : storedCounter(),
     monthTotal: sameMonth ? storedCounter(prior.monthTotal) : storedCounter(),
     byRole: sameDay && prior.byRole ? { ...prior.byRole } : {},
+    byKind: sameDay && prior.byKind ? { ...prior.byKind } : {},
+    monthByKind: sameMonth && prior.monthByKind ? { ...prior.monthByKind } : {},
     forecast: {
       day: sameDay ? storedPlan(prior.forecast?.day) : storedPlan(),
       month: sameMonth ? storedPlan(prior.forecast?.month) : storedPlan(),
@@ -1269,14 +1271,22 @@ export class Store {
         inputTokens,
         outputTokens,
         cacheReadTokens,
+        cacheWriteTokens,
       }
-      for (const field of ['calls', 'tokens', 'inputTokens', 'outputTokens', 'cacheReadTokens']) {
+      for (const field of ['calls', 'tokens', 'inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens']) {
         ledger.total[field] += u[field]
         ledger.monthTotal[field] += u[field]
       }
-      const priorRole = storedCounter(ledger.byRole[role])
-      for (const field of ['calls', 'tokens', 'inputTokens', 'outputTokens', 'cacheReadTokens']) priorRole[field] += u[field]
-      ledger.byRole = { ...ledger.byRole, [role]: priorRole }
+      const fields = ['calls', 'tokens', 'inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens']
+      const add = (prior) => {
+        const next = storedCounter(prior)
+        for (const field of fields) next[field] += u[field]
+        return next
+      }
+      ledger.byRole = { ...ledger.byRole, [role]: add(ledger.byRole[role]) }
+      const category = String(kind || 'unknown')
+      ledger.byKind = { ...ledger.byKind, [category]: add(ledger.byKind[category]) }
+      ledger.monthByKind = { ...ledger.monthByKind, [category]: add(ledger.monthByKind[category]) }
       const next = { ...base, usage: ledger, updatedAt: now }
       if (cur) await this.s2state.update('global', () => next)
       else await this.s2state.put('global', next)

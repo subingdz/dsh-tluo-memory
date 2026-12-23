@@ -1,10 +1,8 @@
 /**
- * S2 执行层：给一个"常驻 agent"装配能力，并把一次任务跑完。
+ * S2 执行层：给一次任务装配一个一次性 agent，并把这次任务跑完。
  *
- * 和旧实现的差别（用户 2026-12-07 裁定）：
- *  · 旧：每次运行 `agents.create()` → 跑 → dispose → 归档。
- *  · 新：三个角色各有一个长期活着的 agent，任务以 followup 投进去；
- *        每跑满 N 次任务才 dispose 重建一次（`s2RoleRecreateEvery`，默认 20）。
+ * 每次运行新建自己的 agent 和会话，结束后 dispose；任务之间不继承上下文，
+ * 也不让上一条任务的失败影响下一条。
  *
  * 生命周期三条（沿用）：
  *  1) 会话用 `tluo-memory-task-v1-<uuid>` 命名并带 `origin:"subagent"`，
@@ -29,7 +27,7 @@ function warn(ctx, tag, err) {
 }
 
 /**
- * 建常驻 agent 的 setup 回调：挂预设、装人格与范围段、遮蔽继承工具、注册本角色工具。
+ * 建一次性 agent 的 setup 回调：挂预设、装人格与范围段、遮蔽继承工具、限制执行并注册本角色工具。
  *
  * 工具分权靠"只注册本角色那几个"，不靠 `restrict({allow})`——restrict 只能遮蔽
  * **继承层**的名字，本作用域 register 进来的永远不在可限制名单里（ARCHITECTURE 11.7）。
@@ -65,6 +63,20 @@ export function makeSetup({ ctx, store, config, defineTool, role, state }) {
     }
 
     const allow = new Set(role.tools)
+    // restrict 只过滤继承层；CUA 等插件稍后在 agent 自己的作用域注册，仍然可见。
+    // guard 在该作用域的执行链上检查，任何未列入本角色白名单的调用都在执行前拒绝。
+    if (typeof agentCtx.tools?.guard !== 'function') {
+      throw new Error('S2 task setup requires tools.guard to block tools outside the role allowlist')
+    }
+    agentCtx.tools.guard((exec) => {
+      if (allow.has(exec?.name)) return undefined
+      return {
+        reason:
+          '这个工具不属于当前记忆整理任务。只使用本任务提供的 memory_* 工具完成整理并调用 memory_report；不要运行代码，也不要调用其他工具。',
+        info: { name: 'S2ToolDeniedError', code: 'S2_TOOL_DENIED' },
+      }
+    })
+
     for (const spec of buildS2ToolSpecs({ store, state, ctx, config })) {
       if (!allow.has(spec.name)) continue
       agentCtx.tools.register(defineTool(spec))

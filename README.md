@@ -107,10 +107,11 @@ This project authorizes [DSH Plugin](https://dsh-plugin.org/) to list this repos
 
 ### 架构速览
 
-- **S1 会话侧**：挂载 DSH 的 `agent/pre-step` 与 `agent/turn-stopping` 钩子。turn-stopping 抽取候选材料并保存会话指针与摘要；pre-step 用下一轮用户消息复核、升级或举旗。辅助调用不阻断主对话，也不向会话日志写入事件。S1 的 `detect`/`audit`/`verify`、S2 的 `scan`/`tidy` 旁挂调用使用 `ctx.llm.stream`，请求前登记事前预期，收到 usage 后记入插件当日/当月用量账本。
+- **S1 会话侧**：挂载 DSH 的 `agent/pre-step` 与 `agent/turn-stopping` 钩子。turn-stopping 抽取候选材料并保存会话指针与摘要；pre-step 用下一轮用户消息复核、升级或举旗。辅助调用不阻断主对话，也不向会话日志写入事件。S1 的 `detect`/`audit`/`verify`、S2 的 `scan`/`tidy` 旁挂调用使用 `ctx.llm.stream`，请求前登记事前预期，收到 usage 后按环节记入插件当日/当月用量账本。
 - **召回**：A 常驻层（owner 置顶文本 + 高价值记忆）、B 任务线层（会话索引与热条目）、C 按需层（`memory_search`/`memory_get`/`memory_use`）。使用事实 `exposed`/`read`/`picked`/`judged` 进入反馈与强化。
-- **S2 整理侧**：`src/s2/` 下是角色、队列、调度器、扫描、合并、整理与任务会话。单例、串行，优先级 `idle > backlog > timer`；触发方式 `idle`/`backlog`/`timer`/`manual`。每个角色一个槽位，但**每个任务新建独立 agent/会话**（`tluo-memory-task-v1-*`），结束即销毁并归档，不复用上一任务的历史。主代理每一步的 usage 以及 `scan`/`tidy` 的 usage 都计入运行明细与当日/当月账本。
-- **工具**：对话 agent 可用的 `memory_write`、`memory_search`、`memory_get`、`memory_use` 等；S2 角色共用 15 个整理工具（`memory_search`、`memory_get`、`memory_source`、`memory_save`、`memory_update`、`memory_merge`、`memory_split`、`memory_question`、`memory_forget`、`memory_confirm`、`memory_dismiss`、`memory_close_candidate`、`memory_report`、`memory_b_plan`、`memory_feedback`），运行时按角色白名单限制（集成测试捕获的 idle 角色可用工具为 13 个）。设置面板通过宿主桥 `/api/tluo-memory/rpc` 调用 `dashboard`、`config.save`、`models.list`、`ui.entryState`、`runs.list` 等白名单动作。
+- **S2 整理侧**：`src/s2/` 下是角色、队列、调度器、扫描、合并、整理与任务会话。单例、串行，优先级 `idle > backlog > timer`；触发方式 `idle`/`backlog`/`timer`/`manual`。每个角色一个槽位，但**每个任务新建独立 agent/会话**（`tluo-memory-task-v1-*`），结束即销毁并归档，不复用上一任务的历史。主代理每一步的 usage、其工具调用按实际工具名归因（同一步多工具以 `+` 连接），以及与主代理共用会话的上下文压缩摘要按 `compact` 单独记账；`scan`/`tidy` 按各自环节记账。都计入运行明细与当日/当月账本。
+- **自适应上下文压缩（只用 DSH 内置）**：插件的 bundle patch 启用 DSH 自带 `@deepseek-ai/dsh-compaction-basic`，配置 `auto:false`（不注册第二条全局自动路径）、`thresholdRatio:0.75`、`headroomTokens:0`、`maxTokens:4096`、`retainRatio:0.16`；本包自身不依赖第三方 `dsh-auto-compact`。插件在自身 `agent/pre-step` 监听中只处理 `tluo-memory-task-v1-*` 会话，调用内置 `compaction.compactIfNeeded`；阈值由内置引擎按本次实际路由的 `contextWindow` 与输出预留计算，所以会话整理用 32K 小模型、全库/工作区用 1M 模型时使用同一套策略，owner 改配后下一任务自动按新窗口生效，不写死模型名。该策略覆盖 32K 及以上窗口；摘要消耗按 `compact` 入账。服务不可用或压缩失败时 fail-open，不阻断整理。主对话不被本钩子接管，继续由 DSH preset 与已安装的 `dsh-auto-compact` 管理；**支持两者共存、不要求移除 `dsh-auto-compact`**。共存时两者触发同一个 DSH 内置引擎，不引入第二套压缩器；根后端策略以本包 patch 为准，因此需保持本包在 bundles 中后应用（当前安装顺序满足）。
+- **工具**：对话 agent 可用的 `memory_write`、`memory_search`、`memory_get`、`memory_use` 等；S2 角色共用 15 个整理工具（`memory_search`、`memory_get`、`memory_source`、`memory_save`、`memory_update`、`memory_merge`、`memory_split`、`memory_question`、`memory_forget`、`memory_confirm`、`memory_dismiss`、`memory_close_candidate`、`memory_report`、`memory_b_plan`、`memory_feedback`），运行时按角色白名单限制（集成测试捕获的 idle 角色可用工具为 13 个），并在任务作用域安装执行前 guard：即使 CUA 等插件后注册的工具仍出现在模型工具表里，实际调用也会被拒绝且不执行。待处理候选在提示里用本次任务的短编号 `C1`、`C2`…列出；`memory_close_candidate` 与 `memory_source(candidateId=…)` 直接接受短编号，并兼容旧的完整 id、漏/重复 `cand-` 前缀和唯一的前缀截短，找不到时明确返回未关闭，避免模型抄随机 id 后反复空转。设置面板通过宿主桥 `/api/tluo-memory/rpc` 调用 `dashboard`、`config.save`、`models.list`、`ui.entryState`、`runs.list` 等白名单动作。
 - **反馈、强化与遗忘**：反馈记录曝光/读取/采用与 idle 判定；按反馈调整 salience，低质量自动举旗；到期自动遗忘由独立每日巡检执行（`s2ForgetSweepEnabled`，默认开，纯程序不调用模型），只清理满足条件的非人工派生记忆，墓碑不含正文、摘要、关键词。
 - **人工保护**：`origin='owner'` 的原文、摘要、关键词与归属不可被 agent 改写、合并、归档或删除；人工与系统的合并必须由 owner 在面板批准。
 - **按窗口的请求预算**：每次模型调用，插件都按该次路由的模型 `contextWindow` 计算能装多少内容，不假设窗口固定为 32K。S2 请求预留最多 45% 给系统提示/常驻材料/工具定义、协议与封装余量约 10%、输出最多 20%，余下留给任务提示；实现上用字符数保守估算，是留有余量的边界，不是精确 tokenizer。S2 输出不得超过窗口 20%；其他辅助 JSON 调用的输出也按窗口 20% 封顶（显式配置只会更低）。缺少模型窗口元数据时按 32768 保守回退；S2 每任务仍新建一次会话，不沿用历史上下文。
@@ -121,23 +122,23 @@ This project authorizes [DSH Plugin](https://dsh-plugin.org/) to list this repos
 - 存储使用 DSH 本地 storage domain `tluo_memory`，当前 schema version 8，共 13 张表：`memories`、`candidates`、`progress`、`findings`、`runs`、`s2state`、`bplans`、`pins`、`feedback`、`feedbackstats`、`reinforce`、`forgetlog`、`mergeproposals`。不另起数据库或外部服务。
 - 插件只读取会话日志，不向会话日志追加事件；记忆与会话分离。会话日志解析依赖 DSH 的会话格式，升级 DSH 后需回归。
 - 自动触发默认关闭，避免空闲时产生模型调用；手动 S2 与自动整理会真实调用模型，面板在保存高风险/产生费用的配置前会要求确认。每日遗忘巡检是纯程序，不调用 LLM，与 S2 开关独立。
-- `s2state.usage` 分别保存本日/本月实际累计用量（优先上游 totalTokens，缺失时含缓存读写）及事前预期，`s2state.usageGuard` 保存暂停原因与确认时间；`runs.usage` 保存单次运行的主代理与辅助调用用量。检测到异常或护栏处于暂停状态后，旁挂调用与 S2（含手动）停止再发请求，直到在面板确认恢复。当前轮询清理/自动遗忘仍是纯程序，不会调用模型。
+- `s2state.usage` 分别保存本日/本月实际累计用量（优先上游 totalTokens，缺失时含缓存读写）、事前预期，以及当日 `byKind`、当月 `monthByKind` 按环节拆账（日切只重置日维度，月累计继续），`s2state.usageGuard` 保存暂停原因与确认时间；`runs.usage` 保存单次运行的实际用量、缓存读写与 `byKind`。面板总览的「模型用量（按环节）」展示今日/本月实际与各环节 token、调用次数，token 以 k/M 为单位（不足 1k 显示原数），不把预期当已花费；运行页与最近运行保留各自明细。旧账本没有 `byKind` 时仍按日/月合计展示。检测到异常或护栏处于暂停状态后，旁挂调用与 S2（含手动）停止再发请求，直到在面板确认恢复；owner 仍可在暂停卡片核对花费并手动继续（不改自动触发开关）。当前轮询清理/自动遗忘仍是纯程序，不会调用模型。
 - 模型调用只把插件构造的材料（会话片段、记忆/候选摘要等）发给所选模型通道，具体数据流向由 DSH provider 决定；本插件不自行联网。
 
 ### 开发与测试
 
 ```bash
-node test/unit.mjs       # 纯逻辑单测（当前 115 项断言）
+node test/unit.mjs       # 纯逻辑单测（当前 117 项断言；含按任务触发 DSH 内置压缩与窗口无关策略）
 node test/ui-client.mjs  # 面板客户端交互测试（7 组，无需浏览器）
 node test/audit-core.mjs     # 审计回归：确认原子性、合并锁内派生、遗忘持久意图与恢复、反馈凭据（31 项断言）
-node test/audit-lifecycle.mjs # 审计回归：扫描/归档/超时/游标/独立预算、用量护栏（46 项断言）
-node test/audit-ui.mjs       # 审计回归：常驻标签、预算 0、整理运行状态、申请单与暂停确认（15 组）
+node test/audit-lifecycle.mjs # 审计回归：扫描/归档/超时/游标/动态窗口预算、用量护栏、按环节用量（48 项断言）
+node test/audit-ui.mjs       # 审计回归：常驻标签、预算 0、整理运行状态、申请单、按环节用量与暂停确认（17 组）
 node test/e2e.mjs        # S1 离线端到端冒烟（需 Node >= 24 的 zstd；Node 22 可用下方 Electron 运行时执行）
 ```
 
-- Electron 插件冒烟与 S2 集成测试需要本机已安装 DSH，并使用其 Electron 运行时（`ELECTRON_RUN_AS_NODE=1`，Node.js >= 24）。命令形态：`ELECTRON_RUN_AS_NODE=1 "<DSH 可执行文件>" --import ./test/asar-loader.mjs test/plugin-smoke.mjs`（`test/s2-run.mjs` 同理）。`test/asar-loader.mjs` 中的 asar 根路径是安装位置相关的，其他机器运行前需按本机 DSH 安装位置调整。
-- 在 Windows 上直接用 `& "<DSH 可执行文件>" ...` 可能因 GUI 子系统没有捕获到输出；用 `Start-Process -Wait -RedirectStandardOutput/-RedirectStandardError` 并设置环境变量 `ELECTRON_RUN_AS_NODE=1` 可拿到退出码和输出。测试脚本内的 `test abort`/`s2 agent never called memory_report` 警告是集成测试刻意覆盖的中止/无报告路径，最终看 `S2 RUN OK` 与退出码 0。
-- 当前改动验证记录（2026-12-23）：unit 116 断言、ui-client 7 组、audit-core 31 项、audit-lifecycle 46 项、audit-ui 15 组全部通过；在 DSH 的 Electron 运行时（Node 24.22.3，带 zstd）下 `e2e` `SMOKE OK`、`PLUGIN SMOKE OK`、`S2 RUN OK`（退出码均为 0）。本机 PATH 默认 Node 22.13.1 不带 zstd，直接运行 `node test/e2e.mjs` 会因读不了会话日志而报 `no suitable session found`，不是业务失败。`test/probe-meta.mjs` 是维护者本地探测脚本，不纳入提交与发布包。
+- Electron 插件冒烟、S2 集成与压缩引擎契约测试需要本机已安装 DSH，并使用其 Electron 运行时（`ELECTRON_RUN_AS_NODE=1`，Node.js >= 24）。命令形态：`ELECTRON_RUN_AS_NODE=1 "<DSH 可执行文件>" --import ./test/asar-loader.mjs test/plugin-smoke.mjs`（`test/s2-run.mjs`、`test/compaction-engine.mjs` 同理）。`test/asar-loader.mjs` 中的 asar 根路径是安装位置相关的，其他机器运行前需按本机 DSH 安装位置调整。
+- 在 Windows 上直接用 `& "<DSH 可执行文件>" ...` 可能因 GUI 子系统没有捕获到输出；用 `Start-Process -Wait -RedirectStandardOutput/-RedirectStandardError` 并设置环境变量 `ELECTRON_RUN_AS_NODE=1` 可拿到退出码和输出。测试脚本内的 `test abort`/`s2 agent never called memory_report` 警告是集成测试刻意覆盖的中止/无报告路径，最终看 `S2 RUN OK` 与退出码 0；`test/s2-run.mjs` 还在真实 DSH 的 Cordis/ToolsService 上验证后注册的 `cua_run_code` 不被 `restrict` 遮蔽，但 guard 使执行器拒绝分发且工具体调用次数为 0。
+- 当前改动验证记录（2026-12-24）：unit 117 断言、ui-client 7 组、audit-core 31 项、audit-lifecycle 48 项、audit-ui 17 组全部通过；在 DSH 的 Electron 运行时（Node 24.22.3，带 zstd）下 `e2e` `SMOKE OK`、`PLUGIN SMOKE OK`、`S2 RUN OK`、`COMPACTION ENGINE OK`（退出码均为 0）。`test/compaction-engine.mjs` 用真实已安装的 `BasicCompactionEngine` 验证默认 65536 headroom 的 32K 失败可复现、同一模型无关策略在 32K/64K/128K/1M 窗口均通过预算计算，并验证真实 Cordis 可选注入只在 S2 会话触发。本机 PATH 默认 Node 22.13.1 不带 zstd，直接运行 `node test/e2e.mjs` 会因读不了会话日志而报 `no suitable session found`，不是业务失败。`test/probe-meta.mjs` 是维护者本地探测脚本，不纳入提交与发布包。
 - 目录：`src/` 宿主实现（config、config-meta、llm、hooks、store、ui-bridge、s2/、recall/、tools/ 等）；`client.js` 浏览器面板与样式；`cordis.patch.yml` 插件包声明；`test/` 测试。无构建产物，修改后直接跑测试。
 
 ### 维护者注意事项

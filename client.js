@@ -100,6 +100,70 @@ window.__ModuleLoader__.load({
       return Number.isFinite(n) ? Math.round(n * 100) + '%' : '—';
     }
 
+    function fmtTokens(v) {
+      const n = Math.max(0, Number.isFinite(Number(v)) ? Math.round(Number(v)) : 0);
+      if (n >= 1000000) return (Math.round(n / 10000) / 100) + 'M';
+      if (n >= 1000) {
+        const k = Math.round(n / 10) / 100;
+        return k >= 1000 ? (Math.round(n / 10000) / 100) + 'M' : k + 'k';
+      }
+      return String(n);
+    }
+
+    function fmtCount(v) {
+      const n = Number(v);
+      return Number.isFinite(n) ? Math.max(0, Math.round(n)).toLocaleString('zh-CN') : '0';
+    }
+
+    const KIND_LABEL = {
+      scan: '存量审查',
+      tidy: '关键词整理',
+      compact: '上下文压缩摘要',
+      answer: '未调用工具的回复',
+      's1.detect': '旁挂 · 候选检测',
+      's1.audit': '旁挂 · 记忆审计',
+      's1.verify': '旁挂 · 核验',
+      s1: '旁挂 · 辅助模型',
+      agent: '主整理（登记阶段）',
+      'agent-nudge': '收尾补推（登记阶段）',
+    };
+
+    function kindLabel(kind) {
+      const key = String(kind || 'unknown');
+      if (KIND_LABEL[key]) return KIND_LABEL[key];
+      if (key.startsWith('tool:')) return '工具 · ' + key.slice(5).split('+').join(' / ');
+      return key;
+    }
+
+    function usageLine(u) {
+      if (!u) return '尚未记账';
+      return fmtTokens(u.tokens) + ' tokens · ' + fmtCount(u.calls) + ' 次 · 输入 ' + fmtTokens(u.inputTokens) + ' · 输出 ' + fmtTokens(u.outputTokens) + ' · 缓存读 ' + fmtTokens(u.cacheReadTokens) + ' · 缓存写 ' + fmtTokens(u.cacheWriteTokens);
+    }
+
+    function kindLine(byKind) {
+      return Object.entries(byKind || {})
+        .sort((a, b) => (Number(b[1]?.tokens) || 0) - (Number(a[1]?.tokens) || 0))
+        .map(([kind, u]) => kindLabel(kind) + ' ' + fmtTokens(u?.tokens) + ' tokens / ' + fmtCount(u?.calls) + ' 次')
+        .join('；');
+    }
+
+    function UsageKinds({ daily, monthly }) {
+      const d = daily || {};
+      const m = monthly || {};
+      const kinds = [...new Set([...Object.keys(d), ...Object.keys(m)])]
+        .sort((a, b) => (Number(d[b]?.tokens) || Number(m[b]?.tokens) || 0) - (Number(d[a]?.tokens) || Number(m[a]?.tokens) || 0));
+      if (kinds.length === 0) return h('div', { className: 'tluo-mem-muted tluo-mem-small' }, '尚无按环节记账的调用。');
+      return h('div', { className: 'tluo-mem-list-sm' }, kinds.map((kind) => {
+        const day = d[kind] || {};
+        const month = m[kind] || {};
+        return h('div', { className: 'tluo-mem-list-item', key: kind },
+          h('div', { className: 'tluo-mem-row' },
+            h('strong', null, kindLabel(kind)),
+            h('span', { className: 'tluo-mem-mono tluo-mem-small' }, '今日 ' + fmtTokens(day.tokens) + ' tokens / ' + fmtCount(day.calls) + ' 次 · 本月 ' + fmtTokens(month.tokens) + ' tokens / ' + fmtCount(month.calls) + ' 次')),
+          day.calls ? h('div', { className: 'tluo-mem-muted tluo-mem-small' }, '今日输入 ' + fmtTokens(day.inputTokens) + ' · 输出 ' + fmtTokens(day.outputTokens) + ' · 缓存读 ' + fmtTokens(day.cacheReadTokens) + ' · 缓存写 ' + fmtTokens(day.cacheWriteTokens)) : null);
+      }));
+    }
+
     function clamp01Text(v) {
       const s = String(v ?? '').trim();
       if (s === '') return '';
@@ -255,6 +319,8 @@ window.__ModuleLoader__.load({
       const s2 = data.s2 || {};
       const lastRun = s2.lastRun;
       const state = s2.state || {};
+      const usage = s2.usage || {};
+      const monthUsage = usage.monthTotal || {};
       return h('div', { className: 'tluo-mem-stack' },
         !s2.autoTriggers || !s2.enabled
           ? h('div', { className: 'tluo-mem-banner tluo-mem-banner-warn' },
@@ -287,13 +353,21 @@ window.__ModuleLoader__.load({
                 h('div', { className: 'tluo-mem-row' },
                   h('div', null, h(Badges, { items: [[ROLE_LABEL[lastRun.role] || lastRun.role || '整理', 'info'], [RUN_STATUS[lastRun.status] || lastRun.status || '—', lastRun.status === 'completed' ? 'good' : lastRun.status === 'failed' ? 'bad' : 'warn']] })),
                   h('span', { className: 'tluo-mem-muted tluo-mem-small' }, lastRun.runId || '')),
-                h('div', { className: 'tluo-mem-small' }, '改动 ' + (lastRun.changes ?? 0) + ' 条 · 产生发现 ' + (lastRun.findings ?? 0) + ' 条' + (lastRun.detail ? ' · ' + lastRun.detail : '')))
+                h('div', { className: 'tluo-mem-small' }, '改动 ' + (lastRun.changes ?? 0) + ' 条 · 产生发现 ' + (lastRun.findings ?? 0) + ' 条' + (lastRun.detail ? ' · ' + lastRun.detail : '')),
+                h('div', { className: 'tluo-mem-muted tluo-mem-small' }, '本次用量：' + usageLine(lastRun.usage)))
             : h('div', { className: 'tluo-mem-muted' }, '整理任务尚未在本进程运行，或历史运行尚未加载。可到「整理运行」查看最近运行。'),
           h('div', { className: 'tluo-mem-kv tluo-mem-small tluo-mem-muted' },
             h('span', null, '上次巡检 ' + fmtAgo(state.lastFullScanAt)),
             h('span', null, '上次积压检查 ' + fmtAgo(state.lastBacklogScanAt)),
             h('span', null, '上次空闲检查 ' + fmtAgo(state.lastIdleScanAt)),
             state.lastCollectError ? h('span', { className: 'tluo-mem-text-bad' }, '采集错误：' + state.lastCollectError) : null)),
+        h(Card, { title: '模型用量（按环节）', sub: '仅统计记忆插件的模型调用；主整理的一次调用按其实际选择的工具归因，上下文压缩按 summary 事件单独记账。' },
+          h('div', { className: 'tluo-mem-grid' },
+            h(Stat, { label: '今日用量', value: fmtTokens(usage.tokens) + ' tokens', hint: usageLine(usage), tone: usage.paused ? 'warn' : '' }),
+            h(Stat, { label: '本月用量', value: fmtTokens(monthUsage.tokens) + ' tokens', hint: usageLine(monthUsage) }),
+            h(Stat, { label: '日实际 / 预期', value: usage.ratio && usage.ratio.day ? usage.ratio.day + ' 倍' : '尚无预期', hint: '今日预期约 ' + fmtTokens(usage.planned && usage.planned.day && usage.planned.day.tokens) + ' tokens；月预期约 ' + fmtTokens(usage.planned && usage.planned.month && usage.planned.month.tokens) + ' tokens。大幅偏离时暂停记忆模型调用。', tone: usage.paused ? 'bad' : '' })),
+          h('div', { className: 'tluo-mem-muted tluo-mem-small' }, (usage.day || '今日') + ' 各环节用量（本月 ' + (usage.month || '—') + ' 对照）'),
+          h(UsageKinds, { daily: usage.byKind, monthly: usage.monthByKind })),
         h(Card, { title: '自动遗忘定时器', sub: '独立于 S2 的纯程序维护，不调用模型；你不需要打开会话或整理即可触发。',
           actions: h(Btn, { size: 'sm', onClick: () => openTab('forget') }, '遗忘清理') },
           timer
@@ -691,6 +765,7 @@ window.__ModuleLoader__.load({
       const workspaces = data.workspaces || [];
       const s2 = data.s2 || {};
       const state = s2.state || {};
+      const paused = !!(state.usageGuard && state.usageGuard.paused);
       // running 是布尔值；snapshot 是各角色槽位的明细（空闲时也存在），二者分开消费。
       const running = s2.running === true;
       const snapshot = s2.snapshot ?? null;
@@ -703,12 +778,21 @@ window.__ModuleLoader__.load({
       useEffect(() => { load(); }, [load]);
       useEffect(() => { if (data.recentRuns && runs.length === 0) setRuns(data.recentRuns); }, [data.recentRuns]);
       async function start() {
-        if (!window.confirm('将立即调用模型执行整理任务，可能产生模型调用费用并持续一段时间。\n\n当前范围：' + (scope === 'workspace' ? '工作区 · ' + cwd : scope === 'session' ? '会话 · ' + sessionId : '全库（可能较久）') + '\n\n确定提交？')) return;
+        const pausedNotice = paused
+          ? '记忆模型调用因花费明显高于事前预期而暂停中。\n\n继续本次整理会先接受当前实际花费为新的事前预期基线、解除暂停，然后提交本次整理。\n如果自动触发已开启，解除暂停后自动整理也会恢复；本操作不会改动自动触发开关。\n\n'
+          : '';
+        if (!window.confirm(pausedNotice + '将立即调用模型执行整理任务，可能产生模型调用费用并持续一段时间。\n\n当前范围：' + (scope === 'workspace' ? '工作区 · ' + cwd : scope === 'session' ? '会话 · ' + sessionId : '全库（可能较久）') + '\n\n确定提交？')) return;
         setBusy(true); setError('');
         try {
           const r = await rpc('run.start', { scope, sessionId: sessionId.trim(), cwd: cwd.trim() });
           setLastTrigger(r);
-          flash('整理请求已提交：' + (r && (r.status || (r.accepted ? 'accepted' : 'queued')) || '已受理'));
+          if (r && r.accepted === false) {
+            const reason = r.detail || r.status || '未受理';
+            setError('未提交整理：' + reason);
+            flash('未提交整理：' + reason, 'bad');
+          } else {
+            flash('整理请求已提交：' + (r && (r.status || (r.accepted ? 'accepted' : 'queued')) || '已受理'));
+          }
           refresh();
           setTimeout(() => { load(); refresh(); }, 1200);
         } catch (err) { setError((err && err.message) || String(err)); flash((err && err.message) || String(err), 'bad'); }
@@ -728,10 +812,13 @@ window.__ModuleLoader__.load({
           snapshot
             ? h('pre', { className: 'tluo-mem-pre' }, JSON.stringify(snapshot, null, 2))
             : h('div', { className: 'tluo-mem-muted' }, '当前进程没有运行快照。')),
-        h(Card, { title: '手动触发整理', sub: s2.enabled ? '手动入口不依赖 s2AutoTriggers；仅在你点击并确认后调用。owner 请求优先级高于自动任务，但不会打断正在执行的整理轮。' : 'S2 已关闭，无法触发。' },
+        h(Card, { title: '手动触发整理', sub: s2.enabled ? (paused ? '用量异常暂停中，但 owner 仍可从这里明确确认后继续本次整理。' : '手动入口不依赖 s2AutoTriggers；仅在你点击并确认后调用。owner 请求优先级高于自动任务，但不会打断正在执行的整理轮。') : 'S2 已关闭，无法触发。' },
           !data.maintenanceAvailable || !s2.enabled
             ? h('div', { className: 'tluo-mem-muted' }, '维护接口不可用或 S2 未启用。')
             : h('div', { className: 'tluo-mem-stack-sm' },
+                paused ? h('div', { className: 'tluo-mem-banner tluo-mem-banner-warn', role: 'status' },
+                  h('strong', null, '花费异常暂停中，仍可从本页手动继续'),
+                  h('span', null, '点击下方按钮并确认，会把当前实际花费接受为新基线并解除暂停，然后提交本次整理。若自动触发已开启，它也会恢复；本操作不会改动自动触发开关。')) : null,
                 h('div', { className: 'tluo-mem-form-grid' },
                   h(Field, { label: '范围' },
                     h('select', { className: 'tluo-mem-input', value: scope, onChange: (e) => { setScope(e.target.value); }, disabled: busy },
@@ -747,7 +834,7 @@ window.__ModuleLoader__.load({
                           h('input', { className: 'tluo-mem-input', value: sessionId, onChange: (e) => setSessionId(e.target.value), placeholder: 'session-…', disabled: busy }))
                       : h('div', { className: 'tluo-mem-muted tluo-mem-small tluo-mem-self-center' }, '全库整理会按游标分页观察所有打开的会话，耗时和调用量最大。')),
                 h('div', { className: 'tluo-mem-actions tluo-mem-actions-end' },
-                  h(Btn, { tone: 'primary', onClick: start, disabled: busy || (scope === 'workspace' && !cwd.trim()) || (scope === 'session' && !sessionId.trim()) }, busy ? '提交中…' : '开始整理…')),
+                  h(Btn, { tone: 'primary', onClick: start, disabled: busy || (scope === 'workspace' && !cwd.trim()) || (scope === 'session' && !sessionId.trim()) }, busy ? '提交中…' : paused ? '核对花费并继续整理…' : '开始整理…')),
                 lastTrigger ? h('div', { className: 'tluo-mem-note' }, '最近一次手动请求回执：' + JSON.stringify(lastTrigger)) : null)),
         error ? h(ErrorBox, { message: error, onRetry: () => { load(); refresh(); } }) : null,
         h(Card, { title: '最近整理运行（最多 50 条）', sub: '只展示元数据，不展示 prompt 或模型输出原文。',
@@ -758,6 +845,7 @@ window.__ModuleLoader__.load({
               h(Badges, { items: [[RUN_STATUS[r.status] || r.status || '—', r.status === 'completed' ? 'good' : r.status === 'failed' ? 'bad' : r.status === 'running' ? 'warn' : 'neutral'], [ROLE_LABEL[r.role] || r.role || '—', 'info']] })),
             h('div', { className: 'tluo-mem-small' },
               fmtDate(r.startedAt) + (r.endedAt ? ' · 用时 ' + fmtDuration(r.endedAt - r.startedAt) : '') + ' · 改动 ' + (r.changes ?? 0) + ' · 发现 ' + (r.findings ?? 0) + (r.scan ? ' · 扫描 ' + r.scan.scanned + (r.scan.error ? '（错误：' + r.scan.error + '）' : '') : '')),
+            r.usage ? h('div', { className: 'tluo-mem-muted tluo-mem-small' }, '用量：' + usageLine(r.usage) + (r.usage.byKind && Object.keys(r.usage.byKind).length ? '。环节：' + kindLine(r.usage.byKind) : '')) : null,
             r.detail ? h('div', { className: 'tluo-mem-muted tluo-mem-small' }, r.detail) : null)))));
     }
 
@@ -1173,10 +1261,10 @@ window.__ModuleLoader__.load({
       const usageGuard = data.s2 && data.s2.state && data.s2.state.usageGuard;
       const guardBanner = usageGuard && usageGuard.paused
         ? h('div', { className: 'tluo-mem-banner tluo-mem-banner-warn', role: 'alert' },
-            h('strong', null, '记忆模型调用已暂停，等你确认花费'),
+            h('strong', null, '记忆模型调用因花费异常已暂停'),
             h('div', null, usageGuard.reason || '实际花费明显高于事前预期。'),
             h('div', { className: 'tluo-mem-muted tluo-mem-small' },
-              '暂停覆盖自动整理、手动整理与对话旁挂调用；不会中断正在生成的主对话。' +
+              '自动整理与对话旁挂调用保持暂停；你仍可点此按钮确认，或到「整理运行」页手动继续本次整理。这个确认会接受当前实际花费为新基线并解除全局暂停；若自动触发已开启，它也会恢复。不会中断正在生成的主对话。' +
               (usageGuard.at ? '触发时间：' + fmtDate(usageGuard.at) + '。' : '')),
             h('span', { className: 'tluo-mem-muted tluo-mem-small' },
               '请先核对用量或模型账单；确认接受本次花费后，再恢复记忆调用。'),

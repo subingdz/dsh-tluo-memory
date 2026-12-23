@@ -19,7 +19,7 @@ import { collectWorkspaces } from '../src/s2/sources.js'
 import { runScan, detectBacklog } from '../src/s2/scan.js'
 import { resolveMergeRoute } from '../src/s2/merge.js'
 import { buildS2ToolSpecs, buildRecallToolSpecs } from '../src/s2/tools.js'
-import { createState } from '../src/s2/task.js'
+import { createState, resetState } from '../src/s2/task.js'
 import { ROLES } from '../src/s2/roles.js'
 import { revertWorkspaceMemories } from '../src/s2/archive.js'
 import { makeResident } from '../src/recall/resident.js'
@@ -37,6 +37,7 @@ import { createForgetSweeper, forgetSweepInterval, FORGET_SWEEP_INTERVAL_MS, FOR
 import { createMergeProposalApi } from '../src/merge-proposals.js'
 import { createUiBridge, createUiRoute, registerUiBridge, bridgeAuthRejection, UI_RPC_PATH } from '../src/ui-bridge.js'
 import { CONFIG_FIELDS, CONFIG_GROUPS, configSnapshot, validateConfigPatch, configField } from '../src/config-meta.js'
+import { createS2CompactionHook, registerS2Compaction, S2_COMPACTION_POLICY } from '../src/s2/compaction.js'
 
 let pass = 0
 let chain = Promise.resolve()
@@ -4225,6 +4226,116 @@ await ta('试跑回归：候选短 id 补全、无效 id 报错、candidateId �
     .find((x) => x.name === 'memory_source').execute({ sessionId: 'has-events', seqStart: 20, seqEnd: 30 })
   assert.match(outOfRange.text, /seq 范围是 1–7，不含 20–30/)
   assert.match(outOfRange.text, /candidateId 直接定位/)
+
+  // 真机模型会把 17 位随机候选 id 抄错成截短或重复前缀；任务清单改用 C1、C2 短编号，
+  // 工具还兼容那些抄写变体，避免反复报错空转。
+  for (const id of [idA, idB]) await store.patchCandidate(id, { stage: 'pending' })
+  resetState(state, {
+    role: 'backlog',
+    pending: [
+      { id: idA, turn: 3, seqStart: 2, seqEnd: 6, topic: '登录重试' },
+      { id: idB, turn: 3, seqStart: 1, seqEnd: 7, topic: '登录重试' },
+    ],
+  })
+  assert.equal(state.pending[0].alias, 'C1')
+  assert.equal(state.pending[1].alias, 'C2')
+  closed = await close.execute({ ids: ['C1', 'cand-111122223333', 'c1'], action: 'accepted' })
+  assert.equal(closed.closed, 1)
+  assert.equal(store.candidates.get(idA).stage, 'audited')
+  const byAlias = await source.execute({ candidateId: 'C2' })
+  assert.equal(byAlias.found, true)
+  closed = await close.execute({ ids: ['cand-cand-444455556666', 'cand-111122'], action: 'rejected' })
+  assert.deepEqual(closed, { closed: 2, stage: 'rejected', missing: [] })
+  assert.equal(store.candidates.get(idB).stage, 'rejected')
+})
+
+t('S2 adaptive compaction: only own task sessions trigger DSH built-in compaction, with a model-independent window policy', async () => {
+  const taskId = 'tluo-memory-task-v1-11111111-1111-4111-8111-111111111111'
+  const controller = new AbortController()
+  const calls = []
+  const failures = []
+  const compaction = {
+    async compactIfNeeded(agent, trigger, signal) {
+      calls.push({ agent, trigger, signal })
+      if (agent.fail) throw new Error('compaction unavailable')
+      return { summarySeq: 1 }
+    },
+  }
+  const hook = createS2CompactionHook({
+    compaction,
+    onError: (err, agent) => failures.push([err.message, agent.session.id]),
+  })
+  let nextCalls = 0
+  const next = async () => {
+    nextCalls++
+    return { kind: 'continue' }
+  }
+  const own = { session: { id: taskId } }
+  assert.deepEqual(await hook({ agent: own, signal: controller.signal }, next), { kind: 'continue' })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].agent, own)
+  assert.equal(calls[0].trigger, 'pressure')
+  assert.equal(calls[0].signal, controller.signal)
+  assert.equal(nextCalls, 1)
+
+  await hook({ agent: { session: { id: 'session-user-main' } }, signal: controller.signal }, next)
+  assert.equal(calls.length, 1, 'non-S2 sessions must be left to DSH preset/host compaction')
+  const aborted = new AbortController()
+  aborted.abort()
+  await hook({ agent: own, signal: aborted.signal }, next)
+  assert.equal(calls.length, 1, 'an aborted step must not start a compaction call')
+  assert.equal(nextCalls, 3, 'every skipped path must still call next exactly once')
+
+  const bad = { session: { id: taskId }, fail: true }
+  await hook({ agent: bad, signal: controller.signal }, next)
+  await hook({ agent: bad, signal: controller.signal }, next)
+  assert.deepEqual(failures, [['compaction unavailable', taskId]], 'failed maintenance compaction is fail-open and warned once per task')
+  assert.equal(nextCalls, 5)
+  assert.equal((await createS2CompactionHook({ compaction: null })({ agent: own, signal: controller.signal }, next))?.kind, 'continue')
+
+  let injected
+  let listener
+  const fakeCtx = {
+    inject(names, callback) {
+      injected = names
+      callback({ get: (name) => (name === 'compaction' ? compaction : undefined), on: (name, fn) => { listener = { name, fn } } })
+    },
+  }
+  assert.equal(registerS2Compaction(fakeCtx), true)
+  assert.deepEqual(injected, ['compaction'])
+  assert.equal(listener.name, 'agent/pre-step')
+  assert.equal(typeof listener.fn, 'function')
+  let noServiceHook = false
+  registerS2Compaction({ inject(_names, callback) { callback({ get: () => undefined, on() { noServiceHook = true } }) } })
+  assert.equal(noServiceHook, false, 'missing built-in compaction service must degrade without registering')
+
+  const policy = S2_COMPACTION_POLICY
+  assert.deepEqual(policy, { auto: false, thresholdRatio: 0.75, headroomTokens: 0, maxTokens: 4096, retainRatio: 0.16 })
+  assert.equal(Object.hasOwn(policy, 'provider'), false)
+  assert.equal(Object.hasOwn(policy, 'model'), false)
+  const spec = (contextWindow, reservedOutput) => {
+    const pressureBudget = contextWindow - reservedOutput - policy.headroomTokens
+    assert.ok(pressureBudget > 0)
+    const threshold = Math.floor(Math.min(contextWindow * policy.thresholdRatio, pressureBudget))
+    const retained = Math.floor((contextWindow - reservedOutput) * policy.retainRatio)
+    return { threshold, retained, pressureBudget }
+  }
+  assert.deepEqual(spec(32768, 6553), { threshold: 24576, retained: 4194, pressureBudget: 26215 })
+  assert.deepEqual(spec(1048576, 32000), { threshold: 786432, retained: 162652, pressureBudget: 1016576 })
+  for (const [window, output] of [[32768, 6553], [65536, 13107], [131072, 26214], [1048576, 32000]]) {
+    const { threshold, retained, pressureBudget } = spec(window, output)
+    assert.equal(pressureBudget > 0, true, `positive pressure budget for ${window}`)
+    assert.equal(threshold > retained + policy.maxTokens, true, `worst-case summary + tail should fit under the trigger for ${window}`)
+    assert.equal(threshold + policy.maxTokens <= window - 1024, true, `summary input + output leaves room in the window for ${window}`)
+    assert.equal(threshold < window, true, `window ${window} keeps headroom before the trigger`)
+  }
+  const yaml = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
+  assert.match(yaml, /id: compaction-basic[\s\S]*disabled: false[\s\S]*auto: false[\s\S]*thresholdRatio: 0\.75[\s\S]*headroomTokens: 0[\s\S]*maxTokens: 4096[\s\S]*retainRatio: 0\.16/)
+  assert.doesNotMatch(yaml, /modelPolicies\s*:|extensionModels\s*:|group\/free|s2(?:Idle|Backlog|Timer)/, 'the compaction policy must not be pinned to model names or role routes')
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.equal(pkg.dependencies['dsh-auto-compact'], undefined)
+  assert.equal(pkg.peerDependencies['dsh-auto-compact'], undefined)
+  assert.equal(pkg.optionalDependencies?.['dsh-auto-compact'], undefined)
 })
 
 await chain

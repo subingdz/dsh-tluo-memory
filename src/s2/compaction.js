@@ -1,0 +1,89 @@
+/**
+ * S2 任务的上下文压缩入口。
+ *
+ * 真正的摘要、按路由窗口计算阈值、保留近期消息和上下文替换全部由 DSH 内置
+ * `compaction` 服务完成（`@deepseek-ai/dsh-compaction-basic`）；本插件只做两件事：
+ *  1) 只在 S2 自建的一次性任务会话上触发，不接管主对话或用户的其它 agent；
+ *  2) 每个步骤前调用内置 `compactIfNeeded`，由内置引擎按本次路由的
+ *     `contextWindow`、输出预留和 token 水位决定是否压缩。
+ *
+ * 根压缩后端的 `auto` 必须关闭，避免它又给其它会话装一份自动监听；S2 也不依赖
+ * 第三方的 `dsh-auto-compact` 触发器。服务不存在时 fail-open：不压缩、不拦主流程。
+ */
+import { warn } from '../util/log.js'
+import { isTaskSessionId } from './mid.js'
+
+/**
+ * 写入 bundle patch 的 DSH 内置压缩策略。所有模型共用同一份窗口比例策略；
+ * 不写死模型名或具体窗口。绝对 headroom 始终为 0，避免它在一个更小的窗口上
+ * 把压力预算吃完；压力阈值仍由内置引擎按真实 `contextWindow` 计算，摘要输出
+ * 上限和保留比例是跨窗口的安全上限。该组数值覆盖 32K 及以上的模型窗口；
+ * 摘要请求本身也要容纳当前上下文和输出上限，更小窗口需要另行评估。
+ */
+export const S2_COMPACTION_POLICY = Object.freeze({
+  auto: false,
+  thresholdRatio: 0.75,
+  headroomTokens: 0,
+  maxTokens: 4096,
+  retainRatio: 0.16,
+})
+
+/**
+ * 生成 `agent/pre-step` waterfall 监听器。只有成功的压缩或普通放行；任何压缩
+ * 异常都只记录一次，并必须调用 `next()`，不能因维护性压缩中断整理。
+ *
+ * @param {{ compaction?: { compactIfNeeded?: Function }, onError?: (err: unknown, agent?: object) => void }} options
+ */
+export function createS2CompactionHook({ compaction, onError } = {}) {
+  const warned = new WeakSet()
+  return async function s2CompactionPreStep(payload, next) {
+    const signal = payload?.signal
+    const agent = payload?.agent
+    if (
+      signal &&
+      typeof signal.aborted === 'boolean' &&
+      !signal.aborted &&
+      isTaskSessionId(agent?.session?.id) &&
+      typeof compaction?.compactIfNeeded === 'function'
+    ) {
+      try {
+        await compaction.compactIfNeeded(agent, 'pressure', signal)
+      } catch (err) {
+        if (!signal.aborted && agent && !warned.has(agent)) {
+          warned.add(agent)
+          try {
+            onError?.(err, agent)
+          } catch {
+            /* logging must never break the step */
+          }
+        }
+      }
+    }
+    return next()
+  }
+}
+
+/**
+ * 在宿主提供内置 `compaction` 服务时注册 S2 压缩检查。没有该服务或当前 DSH
+ * 不暴露可选注入时直接跳过，保持记忆整理可运行。
+ *
+ * @param {object} ctx Cordis 插件上下文
+ * @returns {boolean} 是否向宿主安排了可选注入
+ */
+export function registerS2Compaction(ctx) {
+  if (typeof ctx?.inject !== 'function') return false
+  ctx.inject(['compaction'], (sctx) => {
+    const compaction = (typeof sctx?.get === 'function' ? sctx.get('compaction') : undefined) ?? sctx?.compaction
+    if (!compaction || typeof compaction.compactIfNeeded !== 'function') return
+    const target = typeof sctx?.on === 'function' ? sctx : ctx
+    if (typeof target?.on !== 'function') return
+    target.on(
+      'agent/pre-step',
+      createS2CompactionHook({
+        compaction,
+        onError: (err) => warn(ctx, 's2 adaptive compaction failed', err),
+      }),
+    )
+  })
+  return true
+}

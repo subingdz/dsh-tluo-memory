@@ -56,11 +56,11 @@ export function normalizeUsage(u) {
   const cacheWriteTokens = num(u?.cacheWriteTokens)
   const explicit = num(u?.totalTokens)
   const totalTokens = explicit || inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens
-  return { inputTokens, outputTokens, cacheReadTokens, totalTokens }
+  return { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, totalTokens }
 }
 
 export function emptyCounter() {
-  return { calls: 0, tokens: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 }
+  return { calls: 0, tokens: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }
 }
 
 function emptyPlan() {
@@ -85,6 +85,7 @@ export function addCounter(base, usage) {
   c.inputTokens += u.inputTokens
   c.outputTokens += u.outputTokens
   c.cacheReadTokens += u.cacheReadTokens
+  c.cacheWriteTokens += u.cacheWriteTokens
   return c
 }
 
@@ -110,6 +111,8 @@ export function usageSummary(state = {}, _config = {}, now = Date.now()) {
     ...actualDay,
     monthTotal: actualMonth,
     byRole: sameDay && u.byRole ? u.byRole : {},
+    byKind: sameDay && u.byKind ? u.byKind : {},
+    monthByKind: sameMonth && u.monthByKind ? u.monthByKind : {},
     planned: { day: planDay, month: planMonth },
     ratio: { day: ratio(actualDay, planDay), month: ratio(actualMonth, planMonth) },
     guard,
@@ -156,6 +159,8 @@ export function beginTask(ctx, { role, controller = null } = {}) {
     inputTokens: 0,
     outputTokens: 0,
     cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    byKind: {},
     plannedTokens: 0,
     plannedCalls: 0,
     exceeded: null,
@@ -164,13 +169,15 @@ export function beginTask(ctx, { role, controller = null } = {}) {
 }
 
 export function meterUsage(meter) {
-  if (!meter) return { calls: 0, tokens: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 }
+  if (!meter) return { calls: 0, tokens: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, byKind: {} }
   return {
     calls: meter.calls,
     tokens: meter.tokens,
     inputTokens: meter.inputTokens,
     outputTokens: meter.outputTokens,
     cacheReadTokens: meter.cacheReadTokens,
+    cacheWriteTokens: meter.cacheWriteTokens || 0,
+    byKind: { ...(meter.byKind || {}) },
   }
 }
 
@@ -261,6 +268,11 @@ export async function recordModelUsage(ctx, meter, { role = 'unknown', kind = 'u
     meter.inputTokens += u.inputTokens
     meter.outputTokens += u.outputTokens
     meter.cacheReadTokens += u.cacheReadTokens
+    meter.cacheWriteTokens = (meter.cacheWriteTokens || 0) + u.cacheWriteTokens
+    meter.byKind ||= {}
+    const category = String(kind || 'unknown')
+    const prior = meter.byKind[category] || emptyCounter()
+    meter.byKind[category] = addCounter(prior, u)
   }
   const h = handlerOf(ctx)
   let ledger = null
@@ -330,7 +342,8 @@ export function usageFromSession(session, afterSeq = -Infinity) {
   const out = emptyCounter()
   for (const e of events) {
     if (!e || (typeof e.seq === 'number' && e.seq <= afterSeq)) continue
-    if (e.type !== 'assistant/message') continue
+    const kind = eventUsageKind(e)
+    if (!kind) continue
     const u = normalizeUsage(e.data?.usage)
     if (!u.totalTokens && !u.inputTokens && !u.outputTokens) continue
     out.calls += 1
@@ -338,8 +351,22 @@ export function usageFromSession(session, afterSeq = -Infinity) {
     out.inputTokens += u.inputTokens
     out.outputTokens += u.outputTokens
     out.cacheReadTokens += u.cacheReadTokens
+    out.cacheWriteTokens += u.cacheWriteTokens
+    out.byKind ||= {}
+    out.byKind[kind] = addCounter(out.byKind[kind], u)
   }
   return out
+}
+
+function eventUsageKind(e) {
+  if (e?.type === 'compaction/summary') return 'compact'
+  if (e?.type !== 'assistant/message') return null
+  const content = e.data?.message?.content
+  if (!Array.isArray(content)) return 'answer'
+  const names = [...new Set(content
+    .filter((block) => block?.type === 'tool-call' && typeof block.name === 'string')
+    .map((block) => block.name))]
+  return names.length ? 'tool:' + names.sort().join('+') : 'answer'
 }
 
 /** Turn a subagent session delta into metered calls, one assistant/message at a time. */
@@ -359,12 +386,13 @@ export async function sampleAgentUsage(ctx, meter, session, afterSeq, state = {}
   }
   for (const e of events) {
     if (!e || typeof e.seq !== 'number' || e.seq <= afterSeq) continue
-    if (e.type !== 'assistant/message') continue
+    const kind = eventUsageKind(e)
+    if (!kind) continue
     const key = String(e.seq)
     if (state.seen?.has(key)) continue
     state.seen ||= new Set()
     state.seen.add(key)
-    await recordModelUsage(ctx, meter, { role: meter?.role, kind: 'agent', usage: e.data?.usage })
+    await recordModelUsage(ctx, meter, { role: meter?.role, kind, usage: e.data?.usage })
   }
   return state
 }

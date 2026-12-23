@@ -13,7 +13,7 @@ import { collectWorkspaces, normalizePath, readOpenWorkspaces, querySessionRows 
 import { completeJson } from '../src/llm.js'
 import { runOnce, makeScheduler } from '../src/s2/scheduler.js'
 import { createManualMemoryApi } from '../src/manual.js'
-import { localDayKey, initUsage, dynamicRequestBudget, normalizeUsage, sampleAgentUsage } from '../src/s2/budget.js'
+import { localDayKey, initUsage, dynamicRequestBudget, normalizeUsage, sampleAgentUsage, beginTask, meterUsage } from '../src/s2/budget.js'
 import { createMaintenanceApi } from '../src/maintenance.js'
 
 let passed = 0
@@ -898,7 +898,7 @@ function makeSchedulerFixture({ tidyStream, coreHang = false, openWorkspaces = [
         }
         await opts.setup({
           systemPrompt: { section() {}, getSectionOrder() { return 10 } },
-          tools: { restrict() {}, register(spec) { registered.set(spec.name, spec) } },
+          tools: { restrict() {}, guard() {}, register(spec) { registered.set(spec.name, spec) } },
         }, agent)
         agents.set(opts.sessionId, agent)
         return { agent, async dispose() { agents.delete(opts.sessionId) } }
@@ -1473,6 +1473,116 @@ await t('token guard: usage emitted before a stream error is still reported', as
     /upstream failed after charging/,
   )
   assert.equal(observed, 123, 'failed model calls must still contribute their reported usage')
+})
+
+await t('usage detail: every tool call and compaction summary is attributed by stage and counted in day/month ledgers', async () => {
+  const { store } = makeStore()
+  const config = schedConfig()
+  const { ctx } = fakeLlmCtx(constStream({ ok: true }))
+  initUsage(ctx, { store, config })
+  const now = Date.now()
+  await store.planUsage({
+    day: localDayKey(now),
+    month: localDayKey(now).slice(0, 7),
+    role: 'timer', kind: 'agent', tokens: 1000000, calls: 10, now,
+  })
+  const events = [
+    {
+      seq: 1, type: 'assistant/message',
+      data: {
+        message: { content: [{ type: 'tool-call', id: 'c1', name: 'memory_search', arguments: '{}' }] },
+        usage: { inputTokens: 100, outputTokens: 20, cacheReadTokens: 30, cacheWriteTokens: 40 },
+      },
+    },
+    {
+      seq: 2, type: 'compaction/summary',
+      data: { usage: { inputTokens: 50, outputTokens: 10, cacheReadTokens: 5, cacheWriteTokens: 7 } },
+    },
+    {
+      seq: 3, type: 'assistant/message',
+      data: {
+        message: {
+          content: [
+            { type: 'tool-call', id: 'c2', name: 'memory_search', arguments: '{}' },
+            { type: 'tool-call', id: 'c3', name: 'memory_get', arguments: '{}' },
+          ],
+        },
+        usage: { totalTokens: 80, inputTokens: 40, outputTokens: 20, cacheReadTokens: 10, cacheWriteTokens: 10 },
+      },
+    },
+  ]
+  const session = { snapshotEvents() { return events } }
+  const meter = beginTask(ctx, { role: 'timer' })
+  const seen = {}
+  await sampleAgentUsage(ctx, meter, session, 0, seen)
+  assert.deepEqual(meterUsage(meter), {
+    calls: 3, tokens: 342, inputTokens: 190, outputTokens: 50, cacheReadTokens: 45, cacheWriteTokens: 57,
+    byKind: {
+      'tool:memory_search': { calls: 1, tokens: 190, inputTokens: 100, outputTokens: 20, cacheReadTokens: 30, cacheWriteTokens: 40 },
+      compact: { calls: 1, tokens: 72, inputTokens: 50, outputTokens: 10, cacheReadTokens: 5, cacheWriteTokens: 7 },
+      'tool:memory_get+memory_search': { calls: 1, tokens: 80, inputTokens: 40, outputTokens: 20, cacheReadTokens: 10, cacheWriteTokens: 10 },
+    },
+  }, 'the task meter must preserve the actual tool and summary attribution')
+  const usage = store.getS2State().usage
+  assert.equal(usage.total.tokens, 342)
+  assert.equal(usage.total.cacheWriteTokens, 57)
+  assert.equal(usage.monthTotal.tokens, 342)
+  assert.equal(usage.byKind.compact.tokens, 72)
+  assert.equal(usage.byKind['tool:memory_search'].cacheReadTokens, 30)
+  assert.equal(usage.monthByKind['tool:memory_get+memory_search'].tokens, 80)
+  await sampleAgentUsage(ctx, meter, session, 0, seen)
+  assert.equal(meter.calls, 3, 'sampling the same events again must not charge twice')
+  assert.equal(store.getS2State().usage.total.tokens, 342)
+  // 新一天只重置日维度；同月仍保留月维度累计。若恰好跨月，则月维度应重新起账。
+  const tomorrow = now + 24 * 60 * 60 * 1000
+  const tomorrowDay = localDayKey(tomorrow)
+  await store.recordUsage({
+    day: tomorrowDay, month: tomorrowDay.slice(0, 7), role: 'timer', kind: 'compact',
+    usage: { inputTokens: 3, outputTokens: 2 }, now: tomorrow,
+  })
+  const rotated = store.getS2State().usage
+  assert.equal(rotated.day, tomorrowDay)
+  assert.equal(rotated.total.calls, 1)
+  assert.equal(rotated.total.tokens, 5)
+  assert.equal(rotated.byKind.compact.tokens, 5)
+  assert.equal(Object.keys(rotated.byKind).length, 1, 'the daily stage breakdown rotates with the day')
+  assert.equal(rotated.monthByKind.compact.tokens, tomorrowDay.slice(0, 7) === usage.month ? 77 : 5)
+})
+
+await t('usage guard: owner panel confirmation resumes and submits, while tool and auto triggers stay blocked', async () => {
+  const { store } = makeStore()
+  const config = schedConfig()
+  const fx = makeSchedulerFixture({ tidyStream: constStream({ ops: [] }) })
+  const now = Date.now()
+  await store.planUsage({ day: localDayKey(now), month: localDayKey(now).slice(0, 7), role: 'idle', kind: 'audit', tokens: 10000, calls: 1, now })
+  await store.recordUsage({ day: localDayKey(now), month: localDayKey(now).slice(0, 7), role: 'idle', kind: 'audit', usage: { totalTokens: 1000000, inputTokens: 700000, outputTokens: 300000 }, now })
+  await store.pauseUsageGuard({
+    paused: true, code: 'usage-deviation', scope: 'day', reason: 'spending far above forecast',
+    day: localDayKey(now), month: localDayKey(now).slice(0, 7), at: now, actualTokens: 1000000, plannedTokens: 10000,
+  })
+  const scheduler = makeScheduler({ ctx: fx.ctx, store, config, defineTool: (spec) => spec })
+  const maintenance = createMaintenanceApi({ ctx: fx.ctx, store, config, runner: scheduler })
+  try {
+    const auto = await maintenance.trigger({ scope: 'workspace', cwd: 'D:\\open', source: 'auto' })
+    assert.equal(auto.accepted, false)
+    assert.match(String(auto.detail), /usage guard paused/)
+    const tool = await maintenance.trigger({ scope: 'workspace', cwd: 'D:\\open', source: 'tool' })
+    assert.equal(tool.accepted, false)
+    assert.match(String(tool.detail), /usage guard paused/)
+    assert.equal(store.getS2State().usageGuard.paused, true, 'auto/tool requests never acknowledge the guard')
+    assert.equal(fx.created.length, 0)
+
+    const owner = await maintenance.trigger({ scope: 'workspace', cwd: 'D:\\open', source: 'owner' })
+    assert.equal(owner.accepted, true)
+    assert.equal(owner.status, 'queued')
+    const guard = store.getS2State().usageGuard
+    assert.equal(guard.paused, false, 'the owner confirm dialog is the acknowledgement')
+    assert.equal(guard.acknowledgedAt >= now, true)
+    assert.equal(store.getS2State().usage.forecast.day.tokens >= store.getS2State().usage.total.tokens, true,
+      'acknowledging raises the baseline so this manual run is not immediately paused again')
+  } finally {
+    await scheduler.disposeAll()
+  }
 })
 
 await t('usage guard: scan spending can pause and abort before the main agent receives a prompt', async () => {

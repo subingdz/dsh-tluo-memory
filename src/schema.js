@@ -232,6 +232,15 @@ export const runSchema = z.object({
       inputTokens: z.number().default(0),
       outputTokens: z.number().default(0),
       cacheReadTokens: z.number().default(0),
+      cacheWriteTokens: z.number().default(0),
+      byKind: z.record(z.object({
+        calls: z.number().default(0),
+        tokens: z.number().default(0),
+        inputTokens: z.number().default(0),
+        outputTokens: z.number().default(0),
+        cacheReadTokens: z.number().default(0),
+        cacheWriteTokens: z.number().default(0),
+      })).default({}),
     })
     .nullable()
     .optional(),
@@ -278,6 +287,7 @@ export const s2StateSchema = z.object({
         inputTokens: z.number().default(0),
         outputTokens: z.number().default(0),
         cacheReadTokens: z.number().default(0),
+        cacheWriteTokens: z.number().default(0),
       }),
       monthTotal: z.object({
         calls: z.number().default(0),
@@ -285,6 +295,7 @@ export const s2StateSchema = z.object({
         inputTokens: z.number().default(0),
         outputTokens: z.number().default(0),
         cacheReadTokens: z.number().default(0),
+        cacheWriteTokens: z.number().default(0),
       }).default({}),
       forecast: z.object({
         day: z.object({ calls: z.number().default(0), tokens: z.number().default(0) }).default({}),
@@ -296,6 +307,23 @@ export const s2StateSchema = z.object({
         inputTokens: z.number().default(0),
         outputTokens: z.number().default(0),
         cacheReadTokens: z.number().default(0),
+        cacheWriteTokens: z.number().default(0),
+      })).default({}),
+      byKind: z.record(z.object({
+        calls: z.number().default(0),
+        tokens: z.number().default(0),
+        inputTokens: z.number().default(0),
+        outputTokens: z.number().default(0),
+        cacheReadTokens: z.number().default(0),
+        cacheWriteTokens: z.number().default(0),
+      })).default({}),
+      monthByKind: z.record(z.object({
+        calls: z.number().default(0),
+        tokens: z.number().default(0),
+        inputTokens: z.number().default(0),
+        outputTokens: z.number().default(0),
+        cacheReadTokens: z.number().default(0),
+        cacheWriteTokens: z.number().default(0),
       })).default({}),
     })
     .nullable()

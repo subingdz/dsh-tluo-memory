@@ -6,11 +6,11 @@
 
 - `memory_search` — 检索记忆（必须给 query，不能空查）
 - `memory_get` — 按 id 读一条记忆全文
-- `memory_source` — 读原文：整理候选用清单里的 `candidateId` + `seqStart/seqEnd`，工具会直接定位它自己的会话；读记忆来源用 `memoryId`（或来源里的 `sessionId` + seq）。不要猜会话 id
+- `memory_source` — 读原文：整理候选传 `candidateId`=清单行首编号（如 `C1`），工具会定位它自己的会话和区间；读记忆来源用 `memoryId`（或来源里的 `sessionId` + seq）。不要猜会话 id
 - `memory_save` / `memory_update` — 新增、修改
 - `memory_merge` / `memory_split` — 合并、拆分
 - `memory_question` / `memory_forget` / `memory_confirm` — 举旗、判失效（逻辑退场，不是物理删除）、确认
-- `memory_close_candidate` — 关掉已处理的候选（记账，不是判断）；`ids` 用任务清单里的完整 id（`cand-…`），工具会拒绝不存在的 id
+- `memory_close_candidate` — 关掉已处理的候选（记账，不是判断）；`ids` 直接用任务清单行首的编号（如 `C1`），工具会拒绝找不到的编号
 - `memory_report` — 收尾，恰好一次
 
 文件系统、网络、命令执行、子代理、任务管理**一律不可用**。

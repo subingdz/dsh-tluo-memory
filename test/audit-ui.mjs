@@ -18,6 +18,7 @@ import { createMergeProposalApi } from '../src/merge-proposals.js'
 import { createPinnedApi } from '../src/pinned.js'
 import { createUiBridge } from '../src/ui-bridge.js'
 import { configSnapshot } from '../src/config-meta.js'
+import { localDayKey } from '../src/s2/budget.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const CLIENT_SOURCE = readFileSync(join(HERE, '..', 'client.js'), 'utf8')
@@ -257,8 +258,7 @@ const IDLE_SNAPSHOT = {
   timer: { busy: false, queued: 0, runs: 2, taskCount: 1, lastRun: { runId: 'r-1' }, lastError: null },
 }
 
-function bridgeWithRunner(runner) {
-  const store = v3store()
+function bridgeWithRunner(runner, store = v3store()) {
   return createUiBridge({
     store,
     config: configSnapshot({}),
@@ -309,6 +309,34 @@ await ta('running：兼容旧快照 {running} 与无 snapshot 的 runner（busy 
     assert.equal(dash.s2.running, expected)
     assert.deepEqual(dash.s2.snapshot, expectedSnapshot)
   }
+})
+
+await ta('dashboard：按环节显示当日/当月用量，运行记录保留每次归因', async () => {
+  const store = v3store()
+  const now = Date.now()
+  const day = localDayKey(now)
+  await store.planUsage({ day, month: day.slice(0, 7), role: 'timer', kind: 'agent', tokens: 10000, calls: 6, now })
+  await store.recordUsage({
+    day, month: day.slice(0, 7), role: 'timer', kind: 'tool:memory_search',
+    usage: { totalTokens: 190, inputTokens: 100, outputTokens: 20, cacheReadTokens: 30, cacheWriteTokens: 40 }, now,
+  })
+  await store.recordUsage({
+    day, month: day.slice(0, 7), role: 'timer', kind: 'compact',
+    usage: { inputTokens: 50, outputTokens: 10, cacheReadTokens: 5, cacheWriteTokens: 7 }, now,
+  })
+  await store.recordUsage({
+    day, month: day.slice(0, 7), role: 'backlog', kind: 'tool:memory_get+memory_search',
+    usage: { totalTokens: 80, inputTokens: 40, outputTokens: 20, cacheReadTokens: 10, cacheWriteTokens: 10 }, now,
+  })
+  const bridge = bridgeWithRunner({ snapshot: () => IDLE_SNAPSHOT }, store)
+  const dash = await bridge.handlers.dashboard()
+  assert.equal(dash.s2.usage.tokens, 342)
+  assert.equal(dash.s2.usage.monthTotal.tokens, 342)
+  assert.equal(dash.s2.usage.byKind['tool:memory_search'].tokens, 190)
+  assert.equal(dash.s2.usage.byKind.compact.tokens, 72)
+  assert.equal(dash.s2.usage.monthByKind['tool:memory_get+memory_search'].tokens, 80)
+  assert.equal(dash.s2.usage.byKind.agent, undefined, 'forecast is not mixed into actual stage usage')
+  assert.equal(dash.s2.usage.planned.day.tokens, 10000)
 })
 
 // ===========================================================================
@@ -606,8 +634,26 @@ await ta('usage.ack 桥接与面板：暂停告警可确认恢复；无活动护
   const idleBridge = createUiBridge({ store: idleStore, config: configSnapshot({}) })
   await assert.rejects(() => idleBridge.handlers['usage.ack'](), /usage guard is not active/)
   assert.match(CLIENT_SOURCE, /rpc\('usage\.ack'\)/)
-  assert.match(CLIENT_SOURCE, /记忆模型调用已暂停，等你确认花费/)
+  assert.match(CLIENT_SOURCE, /记忆模型调用因花费异常已暂停/)
   assert.match(CLIENT_SOURCE, /已核对，恢复调用/)
+  assert.match(CLIENT_SOURCE, /花费异常暂停中，仍可从本页手动继续/)
+  assert.match(CLIENT_SOURCE, /核对花费并继续整理/)
+  assert.match(CLIENT_SOURCE, /解除暂停后自动整理也会恢复；本操作不会改动自动触发开关/)
+  assert.match(CLIENT_SOURCE, /if \(r && r\.accepted === false\)/)
+  assert.match(CLIENT_SOURCE, /未提交整理：/)
+})
+
+await ta('client.js：按环节用量卡与运行记录显示实际 token 与调用次数，不把预期当已花费', () => {
+  assert.match(CLIENT_SOURCE, /title: '模型用量（按环节）'/)
+  assert.match(CLIENT_SOURCE, /今日用量/)
+  assert.match(CLIENT_SOURCE, /本月用量/)
+  assert.match(CLIENT_SOURCE, /h\(UsageKinds, \{ daily: usage\.byKind, monthly: usage\.monthByKind \}\)/)
+  assert.match(CLIENT_SOURCE, /工具 · /)
+  assert.match(CLIENT_SOURCE, /if \(n >= 1000000\) return \(Math\.round\(n \/ 10000\) \/ 100\) \+ 'M'/)
+  assert.match(CLIENT_SOURCE, /return k >= 1000 \? .* : k \+ 'k'/)
+  assert.match(CLIENT_SOURCE, /tokens \/ ' \+ fmtCount\(u\?\.calls\) \+ ' 次/)
+  assert.match(CLIENT_SOURCE, /本次用量：' \+ usageLine\(lastRun\.usage\)/)
+  assert.match(CLIENT_SOURCE, /r\.usage\.byKind && Object\.keys\(r\.usage\.byKind\)\.length/)
 })
 
 // ===========================================================================

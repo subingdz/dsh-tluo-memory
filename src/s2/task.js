@@ -64,7 +64,9 @@ export function resetState(state, next) {
   state.taskSessionId = src.taskSessionId
   state.cwd = src.cwd || ''
   state.sessionIds = Array.isArray(src.sessionIds) ? src.sessionIds : []
-  state.pending = Array.isArray(src.pending) ? src.pending : []
+  state.pending = Array.isArray(src.pending)
+    ? src.pending.map((c, index) => ({ ...c, alias: 'C' + (index + 1) }))
+    : []
   state.findings = Array.isArray(src.findings) ? src.findings : []
   state.changes = 0
   state.closed = 0
@@ -96,9 +98,9 @@ export function scopeText(state) {
 function renderPending(pending) {
   if (!pending.length) return '（没有积压候选）'
   const lines = []
-  for (const c of pending.slice(0, 40)) {
+  for (const [index, c] of pending.slice(0, 40).entries()) {
     lines.push(
-      '- ' + c.id + ' · 第 ' + c.turn + ' 轮（seq ' + c.seqStart + '–' + c.seqEnd + '）· ' + (c.topic || ''),
+      '- ' + (c.alias || 'C' + (index + 1)) + ' · 第 ' + c.turn + ' 轮（seq ' + c.seqStart + '–' + c.seqEnd + '）· ' + (c.topic || ''),
     )
     if (c.summary) lines.push('  摘要：' + c.summary)
   }
@@ -157,8 +159,8 @@ export function buildTaskPrompt({ role, state, config, material }) {
   if (state.pending.length) {
     // 不关候选 = 下一轮重读同一批。这条要求写在提示词里，是因为"关"这个动作
     // 只有模型自己做得到（它才知道每条最后是写进去了还是不该写）。
-    parts.push('这 ' + state.pending.length + ' 条全部要在收尾前用 memory_close_candidate 关掉，一条都不能留；ids 用上面以 cand- 开头的完整 id。')
-    parts.push('需要核对某条候选的原话时，用 memory_source 并传 candidateId（完整 id）及清单里的 seq 区间；工具会定位到该候选自己的会话，不要从会话列表猜 sessionId。')
+    parts.push('这 ' + state.pending.length + ' 条全部要在收尾前用 memory_close_candidate 关掉，一条都不能留；ids 直接用清单行首的编号（C1、C2…），工具会找到本次任务中的那条候选。')
+    parts.push('需要核对某条候选的原话时，用 memory_source 并传 candidateId=行首编号（如 C1）；工具会定位到该候选自己的会话和 seq 区间，不要从会话列表猜 sessionId。')
   }
 
   parts.push('\n## 未结的审查结论')

@@ -9,6 +9,7 @@
  */
 import { DOMAIN_VERSION } from './schema.js'
 import { CONFIG_FIELDS, CONFIG_GROUPS, configSnapshot, validateConfigPatch } from './config-meta.js'
+import { usageSummary } from './s2/budget.js'
 
 export const UI_RPC_PATH = '/api/tluo-memory/rpc'
 const MAX_BODY_BYTES = 128 * 1024
@@ -123,6 +124,7 @@ export function createUiBridge({
         startedAt: r.startedAt || 0,
         endedAt: r.endedAt || null,
         scan: r.scan ? { scanned: r.scan.scanned || 0, error: text(r.scan.error, 200) || null } : null,
+        usage: r.usage || null,
       }))
       .sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0))
       .slice(0, Math.max(1, Math.min(100, limit)))
@@ -244,6 +246,8 @@ export function createUiBridge({
     }
     const lastRun = runner?.lastRun || null
     const runState = runningInfo()
+    const s2State = store.getS2State()
+    const usage = usageSummary(s2State, config)
     const configTarget = resolveConfigTarget()
     return {
       version: DOMAIN_VERSION,
@@ -266,7 +270,8 @@ export function createUiBridge({
       s2: {
         enabled: config.s2Enabled !== false,
         autoTriggers: config.s2AutoTriggers === true,
-        state: store.getS2State(),
+        state: s2State,
+        usage,
         // running 是布尔值：空闲时调度器快照仍是对象（每个槽位 busy:false），不能当“运行中”用。
         running: runState.running,
         snapshot: runState.snapshot,

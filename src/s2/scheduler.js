@@ -556,6 +556,8 @@ class RoleSlot {
     }
     // 收尾（tidy/存档）可能又花掉几分钟；report.endedAt 必须在这之后再取，
     // 否则状态页显示 433s、存储里却是 550s（2026-12-14 实测）。
+    // tidy 也使用本轮 meter，所以报告与落库的用量必须在它结束后再取最终值。
+    report.usage = meterUsage(meter)
     report.endedAt = Date.now()
     // 记下本次读过的历史会话 revision，下次日志没变就不重读（ARCHITECTURE §3）。
     // 只给本轮材料里**真正完整纳入/确认未变化**的会话写水位：因 totalMax 溢出被截掉的
@@ -579,7 +581,7 @@ class RoleSlot {
         findings: report.findings,
         changes: report.changes,
         scan: scanDiag,
-        usage: report.usage || meterUsage(meter),
+        usage: report.usage,
         side: report.side || null,
         endedAt: report.endedAt,
       })

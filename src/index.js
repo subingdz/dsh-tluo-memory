@@ -15,6 +15,7 @@ import { createMaintenanceApi } from './maintenance.js'
 import { makeScheduler } from './s2/scheduler.js'
 import { buildRecallToolSpecs } from './s2/tools.js'
 import { registerS2Triggers } from './s2/triggers.js'
+import { registerS2Compaction } from './s2/compaction.js'
 import { initUsage } from './s2/budget.js'
 import { makeResident } from './recall/resident.js'
 import { registerPassive } from './recall/passive.js'
@@ -160,6 +161,9 @@ export async function apply(ctx, config) {
       warn(ctx, 'reap orphan runs', err)
     }
     runner = makeScheduler({ ctx, store, config, defineTool })
+    // 只用 DSH 内置 compaction 服务：按 S2 会话各自的实际路由窗口判断，
+    // 不引入第三方压缩插件；服务不可用时静默降级。
+    registerS2Compaction(ctx)
     // 对外维护接口：主对话工具与设置面板（经 ui-bridge）共用（ARCHITECTURE 12.2 / §22）。
     maintenance = createMaintenanceApi({ ctx, store, config, runner })
     try {

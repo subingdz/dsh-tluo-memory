@@ -11,8 +11,8 @@
  */
 import assert from 'node:assert/strict'
 import { runOnce, makeRunner } from '../src/s2/scheduler.js'
-import { archiveTaskSession, pickSessions, classifyRunEnd } from '../src/s2/runner.js'
-import { buildTaskPrompt } from '../src/s2/task.js'
+import { archiveTaskSession, pickSessions, classifyRunEnd, makeSetup } from '../src/s2/runner.js'
+import { buildTaskPrompt, createState, resetState } from '../src/s2/task.js'
 import { ROLES } from '../src/s2/roles.js'
 import { makeQueue, makeSingleton } from '../src/s2/queue.js'
 import { newTaskSessionId, isTaskSessionId, S2_TOOLS } from '../src/s2/mid.js'
@@ -26,6 +26,13 @@ import { collectWorkspaces } from '../src/s2/sources.js'
 // 假实现让"嵌套 object 漏 additionalProperties"这类错误永远测不出来，
 // 直到线上真跑 S2 才炸（ARCHITECTURE 11.8）。
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { Context } from '@deepseek-ai/cordis'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import ToolRuntime from '@deepseek-ai/dsh-tools'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
+import { createScope } from '@deepseek-ai/dsh-scope'
 
 class FakeTable {
   constructor() { this.m = new Map() }
@@ -174,6 +181,7 @@ const fakeCtx = {
       // 每个 agent 的注册独立记账。captured 只指向"最近一个"，否则第二次
       // runOnce 会把工具数累加成 55，末尾的 OK 行也跟着虚报。
       const tools = []
+      const guards = []
       const sections = []
       const agentCtx = {
         systemPrompt: { section: (s) => { sections.push(s) }, getSectionOrder: () => 10 },
@@ -203,10 +211,12 @@ const fakeCtx = {
             return () => {}
           },
           register: (t) => { tools.push(t.name); return () => {} },
+          guard: (fn) => { guards.push(fn); return () => {} },
         },
       }
       captured = {}
       captured.tools = tools
+      captured.guards = guards
       captured.sections = sections
       // 留存引用：dispose 之后 created 会被清空，断言还需要的现场得先抓住。
       captured.agent = agent
@@ -273,6 +283,9 @@ assert.ok(
 )
 assert.equal(captured.maskedInherited.size, fakeCtx.inheritedTools.length, 'allow:[] must mask every inherited tool')
 assert.deepEqual(captured.tools.slice().sort(), idleTools.slice().sort(), 'own registrations survive the mask')
+assert.equal(captured.guards.length, 1, 'setup must install an execution guard for plugin-injected tools')
+assert.match(captured.guards[0]({ name: 'cua_run_code' }).reason, /不属于当前记忆整理任务/)
+assert.equal(captured.guards[0]({ name: 'memory_search' }), undefined, 'the role allowlist must remain callable')
 
 // 跑完必须 dispose + 归档，否则会话列表里会留下垃圾
 assert.equal(disposed.length, 1, 'handle.dispose must be called once')
@@ -567,6 +580,21 @@ assert.equal(await archiveTaskSession(fakeCtx, liveId, null), false, 'a live age
   assert.ok(prompt.includes('s1') && prompt.includes('s2'), 'prompt must name the sessions in scope')
   assert.ok(prompt.includes('范围：单个会话'), 'idle prompt must state its scope')
 
+  const aliasedState = createState()
+  resetState(aliasedState, {
+    role: 'idle',
+    pending: [{ id: 'cand-123456789abc', turn: 8, seqStart: 20, seqEnd: 30, topic: '候选原文' }],
+  })
+  const aliasPrompt = buildTaskPrompt({
+    role: ROLES.find((r) => r.id === 'idle'),
+    state: aliasedState,
+    config,
+    material: '（测试材料）',
+  })
+  assert.ok(aliasPrompt.includes('- C1 · 第 8 轮'), 'the pending list must expose its short task alias')
+  assert.ok(!aliasPrompt.includes('cand-123456789abc'), 'random candidate ids must not be copied by the model')
+  assert.match(aliasPrompt, /传 candidateId=行首编号（如 C1）/)
+
   const picks = await pickSessions({
     ctx: {
       get(name) {
@@ -821,6 +849,57 @@ assert.equal(await archiveTaskSession(fakeCtx, liveId, null), false, 'a live age
     const open = s.openFindings().map((f) => f.id)
     assert.deepEqual(open, ['f2'], 'only findings hung on the untouched memory may stay open; got ' + JSON.stringify(open))
   }
+}
+
+// ── 13) 真工具运行时：作用域后注册的工具不被 restrict 遮蔽，但 guard 会在执行前拒绝 ──
+{
+  const guardCtx = new Context()
+  await guardCtx.plugin(PersistedSessionDataService)
+  await guardCtx.plugin(SessionProjectionRegistry)
+  await guardCtx.plugin(SystemPrompt, {})
+  await guardCtx.plugin(ToolRuntime)
+  await guardCtx.plugin(NativeToolRegistry)
+  const guardAgent = { id: 's2-guard-agent' }
+  let guardScope
+  await guardCtx.plugin(Object.assign(
+    (inner) => { guardScope = createScope(inner, guardAgent) },
+    { inject: ['tools', 'systemPrompt'] },
+  ))
+  const state = createState()
+  const setup = makeSetup({
+    ctx: guardCtx,
+    store,
+    config,
+    defineTool,
+    role: ROLES.find((r) => r.id === 'idle'),
+    state,
+  })
+  await setup(guardScope.ctx, guardAgent)
+  let cuaRuns = 0
+  guardScope.ctx.tools.register(defineTool({
+    name: 'cua_run_code',
+    description: '模拟在 agent 自身作用域后注册的 CUA 工具',
+    parameters: {},
+    output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+    async execute() { cuaRuns++; return 'ran' },
+  }))
+  const names = guardCtx.tools.getAll(guardAgent).map((t) => t.name)
+  assert.ok(names.includes('cua_run_code'), 'own-scope registration remains visible despite restrict')
+  assert.ok(names.includes('memory_search'), 'the S2 allowlist must be visible')
+  const denied = guardCtx.tools.checkGuards({ name: 'cua_run_code', agent: guardAgent })
+  assert.match(denied?.reason || '', /不属于当前记忆整理任务/)
+  assert.equal(denied?.info?.code, 'S2_TOOL_DENIED')
+  assert.equal(cuaRuns, 0, 'the guard must deny before the tool body runs')
+  const batch = await guardCtx.tools.execute({
+    calls: [{ type: 'tool-call', id: 'guard-cua-c1', name: 'cua_run_code', arguments: '{}' }],
+    signal: new AbortController().signal,
+    agent: guardAgent,
+  })
+  assert.equal(cuaRuns, 0, 'the executor must not dispatch a denied plugin tool')
+  assert.equal(batch.results[0].result.isError, true)
+  assert.match(batch.results[0].result.content[0].text, /不属于当前记忆整理任务/)
+  assert.equal(guardCtx.tools.checkGuards({ name: 'memory_search', agent: guardAgent }), undefined)
+  await guardScope.dispose()
 }
 
 console.log('S2 RUN OK', {

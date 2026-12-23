@@ -26,6 +26,18 @@ export function createMaintenanceApi({ ctx, store, config, runner }) {
       if (kind === 'session' && !sessionId) {
         return { accepted: false, status: 'invalid', detail: 'scope=session 需要 sessionId' }
       }
+      // 面板 owner 已在确认框里明确看到花费异常并选择继续：这次点击就是确认，
+      // 接受当前实际花费为新基线后再入队。主对话工具（source='tool'）和自动触发
+      // 不会走这条路径，仍须遵守用量暂停，避免模型绕过 owner 的停机决定。
+      if (source === 'owner' && store?.getS2State?.()?.usageGuard?.paused) {
+        if (typeof store.ackUsageGuard !== 'function') {
+          return { accepted: false, status: 'blocked', detail: 'usage guard paused: owner confirmation is unavailable' }
+        }
+        const guard = await store.ackUsageGuard(Date.now())
+        if (!guard || guard.paused) {
+          return { accepted: false, status: 'blocked', detail: 'usage guard paused: owner confirmation failed' }
+        }
+      }
       const result = await runner.trigger({
         scope: kind,
         sessionId,

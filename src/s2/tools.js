@@ -26,6 +26,36 @@ function feedbackSessionId(exec) {
   return id
 }
 
+/**
+ * 把任务清单里的短编号或模型抄写的候选 id 解析成库里的真实候选。
+ * 优先用本次任务的 C1、C2 别名；同时兼容旧的完整 id、漏前缀、重复前缀和唯一的尾部截短。
+ */
+function resolveCandidateRef(store, state, raw) {
+  const input = String(raw || '').trim()
+  if (!input) return undefined
+  const alias = input.toUpperCase().replace(/^([CP])-?(\d+)$/, '$1$2')
+  const listed = Array.isArray(state?.pending)
+    ? state.pending.find((c) => String(c?.alias || '').toUpperCase() === alias)
+    : undefined
+  if (listed) {
+    const value = store.candidates?.get?.(listed.id)
+    return value ? { key: listed.id, value } : undefined
+  }
+  let base = input
+  while (base.startsWith('cand-cand-')) base = base.slice(5)
+  let key = base.startsWith('cand-') ? base : 'cand-' + base
+  const direct = store.candidates?.get?.(key)
+  if (direct) return { key, value: direct }
+  if (key.startsWith('cand-') && key.length >= 9) {
+    const matches = []
+    for (const [candidateKey] of store.candidates?.entries?.() || []) {
+      if (String(candidateKey).startsWith(key)) matches.push(String(candidateKey))
+    }
+    if (matches.length === 1) return { key: matches[0], value: store.candidates.get(matches[0]) }
+  }
+  return undefined
+}
+
 async function recordSignal(store, exec, memoryIds, kind) {
   const ids = (Array.isArray(memoryIds) ? memoryIds : [memoryIds]).filter(Boolean).map(String)
   if (!ids.length) return
@@ -231,14 +261,14 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
       description:
         '按记忆的来源指针回到会话日志，读那一段的原始内容。' +
         '\n改动前想核对原话时用它——摘要可能失准，原文不会。' +
-        '\n读整理候选的原文时传 candidateId，工具会直接取那条候选的会话和区间，不必自己找会话；' +
+        '\n读整理候选的原文时传 candidateId=任务清单行首编号（如 C1），工具会直接取那条候选的会话和区间；' +
         '读记忆来源时传 memoryId，或按 memory_get 的"来源"一行给 sessionId 与 seq 区间。',
       parameters: {
         sessionId: { type: 'string', description: '会话 id；缺省用这条记忆自己的来源会话' },
         seqStart: { type: 'number', description: '起始 seq（含）' },
         seqEnd: { type: 'number', description: '结束 seq（含）' },
         memoryId: { type: 'string', description: '可选：传记忆 id 则自动用它的来源指针' },
-        candidateId: { type: 'string', description: '可选：传整理候选的完整 id（cand-…）则自动用它的来源会话与区间' },
+        candidateId: { type: 'string', description: '可选：传任务清单里的候选编号（如 C1）或完整 id（cand-…），自动用它的来源会话与区间' },
       },
       output: {
         schema: {
@@ -258,9 +288,9 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
         let b = Number(args?.seqEnd)
         if (args?.candidateId) {
           const raw = String(args.candidateId).trim()
-          const key = store.candidates?.has?.(raw) ? raw : (!raw.startsWith('cand-') ? 'cand-' + raw : raw)
-          const c = store.candidates?.get?.(key)
-          if (!c) throw new Error('candidate not found: ' + raw)
+          const found = resolveCandidateRef(store, state, raw)
+          if (!found) throw new Error('candidate not found: ' + raw + '；请使用任务清单行首编号（如 C1）')
+          const c = found.value
           sessionId = c.sessionId || ''
           if (!Number.isFinite(a)) a = Number(c.seqStart)
           if (!Number.isFinite(b)) b = Number(c.seqEnd)
@@ -734,13 +764,13 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
         '把候选标记为已处理。**每条候选都要关**，否则下一轮它还会出现在积压清单里被重读一遍。' +
         '\naccepted = 内容已写进记忆库；rejected = 不值得记；skipped = 信息不足，留待下次。' +
         '\n这是记账，不是判断——判断已经在你写不写记忆时做完了。' +
-        '\nids 必须用任务清单里的完整候选 id（以 cand- 开头）；少写了前缀会被自动补全，找不到会明确报错。',
+        '\nids 直接用任务清单行首的编号（如 C1、C2…）；找不到会明确报错。',
       parameters: {
         ids: {
           type: 'array',
           items: { type: 'string' },
           required: true,
-          description: '候选完整 id 列表（cand-…，可一次关多条）',
+          description: '任务清单行首的候选编号列表（如 C1、C2…，可一次关多条）',
         },
         action: {
           type: 'string',
@@ -764,7 +794,7 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
         render: (_a, v) => [{
           type: 'text',
           text: `已关 ${v.closed} 条候选（${v.stage}）` +
-            (v.missing?.length ? `；未找到 ${v.missing.length} 个 id（未关闭）：${v.missing.join(', ')}。请使用清单里的完整候选 id（cand-…）重试。` : ''),
+            (v.missing?.length ? `；未找到 ${v.missing.length} 个 id（未关闭）：${v.missing.join(', ')}。请使用清单行首的编号（如 C1）重试。` : ''),
         }],
       },
       async execute(args) {
@@ -778,29 +808,27 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
         const memoryId = args?.memoryId ? String(args.memoryId) : null
         let closed = 0
         const missing = []
+        const handled = new Set()
         for (const raw of new Set(ids)) {
-          let key = raw
-          let cur = store.candidates.get(key)
-          if (!cur && !raw.startsWith('cand-')) {
-            key = 'cand-' + raw
-            cur = store.candidates.get(key)
-          }
-          if (!cur) {
+          const found = resolveCandidateRef(store, state, raw)
+          if (!found) {
             missing.push(raw)
             continue
           }
-          await store.patchCandidate(key, {
+          if (handled.has(found.key)) continue
+          handled.add(found.key)
+          await store.patchCandidate(found.key, {
             stage,
             auditResult: note || stage,
             auditedAt: Date.now(),
             auditBy: 's2:' + (state.role || '?'),
-            memoryId: memoryId || cur.memoryId || null,
+            memoryId: memoryId || found.value.memoryId || null,
           })
           closed++
         }
         state.closed = Number(state.closed || 0) + closed
         if (closed === 0 && missing.length) {
-          throw new Error(`没有找到候选：${missing.join(', ')}。请使用任务清单里的完整候选 id（cand-…）；本次未关闭任何候选。`)
+          throw new Error(`没有找到候选：${missing.join(', ')}。请使用任务清单行首的编号（如 C1）；本次未关闭任何候选。`)
         }
         return { closed, stage, missing }
       },
