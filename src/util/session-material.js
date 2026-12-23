@@ -276,8 +276,23 @@ export function buildFull(block) {
 
 /** 把物料按上限截断（保留头 70% + 尾 30%）。 */
 export function clampMaterial(text, maxChars) {
-  if (!maxChars || text.length <= maxChars) return text
-  const head = Math.floor(maxChars * 0.7)
-  const tail = maxChars - head
-  return text.slice(0, head) + '\n…[中间省略 ' + (text.length - maxChars) + ' 字]…\n' + text.slice(text.length - tail)
+  if (!maxChars) return text
+  const limit = Math.floor(Number(maxChars))
+  if (!Number.isFinite(limit) || limit <= 0) return text
+  if (text.length <= limit) return text
+  const note = (omitted) => '\n…[中间省略 ' + omitted + ' 字]…\n'
+  // 省略标记也占用上限，不能先按上限保留头尾再额外拼上标记。
+  let marker = note(text.length)
+  let content = limit - marker.length
+  for (let i = 0; i < 4 && content > 0; i++) {
+    const next = note(text.length - content)
+    const nextContent = limit - next.length
+    marker = next
+    if (nextContent === content) break
+    content = nextContent
+  }
+  if (content <= 1) return text.slice(0, limit)
+  const head = Math.floor(content * 0.7)
+  const tail = content - head
+  return text.slice(0, head) + marker + text.slice(text.length - tail)
 }

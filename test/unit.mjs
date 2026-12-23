@@ -136,7 +136,7 @@ t('clampMaterial 保留头尾', () => {
   const s = 'A'.repeat(100) + 'B'.repeat(100)
   const c = clampMaterial(s, 40)
   assert.ok(c.startsWith('A') && c.endsWith('B'))
-  assert.ok(c.length < s.length)
+  assert.ok(c.length <= 40, `clamped text must fit its limit, got ${c.length}`)
 })
 t('isContentKind 认人类与代理来源，不认宿主注入', () => {
   for (const k of ['user', 'goal', 'user-approval', 'agent-message', 'subagent-settled']) {
@@ -751,10 +751,16 @@ console.log('[material]')
 await ta('clampMaterial 保留头尾并注明省略字数', () => {
   const text = 'A'.repeat(100) + 'B'.repeat(100)
   const out = clampMaterial(text, 40)
-  assert.ok(out.length < text.length)
+  assert.ok(out.length <= 40, `省略标记不能额外撑破上限，got ${out.length}`)
   assert.ok(out.startsWith('A'))
   assert.ok(out.endsWith('B'))
   assert.ok(out.includes('中间省略'))
+  for (const limit of [1, 2, 10, 18, 19, 20, 25, 41, 199]) {
+    const edge = clampMaterial(text, limit)
+    assert.ok(edge.length <= limit, `limit ${limit}, got ${edge.length}`)
+  }
+  assert.equal(clampMaterial('abc', 0), 'abc', '0 仍表示不截断')
+  assert.equal(clampMaterial('A'.repeat(100), 1), 'A')
 })
 await ta('buildRough 对工具调用与结果都有条数上限', () => {
   const events = [{ type: 'user/message', seq: 1, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] } }]

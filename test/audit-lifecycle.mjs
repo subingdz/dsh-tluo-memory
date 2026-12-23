@@ -985,6 +985,26 @@ await t('P1#6 scheduler watermark: only consumed sessions get lastRevision (over
   }
 })
 
+await t('token guard: manually triggered backlog with oversized fixed material still builds a prompt within budget', async () => {
+  const { store } = makeStore()
+  for (let i = 0; i < 12; i++) {
+    await store.savePin({ id: 'pbig' + i, scope: 'global', scopeKey: '', content: '规则'.repeat(400) })
+  }
+  const fx = makeSchedulerFixture({ tidyStream: constStream({ ops: [] }) })
+  const scheduler = makeScheduler({ ctx: fx.ctx, store, config: schedConfig(), defineTool: (spec) => spec })
+  try {
+    const r = await scheduler.manual({ kind: 'workspace', cwd: 'D:\\open' })
+    assert.equal(r.status, 'completed', JSON.stringify({ detail: r.detail, warnings: fx.warnings }))
+    assert.equal(fx.created.length, 1)
+    assert.equal(fx.followups.length, 1)
+    const budget = scheduler.slots.get('backlog').requestBudget
+    const prompt = fx.followups[0].content[0].text
+    assert.ok(prompt.length <= budget.promptChars, `prompt ${prompt.length} > ${budget.promptChars}`)
+  } finally {
+    await scheduler.disposeAll()
+  }
+})
+
 await t('P2#12 timeout hits ONLY during tidy: run stays completed; side.tidy skipped timeout; no tidy write', async () => {
   await withFastTimers(async () => {
     const { store, tables } = makeStore()
