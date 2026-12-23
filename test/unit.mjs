@@ -4169,5 +4169,63 @@ await ta('DSH 模型目录桥：只读白名单字段、单 Provider 失败隔�
   assert.equal(r.value.available, true)
 })
 
+await ta('试跑回归：候选短 id 补全、无效 id 报错、candidateId 可直接回读原话', async () => {
+  const store = await v3store()
+  const idA = 'cand-111122223333'
+  const idB = 'cand-444455556666'
+  const sessionId = 'session-11111111-2222-3333-4444-555555555555'
+  for (const [id, seqStart, seqEnd] of [[idA, 2, 6], [idB, 1, 7]]) {
+    await store.candidates.put(id, {
+      id, sessionId, cwd: 'D:\\demo', turn: 3, seqStart, seqEnd, stage: 'pending', createdAt: Date.now(),
+    })
+  }
+  const events = mkTurn()
+  const ctx = {
+    sessions: { get: (id) => (id === sessionId ? { header: { id }, snapshotEvents: () => events } : undefined) },
+  }
+  const state = createState()
+  const specs = buildS2ToolSpecs({ store, state, ctx, config: {} })
+  const close = specs.find((x) => x.name === 'memory_close_candidate')
+  const source = specs.find((x) => x.name === 'memory_source')
+
+  // 试跑中模型反复省略 cand- 前缀；仍应定位到真正候选，而不是“已关 0 条”。
+  let closed = await close.execute({ ids: ['111122223333', '111122223333'], action: 'accepted', note: '已写入' })
+  assert.deepEqual(closed, { closed: 1, stage: 'audited', missing: [] })
+  assert.equal(store.candidates.get(idA).stage, 'audited')
+  assert.equal(state.closed, 1)
+
+  // 部分找不到：找到的照常关，返回明确 missing，不能静默成功。
+  closed = await close.execute({ ids: ['444455556666', 'cand-000000000000'], action: 'rejected' })
+  assert.equal(closed.closed, 1)
+  assert.deepEqual(closed.missing, ['cand-000000000000'])
+  assert.equal(store.candidates.get(idB).stage, 'rejected')
+  const partialText = close.output.render({}, closed)[0].text
+  assert.match(partialText, /未找到 1 个 id/)
+  assert.match(partialText, /cand-000000000000/)
+  assert.equal(state.closed, 2)
+
+  // 全部找不到：明确抛错；不能伪造成功或推进关闭数。
+  await assert.rejects(() => close.execute({ ids: ['not-a-real-id'], action: 'accepted' }), /没有找到候选.*not-a-real-id.*本次未关闭任何候选/s)
+  assert.equal(state.closed, 2)
+
+  // candidateId 自动定位该候选自己的会话与默认区间；不需要模型猜 sessionId。
+  const read = await source.execute({ candidateId: '444455556666' })
+  assert.equal(read.found, true)
+  assert.ok(read.turns >= 1)
+  assert.match(read.text, /帮我改一下登录重试/)
+  assert.match(read.text, /好的，我给登录加重试/)
+  await assert.rejects(() => source.execute({ candidateId: 'cand-ffffffffffff' }), /candidate not found/)
+
+  // 传错会话/区间时明确说明现有范围和定位办法，而不是只回“没有内容”。
+  const wrong = await source.execute({ sessionId: 'session-wrong0000-0000-0000-0000-000000000000', seqStart: 2, seqEnd: 6 })
+  assert.equal(wrong.found, false)
+  assert.match(wrong.text, /读不到该会话的事件/)
+  const rangeCtx = { sessions: { get: () => ({ snapshotEvents: () => events }) } }
+  const outOfRange = await buildS2ToolSpecs({ store, state, ctx: rangeCtx, config: {} })
+    .find((x) => x.name === 'memory_source').execute({ sessionId: 'has-events', seqStart: 20, seqEnd: 30 })
+  assert.match(outOfRange.text, /seq 范围是 1–7，不含 20–30/)
+  assert.match(outOfRange.text, /candidateId 直接定位/)
+})
+
 await chain
 console.log('\n' + pass + ' assertions passed')

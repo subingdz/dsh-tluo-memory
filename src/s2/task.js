@@ -157,7 +157,8 @@ export function buildTaskPrompt({ role, state, config, material }) {
   if (state.pending.length) {
     // 不关候选 = 下一轮重读同一批。这条要求写在提示词里，是因为"关"这个动作
     // 只有模型自己做得到（它才知道每条最后是写进去了还是不该写）。
-    parts.push('这 ' + state.pending.length + ' 条全部要在收尾前用 memory_close_candidate 关掉，一条都不能留。')
+    parts.push('这 ' + state.pending.length + ' 条全部要在收尾前用 memory_close_candidate 关掉，一条都不能留；ids 用上面以 cand- 开头的完整 id。')
+    parts.push('需要核对某条候选的原话时，用 memory_source 并传 candidateId（完整 id）及清单里的 seq 区间；工具会定位到该候选自己的会话，不要从会话列表猜 sessionId。')
   }
 
   parts.push('\n## 未结的审查结论')

@@ -231,12 +231,14 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
       description:
         '按记忆的来源指针回到会话日志，读那一段的原始内容。' +
         '\n改动前想核对原话时用它——摘要可能失准，原文不会。' +
-        '\n需要 sessionId 与 seq 区间，都在 memory_get 的"来源"一行里。',
+        '\n读整理候选的原文时传 candidateId，工具会直接取那条候选的会话和区间，不必自己找会话；' +
+        '读记忆来源时传 memoryId，或按 memory_get 的"来源"一行给 sessionId 与 seq 区间。',
       parameters: {
         sessionId: { type: 'string', description: '会话 id；缺省用这条记忆自己的来源会话' },
         seqStart: { type: 'number', description: '起始 seq（含）' },
         seqEnd: { type: 'number', description: '结束 seq（含）' },
         memoryId: { type: 'string', description: '可选：传记忆 id 则自动用它的来源指针' },
+        candidateId: { type: 'string', description: '可选：传整理候选的完整 id（cand-…）则自动用它的来源会话与区间' },
       },
       output: {
         schema: {
@@ -254,6 +256,15 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
         let sessionId = String(args?.sessionId || '')
         let a = Number(args?.seqStart)
         let b = Number(args?.seqEnd)
+        if (args?.candidateId) {
+          const raw = String(args.candidateId).trim()
+          const key = store.candidates?.has?.(raw) ? raw : (!raw.startsWith('cand-') ? 'cand-' + raw : raw)
+          const c = store.candidates?.get?.(key)
+          if (!c) throw new Error('candidate not found: ' + raw)
+          sessionId = c.sessionId || ''
+          if (!Number.isFinite(a)) a = Number(c.seqStart)
+          if (!Number.isFinite(b)) b = Number(c.seqEnd)
+        }
         if (args?.memoryId) {
           const m = store.getMemory(String(args.memoryId))
           if (!m) throw new Error('memory not found: ' + args.memoryId)
@@ -262,11 +273,17 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
           if (!Number.isFinite(b)) b = Number(m.provenance?.seqEnd)
         }
         if (!sessionId || !Number.isFinite(a) || !Number.isFinite(b)) {
-          throw new Error('need sessionId + seqStart + seqEnd, or a memoryId that has provenance')
+          throw new Error('need candidateId, or sessionId + seqStart + seqEnd, or a memoryId that has provenance')
         }
         const { events } = await readSessionEvents(ctx, sessionId)
         const clipped = events.filter((e) => typeof e.seq === 'number' && e.seq >= a && e.seq <= b)
-        if (clipped.length === 0) return { found: false, text: '（这段 seq 区间没有内容）', turns: 0 }
+        if (clipped.length === 0) {
+          const seqs = events.map((e) => e.seq).filter((seq) => typeof seq === 'number')
+          const hint = !seqs.length
+            ? '读不到该会话的事件；请确认 sessionId 正确且会话内容仍可访问'
+            : `该会话现有事件的 seq 范围是 ${Math.min(...seqs)}–${Math.max(...seqs)}，不含 ${a}–${b}；请核对 sessionId 与来源指针，候选可用 candidateId 直接定位`
+          return { found: false, text: `（这段 seq 区间没有内容：${hint}）`, turns: 0 }
+        }
         const turns = collectTurns(clipped)
         const body = turns
           .map((t) => '—— 第 ' + t.turn + ' 轮（seq ' + t.startSeq + '–' + t.endSeq + '，' + (t.reason || '?') + '）——\n' + buildClean(t))
@@ -716,13 +733,14 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
       description:
         '把候选标记为已处理。**每条候选都要关**，否则下一轮它还会出现在积压清单里被重读一遍。' +
         '\naccepted = 内容已写进记忆库；rejected = 不值得记；skipped = 信息不足，留待下次。' +
-        '\n这是记账，不是判断——判断已经在你写不写记忆时做完了。',
+        '\n这是记账，不是判断——判断已经在你写不写记忆时做完了。' +
+        '\nids 必须用任务清单里的完整候选 id（以 cand- 开头）；少写了前缀会被自动补全，找不到会明确报错。',
       parameters: {
         ids: {
           type: 'array',
           items: { type: 'string' },
           required: true,
-          description: '候选 id 列表（可一次关多条）',
+          description: '候选完整 id 列表（cand-…，可一次关多条）',
         },
         action: {
           type: 'string',
@@ -737,9 +755,17 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
         schema: {
           type: 'object',
           additionalProperties: false,
-          properties: { closed: { type: 'number' }, stage: { type: 'string' } },
+          properties: {
+            closed: { type: 'number' },
+            stage: { type: 'string' },
+            missing: { type: 'array', items: { type: 'string' } },
+          },
         },
-        render: (_a, v) => [{ type: 'text', text: `已关 ${v.closed} 条候选（${v.stage}）` }],
+        render: (_a, v) => [{
+          type: 'text',
+          text: `已关 ${v.closed} 条候选（${v.stage}）` +
+            (v.missing?.length ? `；未找到 ${v.missing.length} 个 id（未关闭）：${v.missing.join(', ')}。请使用清单里的完整候选 id（cand-…）重试。` : ''),
+        }],
       },
       async execute(args) {
         const ids = (Array.isArray(args?.ids) ? args.ids : [args?.id])
@@ -751,10 +777,19 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
         const note = String(args?.note || '').trim().slice(0, 300)
         const memoryId = args?.memoryId ? String(args.memoryId) : null
         let closed = 0
-        for (const id of ids) {
-          const cur = store.candidates.get(id)
-          if (!cur) continue
-          await store.patchCandidate(id, {
+        const missing = []
+        for (const raw of new Set(ids)) {
+          let key = raw
+          let cur = store.candidates.get(key)
+          if (!cur && !raw.startsWith('cand-')) {
+            key = 'cand-' + raw
+            cur = store.candidates.get(key)
+          }
+          if (!cur) {
+            missing.push(raw)
+            continue
+          }
+          await store.patchCandidate(key, {
             stage,
             auditResult: note || stage,
             auditedAt: Date.now(),
@@ -764,7 +799,10 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
           closed++
         }
         state.closed = Number(state.closed || 0) + closed
-        return { closed, stage }
+        if (closed === 0 && missing.length) {
+          throw new Error(`没有找到候选：${missing.join(', ')}。请使用任务清单里的完整候选 id（cand-…）；本次未关闭任何候选。`)
+        }
+        return { closed, stage, missing }
       },
     },
 
