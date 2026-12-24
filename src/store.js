@@ -1100,10 +1100,14 @@ export class Store {
    */
   async unarchiveMemory(id, { reason = '', actor = 'system' } = {}) {
     void reason
-    void actor
     return withKey('mem:' + id, async () => {
       const cur = this.memories.get(id)
       if (!cur || !cur.archivedAt) return null
+      // 与 archiveMemory / migrateMemory 同一道人工保护：工作区同步或整理助手
+      // 只能恢复自己规则下的派生条，不能把 owner 主动归档的人工记忆带回来。
+      if (actor !== 'owner' && cur.origin === 'owner') {
+        throw new Error(`owner manual memory ${id} is unarchived only by the owner; agents cannot restore it`)
+      }
       await this.memories.update(id, () => ({
         ...cur,
         archivedAt: null,

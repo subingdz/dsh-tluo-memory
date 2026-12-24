@@ -1053,6 +1053,18 @@ await ta('archiveMemory 递增版本；unarchiveMemory 清 archivedAt/archivedRe
   const restored2 = await store.unarchiveMemory(a.id)
   assert.equal(restored2.version, vBefore + 3)
   assert.equal(restored2.archivedAt, null)
+  // 人工记忆只能由 owner 解档；系统/工作区同步不能擅自恢复。
+  const ownerRec = await store.createMemory({
+    content: 'owner 亲自归档的人工条', summary: 'owner 归档', origin: 'owner', domain: 'project', domainKey: 'D:\\p',
+  })
+  await store.archiveMemory(ownerRec.id, 'owner 手动归档', { actor: 'owner' })
+  await assert.rejects(
+    () => store.unarchiveMemory(ownerRec.id, { actor: 'system', reason: 'workspace reopened' }),
+    /unarchived only by the owner/,
+  )
+  assert.ok(store.getMemory(ownerRec.id).archivedAt, '系统解档被拒后人工条仍保持归档')
+  const restoredOwner = await store.unarchiveMemory(ownerRec.id, { actor: 'owner' })
+  assert.equal(restoredOwner.archivedAt, null)
 })
 
 await ta('待恢复的遗忘意图不伪装成已完成记录：面板计数只统计有墓碑的条目', async () => {
