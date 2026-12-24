@@ -244,6 +244,32 @@ export const runSchema = z.object({
     })
     .nullable()
     .optional(),
+  /**
+   * S2 运行台账：已成功的工具回执、已关候选、已改记忆与已读原文。
+   * 旧 run 没有该字段；台账不依赖对话历史或压缩事件，供幂等重放与动态进度提示使用。
+   */
+  ledger: z
+    .object({
+      version: z.number().int().positive(),
+      runId: z.string().default(''),
+      taskSessionId: z.string().default(''),
+      role: z.string().default(''),
+      phase: z.enum(['working', 'reported']).default('working'),
+      report: z
+        .object({ summary: z.string().default(''), skipped: z.string().default(''), at: z.number().default(0) })
+        .nullable()
+        .default(null),
+      changes: z.number().int().nonnegative().default(0),
+      closed: z.number().int().nonnegative().default(0),
+      changedMemories: z.record(z.string(), z.any()).default({}),
+      closedCandidates: z.record(z.string(), z.any()).default({}),
+      receipts: z.record(z.string(), z.any()).default({}),
+      sourceReads: z.record(z.string(), z.any()).default({}),
+      sourceCursors: z.record(z.string(), z.any()).default({}),
+      updatedAt: z.number().default(0),
+    })
+    .nullable()
+    .optional(),
   startedAt: z.number(),
   endedAt: z.number().nullable(),
 })

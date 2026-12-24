@@ -9,11 +9,22 @@
  * 但 ①（pre-step 复核）只能走 questionMemory。见 memory-write.js 的注释。
  */
 import { fingerprintOf, shortId } from '../util/fingerprint.js'
-import { collectTurns, buildClean, clampMaterial } from '../util/session-material.js'
+import { collectTurns, buildClean } from '../util/session-material.js'
 import { readSessionEvents, normalizePath } from './sources.js'
 import { scoreMemories } from './score.js'
 import { isTaskSessionId } from './mid.js'
 import { createMergeProposalApi } from '../merge-proposals.js'
+import {
+  LEDGER_MUTATIONS,
+  cloneReceiptResult,
+  ledgerOf,
+  mutateLedger,
+  receiptFor,
+  receiptKey,
+  SOURCE_PAGE_CHARS,
+  sourcePageCursor,
+  sourceReadKey,
+} from './ledger.js'
 
 const DOMAIN_ENUM = ['owner', 'project', 'task']
 
@@ -74,6 +85,29 @@ function dom(v) {
   return DOMAIN_ENUM.includes(v) ? v : 'project'
 }
 
+/** 把原文按轮次装成有上限的页；超长单轮也切块，保证每次工具结果不会灌满上下文。 */
+function paginateSource(turns, maxChars = SOURCE_PAGE_CHARS) {
+  const pages = []
+  let current = ''
+  const flush = () => {
+    if (current) pages.push(current)
+    current = ''
+  }
+  for (const t of turns) {
+    const block =
+      '—— 第 ' + t.turn + ' 轮（seq ' + t.startSeq + '–' + t.endSeq + '，' + (t.reason || '?') + '）——\n' + buildClean(t)
+    if (block.length > maxChars) {
+      flush()
+      for (let at = 0; at < block.length; at += maxChars) pages.push(block.slice(at, at + maxChars))
+      continue
+    }
+    if (current && current.length + 2 + block.length > maxChars) flush()
+    current = current ? current + '\n\n' + block : block
+  }
+  flush()
+  return pages
+}
+
 /** 把记忆压成审查用的精简对象（只留判据需要的字段，省 token）。 */
 export function digest(m) {
   return {
@@ -91,6 +125,48 @@ export function digest(m) {
   }
 }
 
+function instrumentTools(specs, { store, state }) {
+  return specs.map((spec) => {
+    if (!LEDGER_MUTATIONS.has(spec.name)) return spec
+    const original = spec.execute
+    return {
+      ...spec,
+      async execute(args, exec) {
+        if (ledgerOf(state).phase === 'reported') {
+          throw new Error('memory_report 已成功记录，本次任务已收尾；不再执行其他写操作。')
+        }
+        const key = receiptKey(spec.name, args)
+        const prior = receiptFor(state, key)
+        if (prior?.result && prior.tool === spec.name) {
+          // 已成功的同一逻辑操作：不再次写库，返回同一回执让模型继续向后走。
+          return cloneReceiptResult(prior.result)
+        }
+        const result = await original(args, exec)
+        if (result?.status !== 'conflicted') {
+          const at = Date.now()
+          await mutateLedger(store, state, (ledger, current) => {
+            ledger.changes = Math.max(ledger.changes, Number(current.changes) || 0)
+            ledger.closed = Math.max(ledger.closed, Number(current.closed) || 0)
+            if (spec.name === 'memory_close_candidate' && result?.closed > 0) {
+              const missing = new Set(Array.isArray(result.missing) ? result.missing : [])
+              const raws = Array.isArray(args?.ids) ? args.ids : [args?.id]
+              for (const raw of raws.map((x) => String(x || '').trim()).filter(Boolean)) {
+                if (missing.has(raw)) continue
+                const found = resolveCandidateRef(store, state, raw)
+                const alias =
+                  (Array.isArray(state?.pending) ? state.pending.find((c) => c.id === found?.key)?.alias : null) || raw
+                ledger.closedCandidates[found?.key || raw] = { alias, stage: result.stage || '', at }
+              }
+            }
+            ledger.receipts[key] = { tool: spec.name, at, result: cloneReceiptResult(result) }
+          })
+        }
+        return result
+      },
+    }
+  })
+}
+
 export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
   /**
    * 本次运行内累计的改动数，memory_report 汇报用。
@@ -102,6 +178,13 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
    */
   const bump = async (memoryIds) => {
     state.changes++
+    await mutateLedger(store, state, (ledger, current) => {
+      ledger.changes = Math.max(ledger.changes, Number(current.changes) || 0)
+      const at = Date.now()
+      for (const id of Array.isArray(memoryIds) ? memoryIds : []) {
+        if (id) ledger.changedMemories[String(id)] = { at }
+      }
+    })
     if (memoryIds?.length && typeof store.settleFindingsFor === 'function') {
       try {
         await store.settleFindingsFor(memoryIds)
@@ -111,7 +194,7 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
     }
   }
 
-  return [
+  const specs = [
     {
       name: 'memory_search',
       description:
@@ -261,6 +344,7 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
       description:
         '按记忆的来源指针回到会话日志，读那一段的原始内容。' +
         '\n改动前想核对原话时用它——摘要可能失准，原文不会。' +
+        '\n原文按页返回（约 6K 字符/页）；有 nextCursor 时必须带 cursor 继续读，读完再判断。' +
         '\n读整理候选的原文时传 candidateId=任务清单行首编号（如 C1），工具会直接取那条候选的会话和区间；' +
         '读记忆来源时传 memoryId，或按 memory_get 的"来源"一行给 sessionId 与 seq 区间。',
       parameters: {
@@ -269,6 +353,7 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
         seqEnd: { type: 'number', description: '结束 seq（含）' },
         memoryId: { type: 'string', description: '可选：传记忆 id 则自动用它的来源指针' },
         candidateId: { type: 'string', description: '可选：传任务清单里的候选编号（如 C1）或完整 id（cand-…），自动用它的来源会话与区间' },
+        cursor: { type: 'string', description: '可选：上一页返回的 nextCursor；传它继续读下一页，不必重复给区间' },
       },
       output: {
         schema: {
@@ -278,11 +363,43 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
             found: { type: 'boolean' },
             text: { type: 'string' },
             turns: { type: 'number' },
+            nextCursor: { type: 'string' },
           },
         },
-        render: (_a, v) => [{ type: 'text', text: v.text }],
+        render: (_a, v) => [{
+          type: 'text',
+          text: v.nextCursor
+            ? `${v.text}\n\n（原文尚未读完，本次只返回一页。继续请调用 memory_source 并传 cursor="${v.nextCursor}"；读完前不要凭截断内容作结论。）`
+            : v.text,
+        }],
       },
-      async execute(args) {
+      async execute(args, exec) {
+        if (args?.cursor) {
+          const cursor = String(args.cursor)
+          const saved = ledgerOf(state).sourceCursors[cursor]
+          if (!saved) throw new Error('source cursor 不属于本次任务或已失效；请重新用 candidateId / memoryId / seq 区间读取第一页')
+          if (!saved.servedAt) {
+            await mutateLedger(store, state, (ledger) => {
+              const entry = ledger.sourceCursors[cursor]
+              if (entry) entry.servedAt = Date.now()
+            })
+          }
+          if (Number(saved.page) === Number(saved.pages) - 1) {
+            const key = sourceReadKey(saved.sessionId, saved.seqStart, saved.seqEnd)
+            if (!ledgerOf(state).sourceReads[key]) {
+              await mutateLedger(store, state, (ledger) => {
+                ledger.sourceReads[key] = {
+                  sessionId: saved.sessionId,
+                  seqStart: saved.seqStart,
+                  seqEnd: saved.seqEnd,
+                  pages: saved.pages,
+                  at: Date.now(),
+                }
+              })
+            }
+          }
+          return saved.result || { found: false, text: '（该游标没有保存可重放的页）', turns: 0 }
+        }
         let sessionId = String(args?.sessionId || '')
         let a = Number(args?.seqStart)
         let b = Number(args?.seqEnd)
@@ -306,23 +423,86 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
           throw new Error('need candidateId, or sessionId + seqStart + seqEnd, or a memoryId that has provenance')
         }
         const { events } = await readSessionEvents(ctx, sessionId)
-        const clipped = events.filter((e) => typeof e.seq === 'number' && e.seq >= a && e.seq <= b)
-        if (clipped.length === 0) {
+        // Verify-generated candidates point at the user/message seq (for example
+        // seq 2 inside a turn spanning seq 1..7), while processTurnEnd candidates
+        // span the whole turn. Select overlapping complete turns so either pointer
+        // reaches the same original material; then key the read ledger by the
+        // normalized turn range so both pointers do not cause a second read.
+        const turns = collectTurns(events).filter((t) => t.startSeq <= b && t.endSeq >= a)
+        if (turns.length === 0) {
+          const clipped = events.filter((e) => typeof e.seq === 'number' && e.seq >= a && e.seq <= b)
           const seqs = events.map((e) => e.seq).filter((seq) => typeof seq === 'number')
           const hint = !seqs.length
             ? '读不到该会话的事件；请确认 sessionId 正确且会话内容仍可访问'
             : `该会话现有事件的 seq 范围是 ${Math.min(...seqs)}–${Math.max(...seqs)}，不含 ${a}–${b}；请核对 sessionId 与来源指针，候选可用 candidateId 直接定位`
           return { found: false, text: `（这段 seq 区间没有内容：${hint}）`, turns: 0 }
         }
-        const turns = collectTurns(clipped)
-        const body = turns
-          .map((t) => '—— 第 ' + t.turn + ' 轮（seq ' + t.startSeq + '–' + t.endSeq + '，' + (t.reason || '?') + '）——\n' + buildClean(t))
-          .join('\n\n')
-        return {
-          found: true,
-          text: clampMaterial(body || '（这段区间没有可读的对话内容）', 12000),
-          turns: turns.length,
+        a = Math.min(...turns.map((t) => t.startSeq))
+        b = Math.max(...turns.map((t) => t.endSeq))
+        const readKey = sourceReadKey(sessionId, a, b)
+        if (ledgerOf(state).sourceReads[readKey]) {
+          return {
+            found: true,
+            text: `（本次任务已读过这段原文并记入程序台账：${sessionId} seq ${a}–${b}。无论对话是否压缩都不必重复回读；请基于已读内容继续判断。）`,
+            turns: 0,
+          }
         }
+        const pages = paginateSource(turns)
+        if (pages.length === 0) return { found: true, text: '（这段区间没有可读的对话内容）', turns: 0 }
+        // 多页区间会被模型分多步读取，期间上下文可能已膨胀。重复用 candidateId/区间
+        // 回读同一段时不要再次灌入已返回的整页；只把续读游标交回模型。完成判断仍只看
+        // 最后一页是否实际送达，避免把"台账里预存了页面"误认为已经读完。
+        const savedPages = Object.entries(ledgerOf(state).sourceCursors)
+          .filter(([, c]) =>
+            c &&
+            c.sessionId === sessionId &&
+            Number(c.seqStart) === a &&
+            Number(c.seqEnd) === b &&
+            Number.isFinite(Number(c.page)) &&
+            Number.isFinite(Number(c.pages)),
+          )
+          .map(([key, c]) => ({ key, ...c }))
+        const alreadyServed = savedPages.filter((c) => c.servedAt)
+        if (alreadyServed.length > 0 && !ledgerOf(state).sourceReads[readKey]) {
+          const next = savedPages
+            .filter((c) => !c.servedAt)
+            .sort((x, y) => Number(x.page) - Number(y.page))[0]
+          const pagesTotal = Math.max(...savedPages.map((c) => Number(c.pages)))
+          if (next) {
+            const nextCursor = sourcePageCursor(sessionId, a, b, Number(next.page))
+            return {
+              found: true,
+              turns: 0,
+              nextCursor,
+              text:
+                `（这段原文已开始读取：${sessionId} seq ${a}–${b}，共 ${pagesTotal} 页，` +
+                `已返回 ${alreadyServed.length} 页并记入程序台账；为免重复灌入，本次不重发已返回的页面。` +
+                `请带 cursor="${nextCursor}" 继续读下一页；读完前不要凭截断内容下结论。）`,
+            }
+          }
+        }
+        const result = { found: true, text: pages[0], turns: turns.length }
+        if (pages.length > 1) result.nextCursor = sourcePageCursor(sessionId, a, b, 1)
+        const at = Date.now()
+        await mutateLedger(store, state, (ledger) => {
+          for (let i = 0; i < pages.length; i++) {
+            const cursor = sourcePageCursor(sessionId, a, b, i)
+            ledger.sourceCursors[cursor] = {
+              sessionId,
+              seqStart: a,
+              seqEnd: b,
+              page: i,
+              pages: pages.length,
+              at,
+              ...(i === 0 ? { servedAt: at } : {}),
+              result: i === 0 ? result : { found: true, text: pages[i], turns: turns.length, ...(i + 1 < pages.length ? { nextCursor: sourcePageCursor(sessionId, a, b, i + 1) } : {}) },
+            }
+          }
+          if (pages.length === 1) {
+            ledger.sourceReads[readKey] = { sessionId, seqStart: a, seqEnd: b, turns: turns.length, pages: 1, at }
+          }
+        })
+        return result
       },
     },
 
@@ -754,6 +934,12 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
         const ids = Array.isArray(args?.ids) ? args.ids.map(String).filter(Boolean) : []
         if (ids.length === 0) throw new Error('ids is required')
         const n = await store.dismissFindingsByRefs(ids, { by: 's2', note: args?.reason })
+        if (n === 0) {
+          throw new Error(
+            '没有找到可判掉的未结审查结论：' + ids.join(', ') +
+            '。memory_dismiss 只结清审查结论，不会修改记忆本身；请使用未结结论的 f-… id，或确认该记忆确实有待处理结论。',
+          )
+        }
         return { dismissed: n }
       },
     },
@@ -852,11 +1038,20 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
         render: (_a, v) => [{ type: 'text', text: `已收尾：本次改动 ${v.changes} 处` }],
       },
       async execute(args) {
+        if (state.reported || ledgerOf(state).phase === 'reported') {
+          throw new Error('memory_report 已成功记录，本次任务正在收尾；不要重复调用，也不要继续调用其他工具。')
+        }
         state.report = {
           summary: String(args?.summary || '').trim().slice(0, 500),
           skipped: String(args?.skipped || '').trim().slice(0, 500),
         }
         state.reported = true
+        await mutateLedger(store, state, (ledger, current) => {
+          ledger.phase = 'reported'
+          ledger.report = { ...state.report, at: Date.now() }
+          ledger.changes = Number(current.changes) || 0
+          ledger.closed = Number(current.closed) || 0
+        })
         return { recorded: true, changes: state.changes }
       },
     },
@@ -1015,6 +1210,7 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
     },
 
   ]
+  return instrumentTools(specs, { store, state })
 }
 
 /**

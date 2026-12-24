@@ -1180,6 +1180,22 @@ export class Store {
   }
 
   /**
+   * 原子读改写一次运行的持久台账。与 start/finish 共用 run 锁；mutator 返回的
+   * 新对象整份写回，返回 null 表示没有变化。运行记录不存在时返回 null，让工具
+   * 在内存态继续可用（例如台账表不可用或单测只装配工具）。
+   */
+  async updateRunLedger(id, mutate) {
+    return withKey('run:' + id, async () => {
+      const cur = this.runs.get(id)
+      if (!cur) return null
+      const next = mutate(cur.ledger ?? null)
+      if (!next) return cur.ledger ?? null
+      await this.runs.update(id, () => ({ ...cur, ledger: next }))
+      return next
+    })
+  }
+
+  /**
    * 插件启动时把上一进程遗留的 running 记录收尾。
    *
    * 运行中的记录只活在内存里（AbortController + 队列），进程一退出就没人能推进它。

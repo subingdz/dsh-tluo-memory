@@ -1,4 +1,5 @@
 import { loadPrompt } from './prompts.js'
+import { emptyLedger, ledgerText, normalizeLedger } from './ledger.js'
 
 /**
  * 一次任务的"可变状态"。
@@ -19,6 +20,8 @@ const BASE_STATE_FIELDS = new Set([
   'report',
   'reported',
   'startedAt',
+  'runId',
+  'ledger',
 ])
 
 // scheduler.js resets `archived` itself around the archive step of each run; it is
@@ -48,6 +51,8 @@ export function createState() {
     report: null,
     reported: false,
     startedAt: 0,
+    runId: '',
+    ledger: emptyLedger(),
     ...toolStateDefaults(),
   }
 }
@@ -73,6 +78,18 @@ export function resetState(state, next) {
   state.report = null
   state.reported = false
   state.startedAt = Date.now()
+  state.runId = String(src.runId || '')
+  state.ledger = normalizeLedger(src.ledger, {
+    runId: state.runId,
+    taskSessionId: state.taskSessionId,
+    role: state.role,
+  })
+  state.changes = state.ledger.changes
+  state.closed = state.ledger.closed
+  state.reported = state.ledger.phase === 'reported'
+  state.report = state.ledger.report
+    ? { summary: state.ledger.report.summary, skipped: state.ledger.report.skipped }
+    : null
   Object.assign(state, toolStateDefaults())
   return state
 }
@@ -92,6 +109,8 @@ export function scopeText(state) {
     for (const id of state.sessionIds.slice(0, 40)) lines.push('- ' + id)
     if (state.sessionIds.length > 40) lines.push('- …还有 ' + (state.sessionIds.length - 40) + ' 个')
   }
+  lines.push('', '程序台账（本次运行事实，独立于对话与压缩）：')
+  lines.push(ledgerText(state))
   return lines.join('\n')
 }
 

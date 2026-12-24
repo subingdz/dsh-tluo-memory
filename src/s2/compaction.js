@@ -36,6 +36,7 @@ export const S2_COMPACTION_POLICY = Object.freeze({
  */
 export function createS2CompactionHook({ compaction, onError } = {}) {
   const warned = new WeakSet()
+  const terminal = new WeakSet()
   return async function s2CompactionPreStep(payload, next) {
     const signal = payload?.signal
     const agent = payload?.agent
@@ -44,11 +45,16 @@ export function createS2CompactionHook({ compaction, onError } = {}) {
       typeof signal.aborted === 'boolean' &&
       !signal.aborted &&
       isTaskSessionId(agent?.session?.id) &&
+      !terminal.has(agent) &&
       typeof compaction?.compactIfNeeded === 'function'
     ) {
       try {
         await compaction.compactIfNeeded(agent, 'pressure', signal)
       } catch (err) {
+        // bili owns compression on its lanes and rejects DSH-native compaction
+        // unconditionally (`bili_final`). Retrying can never succeed and only
+        // adds noise; stop invoking compaction for this task agent.
+        if (isTerminalCompactionRefusal(err)) terminal.add(agent)
         if (!signal.aborted && agent && !warned.has(agent)) {
           warned.add(agent)
           try {
@@ -61,6 +67,12 @@ export function createS2CompactionHook({ compaction, onError } = {}) {
     }
     return next()
   }
+}
+
+/** Whether a compaction failure proves native compaction is closed on this lane. */
+export function isTerminalCompactionRefusal(err) {
+  const message = String(err?.message || err || '')
+  return /dsh_compaction_refused|bili_final|bili owns compression(?: on this lane)?/i.test(message)
 }
 
 /**

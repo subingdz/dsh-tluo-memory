@@ -1,6 +1,7 @@
 import { makeSingleton } from './queue.js'
 import { ROLES } from './roles.js'
 import { createState, resetState, buildTaskPrompt } from './task.js'
+import { emptyLedger, normalizeLedger } from './ledger.js'
 
 /** 把 pickSessions 结果里的 revision 收成 `{ sessionId: revision }`，交给材料层判"没变就不重读"。 */
 function revisionMap(list) {
@@ -26,6 +27,7 @@ import { needsTidy, runTidy, tidyLimit } from './tidy.js'
 import { archiveClosedWorkspaceMemories } from './archive.js'
 import { runReinforce, reinforceSummaryLine } from '../reinforce.js'
 import { runAutoForget, forgetSummaryLine } from '../forget.js'
+import { runWorkerLoop } from './worker-loop.js'
 import {
   beginTask,
   dynamicRequestBudget,
@@ -45,6 +47,27 @@ function warn(ctx, tag, err) {
   } catch {
     /* never throw from logging */
   }
+}
+
+/**
+ * 角色任务的有效候选清单。
+ *
+ * idle 自动触发与手动单会话此前不带 task.pending，导致提示词说“没有积压候选”，
+ * memory_source(candidateId=C1) 也解析不了；timer 自动触发同理。调用方显式给出的
+ * 数组（包括空数组）保持原样，未给出时从存储按本次范围补全。
+ */
+function pendingForTask(store, roleId, task) {
+  if (Array.isArray(task?.pending)) return task.pending
+  if (!store || typeof store.pendingCandidates !== 'function') return []
+  if (roleId === 'idle') {
+    const ids = new Set(Array.isArray(task?.sessionIds) ? task.sessionIds : [])
+    return store
+      .pendingCandidates('', Number.MAX_SAFE_INTEGER)
+      .filter((c) => ids.has(c.sessionId))
+      .slice(0, 30)
+  }
+  const cwd = roleId === 'backlog' ? String(task?.cwd || '') : ''
+  return store.pendingCandidates(cwd)
 }
 
 /**
@@ -72,6 +95,7 @@ class RoleSlot {
     this.lastError = null
     this.pendingKeys = new Set()
     this.singleton = makeSingleton()
+    this.useWorker = false
   }
 
   get busy() {
@@ -87,6 +111,11 @@ class RoleSlot {
     const sessionId = makeTaskSessionId()
     this.sessionId = sessionId
     this.state.taskSessionId = sessionId
+    const executor = this.config.s2Executor ?? 'dsh'
+    if (executor !== 'dsh' && executor !== 'worker') {
+      throw new Error(`s2Executor 只能是 dsh 或 worker，收到：${String(this.config.s2Executor)}`)
+    }
+    this.useWorker = executor === 'worker'
 
     const route = resolveRouteForTask(this.ctx, this.config, this.role.id)
     const window = await resolveContextWindow(this.ctx, route.provider, route.model)
@@ -107,6 +136,12 @@ class RoleSlot {
       } catch {
         reasoningEffort = undefined
       }
+    }
+    this.reasoningEffort = reasoningEffort
+
+    if (this.useWorker) {
+      this.handle = null
+      return null
     }
 
     const handle = await this.ctx.agents.create({
@@ -153,7 +188,7 @@ class RoleSlot {
         warn(this.ctx, 'dispose failed (' + this.role.id + ')', err)
       }
     }
-    if (sessionId) await archiveTaskSession(this.ctx, sessionId)
+    if (sessionId && !this.useWorker) await archiveTaskSession(this.ctx, sessionId)
   }
 
   /** 这个角色槽是否已有一个同 scope 的任务在排队/在跑（用于同步判重）。 */
@@ -186,15 +221,19 @@ class RoleSlot {
     this.running = true
     this.state.cwd = task.cwd || ''
     this.state.archived = 0
+    const runLedger = emptyLedger({ runId, taskSessionId: this.sessionId || '', role: role.id })
     // 本轮干净状态：必须在可能失败的 ensure() 之前清掉上一轮遗留的 reported/report/changes，
     // 否则常驻 agent 重建失败时 catch 会把上一轮的成功报告误判成本轮 completed。
+    const effectivePending = pendingForTask(store, role.id, task)
     resetState(this.state, {
       role: role.id,
       taskSessionId: this.sessionId || '',
       cwd: task.cwd,
       sessionIds: task.sessionIds,
-      pending: task.pending,
+      pending: effectivePending,
       findings: [],
+      runId,
+      ledger: runLedger,
     })
 
     const scanDiag = { scanned: 0, batches: 0, failed: 0, splits: 0, error: null, route: null }
@@ -212,6 +251,7 @@ class RoleSlot {
         detail: null,
         findings: 0,
         changes: 0,
+        ledger: runLedger,
         startedAt,
         endedAt: null,
       })
@@ -234,7 +274,10 @@ class RoleSlot {
     const meter = beginTask(this.ctx, { role: role.id, controller: ctl })
     let startSeq = 0
     const usageState = { seen: new Set() }
-    const sample = () => sampleAgentUsage(this.ctx, meter, this.handle?.agent?.session, startSeq, usageState)
+    const sample = () =>
+      this.handle?.agent?.session
+        ? sampleAgentUsage(this.ctx, meter, this.handle.agent.session, startSeq, usageState)
+        : Promise.resolve()
     const assertActive = () => {
       if (!ctl.signal.aborted) return
       const reason = ctl.signal.reason
@@ -248,15 +291,37 @@ class RoleSlot {
         throw new Error(`usage guard paused: ${pre.guard.reason || 'owner confirmation required'}`)
       }
       const handle = await this.ensure()
-      const agent = handle.agent
+      const agent = handle?.agent || null
+
+      // ensure() 才生成一次性的任务会话 id。台账必须在此后同步到持久 run，
+      // 否则工具 provenance 与 runs.ledger.taskSessionId 对不上（真机实测为空串）。
+      if (this.sessionId && runLedger.taskSessionId !== this.sessionId) {
+        runLedger.taskSessionId = this.sessionId
+        runLedger.updatedAt = Date.now()
+        try {
+          if (typeof store.updateRunLedger === 'function') {
+            await store.updateRunLedger(runId, (raw) =>
+              normalizeLedger({ ...(raw || runLedger), taskSessionId: this.sessionId }, {
+                runId,
+                taskSessionId: this.sessionId,
+                role: role.id,
+              }),
+            )
+          }
+        } catch (err) {
+          warn(ctx, 'sync run taskSessionId failed', err)
+        }
+      }
 
       resetState(this.state, {
         role: role.id,
         taskSessionId: this.sessionId,
         cwd: task.cwd,
         sessionIds: task.sessionIds,
-        pending: task.pending,
+        pending: effectivePending,
         findings: store.openFindings().slice(0, 40),
+        runId,
+        ledger: runLedger,
       })
 
       // 先由程序判掉"指控对象已经不在了"的结论（涉及的记忆全已失效/已合并）。
@@ -357,9 +422,32 @@ class RoleSlot {
       if (prompt.length > promptCharLimit) {
         throw new Error(`built prompt exceeds dynamic context budget (${prompt.length}/${promptCharLimit} chars)`)
       }
-      startSeq = agent.session?.seq ?? 0
+      startSeq = agent?.session?.seq ?? 0
 
       assertActive()
+      if (this.useWorker) {
+        const r = await runWorkerLoop({
+          ctx,
+          config,
+          store,
+          role,
+          state: this.state,
+          route: { provider: this.requestBudget?.provider, model: this.requestBudget?.model },
+          prompt,
+          requestBudget: reqBudget,
+          meter,
+          signal: ctl.signal,
+          reasoningEffort: this.reasoningEffort,
+          timeoutMs: stallMs,
+        })
+        status = r.status
+        detail = r.detail
+        await sample()
+        if (meter.exceeded) {
+          status = 'failed'
+          detail = 'budget guard: ' + meter.exceeded
+        }
+      } else {
       await planModelUsage(ctx, meter, {
         role: role.id,
         kind: 'agent',
@@ -416,7 +504,11 @@ class RoleSlot {
 
       const end = lastTurnEnd(agent.session, startSeq)
       const reason = end?.data?.reason
-      if (reason?.kind === 'error') {
+      if (this.state.reported) {
+        // memory_report 已在最后一步记录；随后的 hook 取消是为了阻止模型再发
+        // 一次请求，不能把这次收尾取消误判成任务被取消。
+        status = 'completed'
+      } else if (reason?.kind === 'error') {
         status = 'failed'
         detail = 'turn ended with error: ' + String(reason.error?.message || '').slice(0, 300)
       } else if (reason?.kind === 'aborted') {
@@ -433,6 +525,7 @@ class RoleSlot {
       if (meter.exceeded) {
         status = 'failed'
         detail = 'budget guard: ' + meter.exceeded
+      }
       }
     } catch (err) {
       const aborted = ctl.signal.aborted
@@ -1040,7 +1133,7 @@ export async function runOnce({
   scope = '',
   cwd = '',
   sessionIds = [],
-  pending = [],
+  pending,
   signal,
 }) {
   const roleId = ROLES.some((r) => r.id === trigger) ? trigger : 'idle'

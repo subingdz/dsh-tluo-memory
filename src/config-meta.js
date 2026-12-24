@@ -132,6 +132,22 @@ export const CONFIG_FIELDS = [
     description: '常驻整理 agent 每一轮最多输出多少 Token。默认 32000 给“读十几条 + 改十几条 + 写报告”留余量；太小会在最后一次工具调用后被截断，走不到 memory_report。',
   },
   {
+    key: 's2Executor', group: 's2-agent', label: 'S2 执行通道', type: 'string', default: 'dsh', maxLength: 32,
+    description: 'dsh = 使用 DSH 一次性 agent；worker = 纯 Node 子进程只发模型 HTTP，工具/台账/预算/取消由插件自己执行。worker 不加载宿主插件，因此不受其进程内压缩拦截影响。',
+  },
+  {
+    key: 's2WorkerBaseUrl', group: 's2-agent', label: 'worker 通道 API 地址', type: 'string', default: '', maxLength: 500,
+    description: 's2Executor=worker 时必填，OpenAI 兼容 API 根地址，例如 http://127.0.0.1:3425/v1（不含 /chat/completions）。',
+  },
+  {
+    key: 's2WorkerApiKeyEnv', group: 's2-agent', label: 'worker 通道密钥环境变量', type: 'string', default: 'MAGPIE_GATEWAY_KEY', maxLength: 128,
+    description: 'worker 从该环境变量读取 API key；密钥本身不写入配置或交给子进程的 stdin。',
+  },
+  {
+    key: 's2WorkerMaxSteps', group: 's2-agent', label: 'worker 通道单任务最大轮数', type: 'number', default: 64, unit: 'steps', min: 1, max: 256, integer: true,
+    description: 'worker 通道一次任务最多发多少轮模型请求；防止模型不调用 memory_report 而无限循环。',
+  },
+  {
     key: 's2RunTimeoutMs', group: 's2-agent', label: '单次整理运行总超时', type: 'number', default: 2700000, unit: 'ms', min: 60000, max: 86400000, integer: true,
     description: '一整次整理从开始到结束的墙钟上限（毫秒），超时中止并留痕。默认 45 分钟（2700000）是按实测中位约 300 秒、最长 1501 秒留的防挂死余量。',
   },

@@ -19,7 +19,8 @@ import { collectWorkspaces } from '../src/s2/sources.js'
 import { runScan, detectBacklog } from '../src/s2/scan.js'
 import { resolveMergeRoute } from '../src/s2/merge.js'
 import { buildS2ToolSpecs, buildRecallToolSpecs } from '../src/s2/tools.js'
-import { createState, resetState } from '../src/s2/task.js'
+import { createState, resetState, scopeText } from '../src/s2/task.js'
+import { emptyLedger, ledgerOf, normalizeLedger, receiptKey, sourceReadKey } from '../src/s2/ledger.js'
 import { ROLES } from '../src/s2/roles.js'
 import { revertWorkspaceMemories } from '../src/s2/archive.js'
 import { makeResident } from '../src/recall/resident.js'
@@ -32,12 +33,16 @@ import { createManualMemoryApi } from '../src/manual.js'
 import { REINFORCE_RULES, creditOfScore, penaltyOfScore, usageOf, aggregateFeedbackStats, runReinforce, reinforceSummaryLine } from '../src/reinforce.js'
 import { archiveClosedWorkspaceMemories, migrateWorkspaceMemories } from '../src/s2/archive.js'
 import { FORGOTTEN_PLACEHOLDER, FORGET_RULES, isAutoForgetEligible, forgetTokens, redactText, forgetRetention, runAutoForget, forgetSummaryLine, createForgetApi } from '../src/forget.js'
-import { makeScheduler } from '../src/s2/scheduler.js'
+import { makeScheduler, runOnce } from '../src/s2/scheduler.js'
 import { createForgetSweeper, forgetSweepInterval, FORGET_SWEEP_INTERVAL_MS, FORGET_SWEEP_INITIAL_DELAY_MS } from '../src/forget-sweeper.js'
 import { createMergeProposalApi } from '../src/merge-proposals.js'
 import { createUiBridge, createUiRoute, registerUiBridge, bridgeAuthRejection, UI_RPC_PATH } from '../src/ui-bridge.js'
 import { CONFIG_FIELDS, CONFIG_GROUPS, configSnapshot, validateConfigPatch, configField } from '../src/config-meta.js'
-import { createS2CompactionHook, registerS2Compaction, S2_COMPACTION_POLICY } from '../src/s2/compaction.js'
+import { createS2CompactionHook, registerS2Compaction, S2_COMPACTION_POLICY, isTerminalCompactionRefusal } from '../src/s2/compaction.js'
+import { createReportStopHook } from '../src/s2/runner.js'
+import { beginTask, initUsage } from '../src/s2/budget.js'
+import { requestWorkerModel, workerToolDefs } from '../src/s2/worker-client.js'
+import { fitWorkerMessages, runWorkerLoop } from '../src/s2/worker-loop.js'
 
 let pass = 0
 let chain = Promise.resolve()
@@ -3837,11 +3842,11 @@ await ta('UI 路由注册：只注入 webServer，随后取 connection；卸载�
   assert.equal(bridgeAuthRejection({}, { admit: () => { throw new Error('x') } }), 503)
 })
 
-await ta('运行配置元数据：57 个键、8 组、类型、默认值与 src/config.js 逐项对齐', async () => {
+await ta('运行配置元数据：61 个键、8 组、类型、默认值与 src/config.js 逐项对齐', async () => {
   const src = readFileSync(new URL('../src/config.js', import.meta.url), 'utf8')
   const declared = [...src.matchAll(/^\s{2}([a-zA-Z]\w*): Schema\.(boolean|number|string)\(\)\.default\((.+?)\),\s*$/gm)]
   assert.equal(declared.length, CONFIG_FIELDS.length, '元数据与 schema 的配置项数量必须一致')
-  assert.equal(CONFIG_FIELDS.length, 57)
+  assert.equal(CONFIG_FIELDS.length, 61)
   assert.equal(CONFIG_GROUPS.length, 8)
   assert.ok(CONFIG_GROUPS.some((g) => g.id === 'models'), '应有模型路由分组')
   assert.ok(CONFIG_GROUPS.some((g) => g.id === 'ui'), '应有面板入口分组')
@@ -4026,7 +4031,7 @@ await ta('设置面板配置：dashboard 暴露全部字段，config.save 经 co
   let bridge = build()
   const dash = await bridge.handlers.dashboard()
   assert.equal(dash.version, DOMAIN_VERSION)
-  assert.equal(dash.configFields.length, 57)
+  assert.equal(dash.configFields.length, 61)
   assert.deepEqual(dash.configGroups, CONFIG_GROUPS)
   assert.equal(dash.configEditable, true)
   assert.equal(dash.config.mode, 'default')
@@ -4085,7 +4090,7 @@ await ta('设置面板配置：dashboard 暴露全部字段，config.save 经 co
   let d = await bridge.handlers.dashboard()
   assert.equal(d.configEditable, false)
   assert.match(d.configEditReason, /configEditor/)
-  assert.equal(d.configFields.length, 57)
+  assert.equal(d.configFields.length, 61)
   await assert.rejects(() => bridge.handlers['config.save']({ patch: { mode: 'eco' } }), /configEditor/)
   // 没有 entry 或 entry 不在可编辑列表 → 只读 + 明确原因。
   bridge = build({ configEntry: null })
@@ -4336,6 +4341,683 @@ t('S2 adaptive compaction: only own task sessions trigger DSH built-in compactio
   assert.equal(pkg.dependencies['dsh-auto-compact'], undefined)
   assert.equal(pkg.peerDependencies['dsh-auto-compact'], undefined)
   assert.equal(pkg.optionalDependencies?.['dsh-auto-compact'], undefined)
+})
+
+t('S2 terminal compaction refusal: bili_final breaker stops retries for that task agent only', async () => {
+  const taskA = { session: { id: 'tluo-memory-task-v1-22222222-2222-4222-8222-222222222222' } }
+  const taskB = { session: { id: 'tluo-memory-task-v1-33333333-3333-4333-8333-333333333333' } }
+  const calls = []
+  const failures = []
+  const hook = createS2CompactionHook({
+    compaction: {
+      async compactIfNeeded(agent) {
+        calls.push(agent)
+        if (agent === taskA) {
+          const err = new Error('HTTP 422 dsh_compaction_refused: bili owns compression on this lane (#1729); bili_final:true')
+          err.code = 'dsh_compaction_refused'
+          throw err
+        }
+        return { summarySeq: 2 }
+      },
+    },
+    onError: (err, agent) => failures.push([err.code, agent.session.id]),
+  })
+  let nextCalls = 0
+  const next = async () => (++nextCalls, { kind: 'continue' })
+  const signal = new AbortController().signal
+  await hook({ agent: taskA, signal }, next)
+  await hook({ agent: taskA, signal }, next)
+  await hook({ agent: taskA, signal }, next)
+  assert.equal(calls.filter((a) => a === taskA).length, 1, 'terminal bili_final refusal must not be retried')
+  assert.deepEqual(failures, [['dsh_compaction_refused', taskA.session.id]])
+  await hook({ agent: taskB, signal }, next)
+  assert.equal(calls.filter((a) => a === taskB).length, 1, 'other task agents still attempt their own compaction')
+  assert.equal(nextCalls, 4, 'breaker remains fail-open and calls next exactly once per step')
+  assert.equal(isTerminalCompactionRefusal('bili_final: true'), true)
+  assert.equal(isTerminalCompactionRefusal('summary is not smaller than the shadowed content'), false)
+})
+
+t('S2 report completion: next pre-step cancels only this task after memory_report and rejects duplicate reports', async () => {
+  const store = await v3store()
+  const state = createState()
+  const report = buildS2ToolSpecs({ store, state, ctx: {}, config: {} }).find((x) => x.name === 'memory_report')
+  const agent = {
+    session: { id: 'tluo-memory-task-v1-44444444-4444-4444-8444-444444444444' },
+    cancelled: [],
+    cancel(cause) { this.cancelled.push(cause) },
+  }
+  const other = {
+    session: { id: 'session-main' },
+    cancelled: [],
+    cancel(cause) { this.cancelled.push(cause) },
+  }
+  const hook = createReportStopHook(state, agent.session.id)
+  let nextCalls = 0
+  const next = async () => (++nextCalls, { kind: 'continue' })
+  const signal = new AbortController().signal
+  await hook({ agent, signal }, next)
+  assert.equal(agent.cancelled.length, 0, 'no cancellation before the report')
+  const first = await report.execute({ summary: '已完成本轮整理', skipped: '' })
+  assert.deepEqual(first.changes, 0)
+  await assert.rejects(() => report.execute({ summary: '第二次报告会覆盖', skipped: '' }), /已成功记录.*不要重复调用/)
+  assert.equal(state.report.summary, '已完成本轮整理')
+  await hook({ agent, signal }, next)
+  assert.deepEqual(agent.cancelled, [{ kind: 'hook', reason: 'memory_report recorded; ending S2 task' }])
+  await hook({ agent, signal }, next)
+  assert.equal(agent.cancelled.length, 1, 'an already aborted turn is not cancelled again')
+  await hook({ agent: other, signal }, next)
+  assert.equal(other.cancelled.length, 0, 'another session is never touched by this task hook')
+  assert.equal(nextCalls, 4)
+})
+
+t('S2 memory_dismiss: wrong ids fail explicitly instead of reporting zero findings dismissed', async () => {
+  const store = await v3store()
+  store.findings.put('f-open', { id: 'f-open', status: 'open', type: 'redundant', memoryIds: [], createdAt: 1 })
+  const spec = buildS2ToolSpecs({ store, state: createState(), ctx: {}, config: {} }).find((x) => x.name === 'memory_dismiss')
+  await assert.rejects(() => spec.execute({ ids: ['mem-not-a-finding'], reason: '核对归属' }), /没有找到可判掉的未结审查结论[\s\S]*memory_dismiss 只结清审查结论/)
+  assert.equal(store.findings.get('f-open').status, 'open')
+  assert.deepEqual(await spec.execute({ ids: ['f-open'], reason: '已人工核对' }), { dismissed: 1 })
+  await assert.rejects(() => spec.execute({ ids: ['f-open'], reason: '重复调用' }), /没有找到可判掉的未结审查结论/)
+})
+
+t('S2 ledger: source reads survive compaction and agent rebuild, and reset with the run', async () => {
+  const store = await v3store()
+  const events = mkTurn()
+  const sessionId = 'session-22222222-2222-4222-8222-222222222222'
+  const otherSessionId = 'session-22222222-2222-4222-8222-222233333333'
+  const ctx = {
+    sessions: {
+      get: (id) => (id === sessionId || id === otherSessionId ? { header: { id }, snapshotEvents: () => events } : undefined),
+    },
+  }
+  const runId = 'run-ledger-source'
+  await store.startRun({ id: runId, ledger: emptyLedger({ runId, taskSessionId: 'task', role: 'idle' }) })
+  const state = createState()
+  resetState(state, { role: 'idle', taskSessionId: 'task', runId, ledger: store.runs.get(runId).ledger })
+  const source = buildS2ToolSpecs({ store, state, ctx, config: {} }).find((x) => x.name === 'memory_source')
+  const exec = { agent: { session: { id: 'tluo-memory-task-v1-55555555-5555-4555-8555-555555555555', snapshotEvents: () => events } } }
+  const a = await source.execute({ sessionId, seqStart: 1, seqEnd: 7 }, exec)
+  assert.equal(a.found, true)
+  assert.ok(a.turns > 0)
+  assert.match(a.text, /登录重试/)
+  const b = await source.execute({ sessionId, seqStart: 1, seqEnd: 7 }, exec)
+  assert.match(b.text, /本次任务已读过这段原文并记入程序台账/)
+  assert.equal(b.turns, 0)
+  assert.ok(store.runs.get(runId).ledger.sourceReads[sourceReadKey(sessionId, 1, 7)], 'read cursor is persisted on the run')
+  events.push({ seq: 8, type: 'compaction/summary', data: { messageId: 'm-summary' } })
+  const c = await source.execute({ sessionId, seqStart: 1, seqEnd: 7 }, exec)
+  assert.match(c.text, /本次任务已读过这段原文/, 'successful compaction must not invalidate the read cursor')
+  const rebuilt = createState()
+  resetState(rebuilt, { role: 'idle', taskSessionId: 'task', runId, ledger: store.runs.get(runId).ledger })
+  const source2 = buildS2ToolSpecs({ store, state: rebuilt, ctx, config: {} }).find((x) => x.name === 'memory_source')
+  const d = await source2.execute({ sessionId, seqStart: 1, seqEnd: 7 }, exec)
+  assert.match(d.text, /本次任务已读过这段原文/, 'a rebuilt agent reads its progress from the durable run ledger')
+  const other = await source2.execute({ sessionId: otherSessionId, seqStart: 1, seqEnd: 7 }, exec)
+  assert.equal(other.turns, a.turns, 'the same seq range in another source session is still readable')
+  assert.match(other.text, /登录重试/)
+  resetState(state, { role: 'backlog', taskSessionId: 'new-task', sessionIds: [sessionId], pending: [], findings: [] })
+  assert.equal(Object.keys(state.ledger.sourceReads).length, 0, 'a new task starts with a clean ledger and no read cache')
+})
+
+t('S2 ledger: a verify candidate pointing at the user message reads its full turn and shares the normalized read cursor', async () => {
+  const store = await v3store()
+  const events = mkTurn()
+  const sessionId = 'session-22222222-2222-4222-8222-222222222222'
+  const ctx = { sessions: { get: (id) => (id === sessionId ? { header: { id }, snapshotEvents: () => events } : undefined) } }
+  const runId = 'run-ledger-user-seq'
+  const taskSessionId = 'tluo-memory-task-v1-66666666-6666-4666-8666-666666666666'
+  await store.startRun({ id: runId, ledger: emptyLedger({ runId, taskSessionId, role: 'idle' }) })
+  // verify-generated candidates use currentTurnRange(), whose pointer is the
+  // user/message seq (2 here) rather than the enclosing turn range (1..7).
+  const candidate = await store.addCandidate(sessionId, {
+    cwd: '/proj', turn: 3, seqStart: 2, seqEnd: 2, topic: '登录重试', summary: '给登录加重试',
+  })
+  const state = createState()
+  resetState(state, {
+    role: 'idle', taskSessionId, runId, cwd: '/proj', ledger: store.runs.get(runId).ledger,
+    pending: [{ id: candidate.id, alias: 'C1', topic: '登录重试', summary: '给登录加重试' }],
+  })
+  const source = buildS2ToolSpecs({ store, state, ctx, config: {} }).find((x) => x.name === 'memory_source')
+  const fromCandidate = await source.execute({ candidateId: 'C1' })
+  assert.equal(fromCandidate.found, true)
+  assert.match(fromCandidate.text, /帮我改一下登录重试/, 'the user message inside the candidate pointer is readable')
+  assert.match(fromCandidate.text, /好的，我给登录加重试/, 'the complete enclosing turn supplies the original wording')
+  assert.ok(ledgerOf(state).sourceReads[sourceReadKey(sessionId, 1, 7)], 'the cursor is stored under the normalized full-turn range')
+  const byTurnRange = await source.execute({ sessionId, seqStart: 1, seqEnd: 7 })
+  assert.match(byTurnRange.text, /本次任务已读过这段原文/)
+  assert.equal(byTurnRange.turns, 0, 'the other pointer to the same turn does not trigger a second read')
+  const middle = await source.execute({ sessionId, seqStart: 4, seqEnd: 6 })
+  assert.match(middle.text, /本次任务已读过这段原文/)
+  assert.equal(middle.turns, 0, 'a subrange of a turn already read is also answered from the ledger')
+})
+
+t('S2 ledger: large source ranges are paged by durable cursors and complete only after the final page', async () => {
+  const store = await v3store()
+  const events = mkTurn()
+  events[1].data.content[0].text = '原文分页校验' + '甲'.repeat(13000)
+  const sessionId = 'session-22222222-2222-4222-8222-222222222222'
+  const ctx = { sessions: { get: (id) => (id === sessionId ? { header: { id }, snapshotEvents: () => events } : undefined) } }
+  const runId = 'run-ledger-pages'
+  await store.startRun({ id: runId, ledger: emptyLedger({ runId, taskSessionId: 'task', role: 'idle' }) })
+  const state = createState()
+  resetState(state, { role: 'idle', taskSessionId: 'task', runId, ledger: store.runs.get(runId).ledger })
+  const source = buildS2ToolSpecs({ store, state, ctx, config: {} }).find((x) => x.name === 'memory_source')
+  const page1 = await source.execute({ sessionId, seqStart: 1, seqEnd: 7 })
+  assert.ok(page1.nextCursor, 'large range returns a continuation cursor')
+  assert.ok(page1.text.length <= 6000, 'first page is bounded')
+  const rendered = source.output.render({}, page1).map((x) => x.text).join('\n')
+  assert.ok(rendered.includes(page1.nextCursor), 'model-visible text includes the continuation cursor')
+  assert.match(rendered, /继续请调用 memory_source 并传 cursor=/, 'rendered result tells the model how to continue paging')
+  assert.equal(ledgerOf(state).sourceReads[sourceReadKey(sessionId, 1, 7)], undefined, 'partial page does not mark range complete')
+  const repeated = await source.execute({ sessionId, seqStart: 1, seqEnd: 7 })
+  assert.equal(repeated.turns, 0, 'repeating an in-progress range does not resend the raw page')
+  assert.match(repeated.text, /已开始读取[\s\S]*不重发已返回的页面/)
+  assert.equal(repeated.nextCursor, page1.nextCursor, 'a repeated range points at the next unread page')
+  assert.ok(!repeated.text.includes(page1.text.slice(0, 100)), 'repeat hint does not duplicate the page body')
+  const page2 = await source.execute({ cursor: page1.nextCursor })
+  assert.ok(page2.nextCursor, 'middle page keeps the chain going')
+  const replay = await source.execute({ cursor: page1.nextCursor })
+  assert.equal(replay.text, page2.text, 'replaying the same cursor returns the same page')
+  const afterSecond = await source.execute({ sessionId, seqStart: 1, seqEnd: 7 })
+  assert.equal(afterSecond.turns, 0)
+  assert.equal(afterSecond.nextCursor, page2.nextCursor, 'progress in the ledger advances the reminder to the next unread page')
+  let cursor = page2.nextCursor
+  let final = null
+  let pages = 2
+  while (cursor) {
+    final = await source.execute({ cursor })
+    pages++
+    cursor = final.nextCursor
+  }
+  assert.ok(pages >= 3)
+  assert.equal(cursor, undefined)
+  assert.ok(ledgerOf(state).sourceReads[sourceReadKey(sessionId, 1, 7)], 'final page marks range complete')
+  const duplicate = await source.execute({ sessionId, seqStart: 1, seqEnd: 7 })
+  assert.equal(duplicate.turns, 0, 'completed range is answered from ledger')
+  assert.match(duplicate.text, /本次任务已读过这段原文/, 'completed range keeps the existing short answer')
+  const rebuilt = createState()
+  resetState(rebuilt, { role: 'idle', taskSessionId: 'task', runId, ledger: store.runs.get(runId).ledger })
+  const rebuiltSource = buildS2ToolSpecs({ store, state: rebuilt, ctx, config: {} }).find((x) => x.name === 'memory_source')
+  assert.equal((await rebuiltSource.execute({ cursor: page1.nextCursor })).text, page2.text, 'saved pages survive agent rebuild')
+  await assert.rejects(() => rebuiltSource.execute({ cursor: 'src:not-this-run:0' }), /不属于本次任务或已失效/)
+})
+
+t('S2 ledger: successful tool receipts are persisted and replayed without a second write', async () => {
+  const store = await v3store()
+  const runId = 'run-ledger-ops'
+  const taskSessionId = 'tluo-memory-task-v1-77777777-7777-4777-8777-777777777777'
+  await store.startRun({ id: runId, ledger: emptyLedger({ runId, taskSessionId, role: 'idle' }) })
+  const state = createState()
+  resetState(state, { role: 'idle', taskSessionId, cwd: '/proj', runId, ledger: store.runs.get(runId).ledger })
+  const specs = () => buildS2ToolSpecs({ store, state, ctx: {}, config: {} })
+  const by = (name) => specs().find((x) => x.name === name)
+  const save = by('memory_save')
+  const args = { content: '项目发布前必须跑回归', summary: '发布前回归', confidence: 0.8 }
+  const first = await save.execute(args)
+  const ledgerAfterFirst = JSON.parse(JSON.stringify(store.runs.get(runId).ledger))
+  const second = await save.execute(args)
+  assert.equal(second.id, first.id, 'duplicate save returns the original receipt')
+  assert.equal(store.allMemories().length, 1, 'duplicate save creates no second memory')
+  assert.equal(state.changes, 1)
+  assert.equal(store.runs.get(runId).ledger.changes, 1)
+  assert.ok(store.runs.get(runId).ledger.changedMemories[first.id])
+  assert.ok(store.runs.get(runId).ledger.receipts[receiptKey('memory_save', args)], 'successful mutation is durably recorded')
+  assert.deepEqual(
+    Object.keys(store.runs.get(runId).ledger.receipts),
+    Object.keys(ledgerAfterFirst.receipts),
+    'replay does not add another receipt',
+  )
+  const rebuiltState = createState()
+  resetState(rebuiltState, { role: 'idle', taskSessionId, cwd: '/proj', runId, ledger: store.runs.get(runId).ledger })
+  const rebuiltSave = buildS2ToolSpecs({ store, state: rebuiltState, ctx: {}, config: {} }).find((x) => x.name === 'memory_save')
+  const third = await rebuiltSave.execute(args)
+  assert.equal(third.id, first.id, 'a rebuilt tool closure replays the persisted receipt')
+  assert.equal(store.allMemories().length, 1)
+
+  // update 不做参数指纹回放：它本就只在值真变化时才写库，允许模型有意把值改回去。
+  const update = by('memory_update')
+  const up1 = await update.execute({ memoryId: first.id, salience: 0.7, salienceNote: '反复用到' })
+  assert.equal(up1.status, 'updated')
+  const up2 = await update.execute({ memoryId: first.id, salience: 0.5, salienceNote: '降低' })
+  assert.equal(up2.status, 'updated')
+  const up3 = await update.execute({ memoryId: first.id, salience: 0.7, salienceNote: '反复用到' })
+  assert.equal(up3.status, 'updated')
+  assert.equal(store.getMemory(first.id).salience, 0.7)
+  const again = await update.execute({ memoryId: first.id, salience: 0.7, salienceNote: '反复用到' })
+  assert.equal(again.status, 'unchanged')
+
+  // 候选关闭回执：第二次同参数不重复 patch；动态范围段列出未关/已关候选，不靠对话记忆。
+  store.candidates.put('cand-aaaaaaaaaaaaaaaa', { id: 'cand-aaaaaaaaaaaaaaaa', stage: 'pending', sessionId: 's', cwd: '/proj', turn: 1, seqStart: 1, seqEnd: 2 })
+  state.pending = [{ id: 'cand-aaaaaaaaaaaaaaaa', alias: 'C1', topic: '发布流程', summary: '先跑回归再发布' }]
+  assert.match(scopeText(state), /尚未关闭的候选：C1（发布流程）/)
+  const close = by('memory_close_candidate')
+  const closed1 = await close.execute({ ids: ['C1'], action: 'rejected', note: '无需入库' })
+  const closed2 = await close.execute({ ids: ['C1'], action: 'rejected', note: '无需入库' })
+  assert.deepEqual(closed2, closed1)
+  assert.equal(state.closed, 1, 'replayed candidate closure does not increment twice')
+  assert.equal(store.runs.get(runId).ledger.closed, 1)
+  assert.equal(store.runs.get(runId).ledger.closedCandidates['cand-aaaaaaaaaaaaaaaa'].alias, 'C1')
+  assert.match(scopeText(state), /已关候选：C1/)
+  assert.match(scopeText(state), /本次候选已全部关闭/)
+
+  // 终态报告也写入台账，动态范围提示后续直接显示已收尾。
+  const report = by('memory_report')
+  const rr = await report.execute({ summary: '记下发布前回归', skipped: '' })
+  assert.equal(rr.recorded, true)
+  const persisted = store.runs.get(runId).ledger
+  assert.equal(persisted.phase, 'reported')
+  assert.equal(persisted.report.summary, '记下发布前回归')
+  assert.match(scopeText(state), /状态：已收尾（记下发布前回归）/)
+  await assert.rejects(() => report.execute({ summary: '重复', skipped: '' }), /已成功记录/)
+})
+
+t('S2 ledger: normalizes old/malformed records and is accepted by the durable run schema', async () => {
+  const oldRun = runSchema.parse({
+    id: 'run-old', trigger: 'idle', scope: '', status: 'completed', detail: null,
+    findings: 0, changes: 0, scan: null, side: null, startedAt: 1, endedAt: 2,
+  })
+  assert.equal(oldRun.ledger, undefined, 'existing runs without a ledger remain valid')
+  const parsed = runSchema.parse({ ...oldRun, ledger: emptyLedger({ runId: 'run-old', taskSessionId: 'task', role: 'idle' }) })
+  assert.equal(parsed.ledger.version, 1)
+  const malformed = normalizeLedger({ version: 99, phase: 'hacked', changes: -3, receipts: [], sourceReads: 'bad' })
+  assert.equal(malformed.version, 1)
+  assert.equal(malformed.phase, 'working')
+  assert.equal(malformed.changes, 0)
+  assert.deepEqual(malformed.receipts, {})
+  assert.equal(ledgerOf({ ledger: null }).version, 1)
+  assert.equal(
+    normalizeLedger({ taskSessionId: '' }, { taskSessionId: 'task-generated-later' }).taskSessionId,
+    'task-generated-later',
+    'an empty legacy task session id is filled from the live run metadata',
+  )
+  assert.equal(
+    normalizeLedger({ taskSessionId: 'task-original' }, { taskSessionId: 'task-other' }).taskSessionId,
+    'task-original',
+    'a non-empty persisted task session id is never overwritten',
+  )
+})
+
+console.log('[S2 worker channel]')
+
+async function workerServer(handler) {
+  const requests = []
+  const server = createServer((req, res) => {
+    const chunks = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', async () => {
+      const text = Buffer.concat(chunks).toString('utf8')
+      let body = null
+      try {
+        body = text ? JSON.parse(text) : null
+      } catch {
+        body = null
+      }
+      requests.push({ method: req.method, url: req.url, headers: req.headers, body })
+      try {
+        await handler(req, res, requests.length, body)
+      } catch (err) {
+        res.statusCode = 500
+        res.end(String(err?.message || err))
+      }
+    })
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const port = server.address().port
+  return {
+    base: `http://127.0.0.1:${port}/v1`,
+    requests,
+    close: () => new Promise((resolve) => server.close(resolve)),
+  }
+}
+
+function workerReply(res, message, usage) {
+  res.setHeader('content-type', 'application/json')
+  res.end(JSON.stringify({
+    choices: [{ message, finish_reason: message?.tool_calls?.length ? 'tool_calls' : 'stop' }],
+    ...(usage ? { usage } : {}),
+  }))
+}
+
+t('S2 worker: child model request carries tools, reads key from env, never stdin, and normalizes cached usage', async () => {
+  const keyEnv = 'TLUO_TEST_WORKER_KEY'
+  const old = process.env[keyEnv]
+  process.env[keyEnv] = 'sk-test-only'
+  const s = await workerServer((req, res) => {
+    workerReply(
+      res,
+      {
+        role: 'assistant',
+        content: null,
+        tool_calls: [{
+          id: 'call_1',
+          type: 'function',
+          function: { name: 'memory_report', arguments: '{"summary":"ok"}' },
+        }],
+      },
+      { prompt_tokens: 120, completion_tokens: 30, total_tokens: 150, prompt_tokens_details: { cached_tokens: 40, cache_write_tokens: 10 } },
+    )
+  })
+  try {
+    const store = await v3store()
+    const specs = buildS2ToolSpecs({ store, state: createState(), ctx: {}, config: {} })
+      .filter((x) => x.name === 'memory_report')
+    const tools = workerToolDefs(specs)
+    assert.equal(tools[0].function.name, 'memory_report')
+    assert.deepEqual(tools[0].function.parameters.required, ['summary'])
+    const result = await requestWorkerModel({
+      baseUrl: s.base,
+      apiKeyEnv: keyEnv,
+      model: 'group/free',
+      messages: [{ role: 'user', content: 'hi' }],
+      tools,
+      maxOutput: 256,
+    }, { signal: new AbortController().signal })
+    assert.equal(result.content, '')
+    assert.equal(result.finishReason, 'tool_calls')
+    assert.equal(result.toolCalls[0].function.name, 'memory_report')
+    assert.deepEqual(result.usage, {
+      inputTokens: 70,
+      outputTokens: 30,
+      cacheReadTokens: 40,
+      cacheWriteTokens: 10,
+      totalTokens: 150,
+    })
+    assert.equal(s.requests.length, 1)
+    assert.equal(s.requests[0].url, '/v1/chat/completions')
+    assert.equal(s.requests[0].headers.authorization, 'Bearer sk-test-only')
+    assert.equal(s.requests[0].body.model, 'group/free')
+    assert.equal(s.requests[0].body.max_tokens, 256)
+    assert.equal(s.requests[0].body.stream, false)
+    assert.equal(typeof s.requests[0].body.tools, 'object')
+    assert.equal(JSON.stringify(s.requests[0].body).includes('sk-test-only'), false, 'key never enters model payload')
+  } finally {
+    if (old === undefined) delete process.env[keyEnv]
+    else process.env[keyEnv] = old
+    await s.close()
+  }
+})
+
+t('S2 worker loop: meters the actual call, stops immediately after memory_report, and does not run later calls in the same batch', async () => {
+  const keyEnv = 'TLUO_TEST_WORKER_KEY'
+  process.env[keyEnv] = 'sk-test-only'
+  const s = await workerServer((req, res) => {
+    workerReply(
+      res,
+      {
+        role: 'assistant',
+        content: null,
+        tool_calls: [
+          {
+            id: 'call_report',
+            type: 'function',
+            function: { name: 'memory_report', arguments: '{"summary":"没改任何记忆，只核对了一条"}' },
+          },
+          {
+            id: 'call_after_report',
+            type: 'function',
+            function: { name: 'memory_save', arguments: '{"content":"这条不应在收尾之后写入"}' },
+          },
+        ],
+      },
+      { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+    )
+  })
+  try {
+    const store = await v3store()
+    const ctx = {}
+    initUsage(ctx, { store, config: {} })
+    const meter = beginTask(ctx, { role: 'idle' })
+    const state = createState()
+    const ledger = emptyLedger({ runId: 'run-worker-loop', taskSessionId: 'task-worker-loop', role: 'idle' })
+    resetState(state, { role: 'idle', taskSessionId: 'task-worker-loop', cwd: '/proj', runId: 'run-worker-loop', ledger })
+    const result = await runWorkerLoop({
+      ctx,
+      config: { s2WorkerBaseUrl: s.base, s2WorkerApiKeyEnv: keyEnv },
+      store,
+      role: { id: 'idle', persona: 'missing-persona-for-test', tools: ['memory_report', 'memory_save'] },
+      state,
+      route: { provider: 'p', model: 'm' },
+      prompt: '整理一次',
+      requestBudget: { maxOutput: 256 },
+      meter,
+      signal: new AbortController().signal,
+      timeoutMs: 5000,
+    })
+    assert.equal(result.status, 'completed')
+    assert.equal(state.reported, true)
+    assert.equal(state.ledger.phase, 'reported')
+    assert.equal(state.report.summary, '没改任何记忆，只核对了一条')
+    assert.equal(s.requests.length, 1, 'no extra model request is sent to prove it can stop')
+    assert.equal(meter.calls, 1)
+    assert.equal(meter.tokens, 120)
+    assert.equal(meter.byKind['memory_report+memory_save'].calls, 1)
+    assert.equal(store.allMemories().length, 0, 'a tool queued after memory_report must not write')
+    assert.equal(s.requests[0].body.tools.length, 2)
+    assert.ok(s.requests[0].body.messages[0].content.includes('整理一次') === false)
+  } finally {
+    delete process.env[keyEnv]
+    await s.close()
+  }
+})
+
+t('S2 worker loop: unknown tools return an error result, nudges lead to report, and paused guard sends zero requests', async () => {
+  const keyEnv = 'TLUO_TEST_WORKER_KEY'
+  process.env[keyEnv] = 'sk-test-only'
+  const s = await workerServer((req, res, n) => {
+    if (n === 1) {
+      workerReply(res, {
+        role: 'assistant',
+        content: null,
+        tool_calls: [{ id: 'bad', type: 'function', function: { name: 'run_shell', arguments: '{}' } }],
+      }, { prompt_tokens: 50, completion_tokens: 10, total_tokens: 60 })
+    } else {
+      workerReply(res, {
+        role: 'assistant',
+        content: null,
+        tool_calls: [{ id: 'good', type: 'function', function: { name: 'memory_report', arguments: '{"summary":"无改动"}' } }],
+      }, { prompt_tokens: 80, completion_tokens: 10, total_tokens: 90 })
+    }
+  })
+  try {
+    const store = await v3store()
+    const ctx = {}
+    initUsage(ctx, { store, config: {} })
+    const meter = beginTask(ctx, { role: 'idle' })
+    const state = createState()
+    const ledger = emptyLedger({ runId: 'run-worker-guard', taskSessionId: 'task-worker-guard', role: 'idle' })
+    resetState(state, { role: 'idle', taskSessionId: 'task-worker-guard', cwd: '/proj', runId: 'run-worker-guard', ledger })
+    const common = {
+      ctx,
+      config: { s2WorkerBaseUrl: s.base, s2WorkerApiKeyEnv: keyEnv },
+      store,
+      role: { id: 'idle', persona: 'missing-persona-for-test', tools: ['memory_report'] },
+      state,
+      route: { provider: 'p', model: 'm' },
+      prompt: '整理',
+      requestBudget: { maxOutput: 256 },
+      meter,
+      signal: new AbortController().signal,
+      timeoutMs: 5000,
+    }
+    const result = await runWorkerLoop(common)
+    assert.equal(result.status, 'completed')
+    assert.equal(state.reported, true)
+    assert.equal(s.requests.length, 2)
+    const toolMessage = s.requests[1].body.messages.find((m) => m.role === 'tool')
+    assert.match(toolMessage.content, /不属于当前记忆整理任务.*run_shell/)
+    assert.equal(meter.calls, 2)
+    assert.equal(meter.tokens, 150)
+    assert.equal(meter.byKind.run_shell.calls, 1)
+    assert.equal(meter.byKind.memory_report.calls, 1)
+
+    await store.setS2State({ usageGuard: { paused: true, reason: 'manual test pause' } })
+    const before = s.requests.length
+    await assert.rejects(
+      () => runWorkerLoop({ ...common, state: createState(), meter: beginTask(ctx, { role: 'idle' }) }),
+      /usage guard paused: manual test pause/,
+    )
+    assert.equal(s.requests.length, before, 'paused guard stops before any HTTP request')
+  } finally {
+    delete process.env[keyEnv]
+    await s.close()
+  }
+})
+
+t('S2 worker loop: missing usage is charged conservatively, never treated as zero, and stops the loop', async () => {
+  const keyEnv = 'TLUO_TEST_WORKER_KEY'
+  process.env[keyEnv] = 'sk-test-only'
+  const s = await workerServer((req, res) => {
+    workerReply(res, { role: 'assistant', content: 'done' }, null)
+  })
+  try {
+    const store = await v3store()
+    const ctx = {}
+    initUsage(ctx, { store, config: {} })
+    const meter = beginTask(ctx, { role: 'idle' })
+    const state = createState()
+    const ledger = emptyLedger({ runId: 'run-worker-usage', taskSessionId: 'task-worker-usage', role: 'idle' })
+    resetState(state, { role: 'idle', taskSessionId: 'task-worker-usage', cwd: '/proj', runId: 'run-worker-usage', ledger })
+    await assert.rejects(
+      () => runWorkerLoop({
+        ctx,
+        config: { s2WorkerBaseUrl: s.base, s2WorkerApiKeyEnv: keyEnv },
+        store,
+        role: { id: 'idle', persona: 'missing-persona-for-test', tools: ['memory_report'] },
+        state,
+        route: { provider: 'p', model: 'm' },
+        prompt: '整理',
+        requestBudget: { maxOutput: 512 },
+        meter,
+        signal: new AbortController().signal,
+        timeoutMs: 5000,
+      }),
+      /missing usage; charged conservative estimate/,
+    )
+    assert.equal(s.requests.length, 1)
+    assert.equal(meter.calls, 1)
+    assert.equal(meter.outputTokens, 512)
+    assert.ok(meter.tokens >= 512)
+  } finally {
+    delete process.env[keyEnv]
+    await s.close()
+  }
+})
+
+t('S2 worker context: drops oldest complete tool rounds and truncates oversized output without orphan tool messages', () => {
+  const messages = [
+    { role: 'system', content: 'system prompt' },
+    { role: 'user', content: 'task material' },
+    { role: 'assistant', content: null, tool_calls: [{ id: 'old', type: 'function', function: { name: 'memory_source', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'old', content: '甲'.repeat(9000) },
+    { role: 'assistant', content: null, tool_calls: [{ id: 'mid', type: 'function', function: { name: 'memory_source', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'mid', content: '乙'.repeat(9000) },
+    { role: 'assistant', content: null, tool_calls: [{ id: 'last', type: 'function', function: { name: 'memory_report', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'last', content: '丙'.repeat(3000) + '已记下：本次报告' },
+  ]
+  const fitted = fitWorkerMessages(messages, { maxInputTokens: 1100, tools: [] })
+  assert.equal(fitted.pruned, true)
+  assert.ok(fitted.droppedGroups >= 1, 'older assistant/tool rounds were removed')
+  assert.equal(fitted.messages[0].role, 'system')
+  assert.equal(fitted.messages[1].role, 'user')
+  assert.match(fitted.messages[1].content, /较早的 \d+ 轮交互已从本次请求的上下文移出/)
+  assert.equal(fitted.messages.filter((m) => m.role === 'user').length, 1, 'pruning notice is merged into the task prompt rather than adding adjacent user turns')
+  const calledIds = new Set()
+  for (const m of fitted.messages) {
+    if (m.role === 'assistant') for (const t of m.tool_calls || []) calledIds.add(t.id)
+    if (m.role === 'tool') assert.ok(calledIds.has(m.tool_call_id), `tool ${m.tool_call_id} has its assistant call`)
+  }
+  assert.ok(fitted.messages.some((m) => m.tool_call_id === 'last' || (m.role === 'assistant' && m.tool_calls?.[0]?.id === 'last')), 'latest round is retained')
+  assert.ok(fitted.truncated.length > 0, 'remaining oversized output is truncated rather than overflowing')
+  const fittedText = fitted.messages.filter((m) => m.role === 'tool').map((m) => m.content).join('\n')
+  assert.match(fittedText, /内容因窗口预算被省略/)
+  assert.ok(!fitted.messages.some((m) => m.tool_call_id === 'old'), 'oldest tool output was fully removed')
+  assert.throws(
+    () => fitWorkerMessages([{ role: 'system', content: '不可截断的系统提示'.repeat(100) }], { maxInputTokens: 16 }),
+    /cannot fit the model budget/,
+    'an unfittable request is rejected locally instead of sent over the window',
+  )
+})
+
+t('S2 scheduler: an idle run derives C1 pending candidates and persists its generated task session id', async () => {
+  const keyEnv = 'TLUO_TEST_WORKER_KEY'
+  process.env[keyEnv] = 'sk-test-only'
+  const s = await workerServer((req, res) => {
+    workerReply(
+      res,
+      {
+        role: 'assistant',
+        content: null,
+        tool_calls: [{ id: 'report', type: 'function', function: { name: 'memory_report', arguments: '{"summary":"核对 C1"}' } }],
+      },
+      { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 },
+    )
+  })
+  try {
+    const store = await v3store()
+    const cwd = '/proj'
+    const sessionId = 'session-88888888-8888-4888-8888-888888888888'
+    const candidate = await store.addCandidate(sessionId, {
+      cwd,
+      turn: 1,
+      seqStart: 1,
+      seqEnd: 4,
+      topic: '发布前校验',
+      summary: '发布前必须运行回归',
+      rationale: '用户明确约定',
+      signals: [],
+    })
+    const events = mkTurn()
+    const ctx = {
+      logger: { warn() {}, info() {} },
+      get(name) {
+        if (name === 'sessionQuery') return { listSessions: async () => [{ header: { id: sessionId, cwd }, live: true, persisted: false }] }
+        if (name === 'workspaceRegistry') {
+          return { list: () => [{ path: cwd, sessionIds: [sessionId] }], archivedSessionIds: new Set() }
+        }
+        return undefined
+      },
+      llm: {
+        async resolveModelInfo() {
+          return { contextWindow: 262144, reasoning: { efforts: [{ id: 'low' }] } }
+        },
+      },
+      sessions: {
+        get(id) {
+          return id === sessionId ? { header: { id, cwd }, snapshotEvents: () => events } : undefined
+        },
+      },
+    }
+    const config = {
+      mode: 'default',
+      s2Enabled: true,
+      llmProvider: 'p',
+      llmModel: 'm',
+      s2Executor: 'worker',
+      s2WorkerBaseUrl: s.base,
+      s2WorkerApiKeyEnv: keyEnv,
+      s2AgentMaxOutputTokens: 256,
+      preferLowestReasoning: true,
+      auditEnabled: false,
+      verifyEnabled: false,
+      s2RunTimeoutMs: 60000,
+      s2TaskStallMs: 60000,
+    }
+    // Deliberately omit pending, as tickIdle() and manual single-session trigger do.
+    const result = await runOnce({ ctx, store, config, defineTool: (x) => x, trigger: 'idle', scope: 'idle:' + sessionId, cwd, sessionIds: [sessionId] })
+    assert.equal(result.status, 'completed')
+    assert.equal(s.requests.length, 1)
+    const prompt = s.requests[0].body.messages.find((m) => m.role === 'user').content
+    assert.match(prompt, /C1 · 第 1 轮（seq 1–4）· 发布前校验/, 'the real idle task prompt exposes the C1 alias')
+    assert.match(prompt, /这 1 条全部要在收尾前用 memory_close_candidate 关掉/)
+    const persisted = store.runs.get(result.runId)
+    assert.match(persisted.ledger.taskSessionId, /^tluo-memory-task-v1-/)
+    assert.equal(persisted.ledger.phase, 'reported')
+    assert.equal(persisted.ledger.taskSessionId, persisted.ledger.taskSessionId.trim())
+    assert.equal(store.candidates.get(candidate.id).stage, 'pending', 'no unreported side effects from a report-only run')
+  } finally {
+    delete process.env[keyEnv]
+    await s.close()
+  }
 })
 
 await chain

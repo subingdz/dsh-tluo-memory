@@ -101,6 +101,18 @@ export const Config = Schema.object({
    */
   s2AgentMaxOutputTokens: Schema.number().default(32000),
   /**
+   * S2 主循环的执行通道。`dsh` 使用 DSH 常驻一次性 agent；`worker` 只把模型 HTTP
+   * 请求交给独立纯 Node 子进程，工具执行、台账、预算和取消仍由插件自己负责。
+   * 后者的子进程不加载宿主插件，也不经过 billion-context 的进程内 fetch 拦截。
+   */
+  s2Executor: Schema.string().default('dsh'),
+  /** `worker` 通道的 OpenAI 兼容 API 根地址（如 http://127.0.0.1:3425/v1）；启用时必填。 */
+  s2WorkerBaseUrl: Schema.string().default(''),
+  /** `worker` 通道从哪个环境变量读取 API key；密钥本身不写入配置。 */
+  s2WorkerApiKeyEnv: Schema.string().default('MAGPIE_GATEWAY_KEY'),
+  /** `worker` 通道一次任务最多发多少轮模型请求，防止模型空转。 */
+  s2WorkerMaxSteps: Schema.number().default(64),
+  /**
    * 一整次主流程运行的墙钟上限（毫秒）。超时即中止并留痕。
    *
    * 默认值按实测放宽：本机真实运行耗时的中位数约 300 秒，但有 5 次超过

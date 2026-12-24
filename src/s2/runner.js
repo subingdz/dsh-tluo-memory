@@ -16,6 +16,34 @@ import { loadPrompt, loadScan, loadMerge, loadTidy } from './prompts.js'
 import { collectWorkspaces, scanOneSession } from './sources.js'
 import { resolveAuxRoute } from '../llm.js'
 import { scopeText } from './task.js'
+import { ledgerOf } from './ledger.js'
+
+/**
+ * `memory_report` 写下报告即表示任务完成。工具的返回值本身不会结束 turn，
+ * 因而在下一个 pre-step（下一次模型请求之前）取消本任务 agent，阻止模型继续
+ * 调工具烧上下文。只针对创建时绑定的 S2 会话，其他 agent 不受影响。
+ */
+export function createReportStopHook(state, sessionId) {
+  let cancelled = false
+  return async function stopAfterMemoryReport(payload, next) {
+    try {
+      if (
+        !cancelled &&
+        ledgerOf(state).phase === 'reported' &&
+        sessionId &&
+        payload?.agent?.session?.id === sessionId &&
+        payload?.signal?.aborted !== true &&
+        typeof payload?.agent?.cancel === 'function'
+      ) {
+        payload.agent.cancel({ kind: 'hook', reason: 'memory_report recorded; ending S2 task' })
+        cancelled = true
+      }
+    } catch {
+      /* cancellation is best-effort; never veto the pre-step by throwing */
+    }
+    return next()
+  }
+}
 
 function warn(ctx, tag, err) {
   try {
@@ -82,7 +110,9 @@ export function makeSetup({ ctx, store, config, defineTool, role, state }) {
       agentCtx.tools.register(defineTool(spec))
     }
 
-    void agent
+    if (typeof agentCtx.on === 'function' && agent?.session?.id) {
+      agentCtx.on('agent/pre-step', createReportStopHook(state, agent.session.id))
+    }
   }
 }
 
