@@ -844,7 +844,7 @@ window.__ModuleLoader__.load({
               h('span', { className: 'tluo-mem-mono tluo-mem-small' }, r.id || '—'),
               h(Badges, { items: [[RUN_STATUS[r.status] || r.status || '—', r.status === 'completed' ? 'good' : r.status === 'failed' ? 'bad' : r.status === 'running' ? 'warn' : 'neutral'], [ROLE_LABEL[r.role] || r.role || '—', 'info']] })),
             h('div', { className: 'tluo-mem-small' },
-              fmtDate(r.startedAt) + (r.endedAt ? ' · 用时 ' + fmtDuration(r.endedAt - r.startedAt) : '') + ' · 改动 ' + (r.changes ?? 0) + ' · 发现 ' + (r.findings ?? 0) + (r.scan ? ' · 扫描 ' + r.scan.scanned + (r.scan.error ? '（错误：' + r.scan.error + '）' : '') : '')),
+              fmtDate(r.startedAt) + (r.endedAt ? ' · 用时 ' + fmtDuration(r.endedAt - r.startedAt) : '') + ' · 改动 ' + (r.changes ?? 0) + ' · 发现 ' + (r.findings ?? 0) + (r.scan ? ' · 扫描 ' + r.scan.scanned + (r.scan.error ? '（错误：' + r.scan.error + '）' : '') : '') + (r.side?.tidy?.failedBatches ? ' · 整理失败 ' + r.side.tidy.failedBatches + ' 批（' + (r.side.tidy.error || '未知错误') + '）' : '')),
             r.usage ? h('div', { className: 'tluo-mem-muted tluo-mem-small' }, '用量：' + usageLine(r.usage) + (r.usage.byKind && Object.keys(r.usage.byKind).length ? '。环节：' + kindLine(r.usage.byKind) : '')) : null,
             r.detail ? h('div', { className: 'tluo-mem-muted tluo-mem-small' }, r.detail) : null)))));
     }

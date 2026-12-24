@@ -715,6 +715,26 @@ await t('P2#12 tidy: abort before first/second call/write prevents patches; appl
   assert.equal(calls.length, 2)
 })
 
+await t('tidy failure accounting: one bad batch is reported while another batch still applies', async () => {
+  const { ctx } = fakeLlmCtx(async function* (_req, n) {
+    if (n === 1) throw new Error('tidy-model-batch-1-failed')
+    yield { type: 'text-delta', text: JSON.stringify({ ops: [{ op: 'keywords', id: 't13', keywords: ['k2'] }] }) }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })
+  const { store } = makeStore()
+  for (const m of tidyMemories(14)) put(store, { ...m, version: 1 })
+  const r = await runTidy({
+    ctx, store,
+    config: { llmProvider: 'fake', llmModel: 'm', preferLowestReasoning: false, s2TidyBatchSize: 14, auditTimeoutMs: 600000 },
+    memories: store.allMemories(),
+  })
+  assert.equal(r.applied, 1)
+  assert.equal(r.failedBatches, 1)
+  assert.ok(String(r.error).includes('tidy-model-batch-1-failed'), JSON.stringify(r))
+  assert.deepEqual(store.getMemory('t13').keywords, ['k2'])
+  assert.deepEqual(store.getMemory('t01').keywords, [])
+})
+
 await t('P1#2 tidy CAS: two ops on one memory chain versions; a concurrent edit wins and stale patch is dropped', async () => {
   const { ctx } = fakeLlmCtx(constStream({ ops: [
     { op: 'refresh', id: 't01', summary: 'refreshed summary' },
@@ -1057,6 +1077,27 @@ await t('P2#12 outer abort during tidy after core completed: stays completed; si
     assert.equal(saved.status, 'completed')
     assert.equal(saved.side.tidy.skipped, true)
     assert.equal(saved.side.tidy.reason, 'aborted')
+  })
+})
+
+await t('tidy side exposure: failed model batch is queryable on completed run', async () => {
+  await withFastTimers(async () => {
+    const { store, tables } = makeStore()
+    put(store, baseMem('m-bad', { keywords: [], domain: 'project', domainKey: 'D:\\open', updatedAt: 2000 }))
+    const fx = makeSchedulerFixture({
+      liveSessions: { s1: { header: { id: 's1', cwd: 'D:\\open', origin: 'user' }, snapshotEvents: () => liveSessionEvents('short') } },
+      async *tidyStream() { throw new Error('tidy-model-parse-failed') },
+    })
+    const r = await runOnce({ ctx: fx.ctx, store, config: schedConfig(), trigger: 'timer', sessionIds: ['s1'], cwd: 'D:\\open' })
+    assert.equal(r.status, 'completed', JSON.stringify({ detail: r.detail, warnings: fx.warnings }))
+    assert.equal(r.side.tidy.failedBatches, 1)
+    assert.ok(String(r.side.tidy.error).includes('tidy-model-parse-failed'), JSON.stringify(r.side.tidy))
+    assert.equal(r.side.tidy.skipped, false)
+    assert.equal(r.side.tidy.applied, 0)
+    const saved = Array.from(tables.runs.map.values()).at(-1)
+    assert.equal(saved.side.tidy.failedBatches, 1)
+    assert.ok(String(saved.side.tidy.error).includes('tidy-model-parse-failed'))
+    assert.deepEqual(store.getMemory('m-bad').keywords, [])
   })
 })
 

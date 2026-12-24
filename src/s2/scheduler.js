@@ -589,9 +589,15 @@ class RoleSlot {
     const coreCompleted = status === 'completed'
     let tidyApplied = 0
     let tidySide = null
-    const setTidySide = (applied, total, skipped, reason) => {
+    const setTidySide = (applied, total, skipped, reason, failedBatches = 0, error = '') => {
       tidyApplied = applied || 0
       tidySide = { applied: tidyApplied, total: total || 0, skipped: !!skipped, reason: reason || null }
+      // 模型/解析失败不能伪装成“正常无动作”。核心阶段仍保持 completed，
+      // 但 side.tidy 要能被最近运行记录和面板查到失败批数及首条原因。
+      if (failedBatches > 0) {
+        tidySide.failedBatches = failedBatches
+        tidySide.error = error || 'tidy failed'
+      }
     }
     if (role.id === 'timer' && typeof store.allMemories === 'function') {
       const tidyCap = tidyLimit(config)
@@ -627,7 +633,7 @@ class RoleSlot {
               skipped = true
               reason = timedOut ? 'timeout' : 'aborted'
             }
-            setTidySide(applied, targets.length, skipped, reason)
+            setTidySide(applied, targets.length, skipped, reason, r?.failedBatches || 0, r?.error || '')
           }
         } catch (err) {
           warn(ctx, 'tidy failed', err)

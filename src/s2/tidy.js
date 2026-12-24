@@ -97,6 +97,8 @@ export async function runTidy({ ctx, store, config, memories, signal, meter = nu
   let applied = 0
   let conflicts = 0
   let aborted = false
+  let failedBatches = 0
+  let firstError = ''
   // 落笔用乐观锁：每条记忆记下本轮读到的版本；同一条先 refresh 再 keywords 时
   // 用上一笔写回的新版本继续，别人插队则跳过这笔陈旧 patch，绝不覆盖更新的内容。
   const versions = new Map(work.map((m) => [m.id, m.version]))
@@ -132,7 +134,9 @@ export async function runTidy({ ctx, store, config, memories, signal, meter = nu
         aborted = true
         break
       }
-      ctx?.logger?.warn?.(`[tluo-memory] s2 tidy failed: ${describeFailure(err)}`)
+      failedBatches++
+      if (!firstError) firstError = describeFailure(err)
+      ctx?.logger?.warn?.(`[tluo-memory] s2 tidy failed: ${firstError}`)
       continue
     }
     // 模型调用返回后、落库前再确认中止：中止后绝不写任何 patch。
@@ -165,6 +169,10 @@ export async function runTidy({ ctx, store, config, memories, signal, meter = nu
     if (aborted) break
   }
   const result = aborted ? { applied, skipped: 'aborted' } : { applied }
+  if (failedBatches > 0) {
+    result.failedBatches = failedBatches
+    result.error = firstError
+  }
   if (conflicts > 0) result.conflicts = conflicts
   return result
 }
