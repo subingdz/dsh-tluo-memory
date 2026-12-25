@@ -154,23 +154,140 @@ window.__ModuleLoader__.load({
         .join('；');
     }
 
+    const KIND_TONE_COUNT = 16;
+
+    function usageAmount(value) {
+      const n = Number(value);
+      return Number.isFinite(n) && n > 0 ? n : 0;
+    }
+
+    function usageShare(tokens, total) {
+      if (!(total > 0) || !(tokens > 0)) return '0%';
+      const pct = (tokens / total) * 100;
+      if (pct < 0.1) return '<0.1%';
+      return (pct > 99.95 ? 100 : pct).toFixed(1) + '%';
+    }
+
+    /**
+     * 各环节用量：只显示一张按今日 tokens 占比分片的环形图。
+     * 鼠标悬停扇区或键盘聚焦图表时，才在浮层里显示该环节的今日 / 本月
+     * tokens、调用次数与今日输入/输出/缓存读写；仅本月出现的环节不画扇区，
+     * 其数据保留在整图的全量聚焦说明与无障碍标签里。
+     */
     function UsageKinds({ daily, monthly }) {
       const d = daily || {};
       const m = monthly || {};
+      const [hoveredKind, setHoveredKind] = useState(null);
+      const [chartFocused, setChartFocused] = useState(false);
       const kinds = [...new Set([...Object.keys(d), ...Object.keys(m)])]
-        .sort((a, b) => (Number(d[b]?.tokens) || Number(m[b]?.tokens) || 0) - (Number(d[a]?.tokens) || Number(m[a]?.tokens) || 0));
+        .sort((a, b) => {
+          const byDay = usageAmount(d[b]?.tokens) - usageAmount(d[a]?.tokens);
+          if (byDay !== 0) return byDay;
+          const byMonth = usageAmount(m[b]?.tokens) - usageAmount(m[a]?.tokens);
+          if (byMonth !== 0) return byMonth;
+          return String(a).localeCompare(String(b));
+        });
       if (kinds.length === 0) return h('div', { className: 'tluo-mem-muted tluo-mem-small' }, '尚无按环节记账的调用。');
-      return h('div', { className: 'tluo-mem-list-sm' }, kinds.map((kind) => {
+
+      const rows = kinds.map((kind, index) => {
         const day = d[kind] || {};
         const month = m[kind] || {};
-        return h('div', { className: 'tluo-mem-list-item', key: kind },
-          h('div', { className: 'tluo-mem-row' },
-            h('strong', null, kindLabel(kind)),
-            h('span', { className: 'tluo-mem-mono tluo-mem-small' }, '今日 ' + fmtTokens(day.tokens) + ' tokens / ' + fmtCount(day.calls) + ' 次 · 本月 ' + fmtTokens(month.tokens) + ' tokens / ' + fmtCount(month.calls) + ' 次')),
-          day.calls ? h('div', { className: 'tluo-mem-muted tluo-mem-small' }, '今日输入 ' + fmtTokens(day.inputTokens) + ' · 输出 ' + fmtTokens(day.outputTokens) + ' · 缓存读 ' + fmtTokens(day.cacheReadTokens) + ' · 缓存写 ' + fmtTokens(day.cacheWriteTokens)) : null);
-      }));
-    }
+        return {
+          kind,
+          index,
+          tone: index % KIND_TONE_COUNT,
+          label: kindLabel(kind),
+          day,
+          month,
+          dayTokens: usageAmount(day.tokens),
+          monthTokens: usageAmount(month.tokens),
+          dayCalls: usageAmount(day.calls),
+        };
+      });
+      const dayTotal = rows.reduce((sum, row) => sum + row.dayTokens, 0);
+      const dayCalls = rows.reduce((sum, row) => sum + row.dayCalls, 0);
+      let consumed = 0;
+      for (const row of rows) {
+        row.share = usageShare(row.dayTokens, dayTotal);
+        if (row.dayTokens > 0 && dayTotal > 0) {
+          row.dash = (row.dayTokens / dayTotal) * 100;
+          row.offset = consumed;
+          row.slice = true;
+          consumed += row.dash;
+        } else {
+          row.dash = 0;
+          row.offset = 0;
+          row.slice = false;
+        }
+      }
+      const slices = rows.filter((row) => row.slice);
+      const kindText = row => row.label + '：今日占比 ' + row.share + '，' + fmtTokens(row.dayTokens) + ' tokens / ' + fmtCount(row.dayCalls) + ' 次' +
+        '；本月 ' + fmtTokens(row.monthTokens) + ' tokens / ' + fmtCount(row.month.calls) + ' 次' +
+        (row.dayCalls > 0
+          ? '；今日输入 ' + fmtTokens(row.day.inputTokens) + ' / 输出 ' + fmtTokens(row.day.outputTokens) +
+            ' / 缓存读 ' + fmtTokens(row.day.cacheReadTokens) + ' / 缓存写 ' + fmtTokens(row.day.cacheWriteTokens)
+          : '');
+      const chartLabel = dayTotal > 0
+        ? '今日各环节 token 分布环形图：' + rows.map(kindText).join('；')
+        : '今日各环节 token 分布环形图：今日尚无已记账的 tokens' +
+          (rows.some((row) => row.monthTokens > 0) ? '；本月有记录：' + rows.map(kindText).join('；') : '');
 
+      const hoveredRow = hoveredKind ? rows.find((row) => row.kind === hoveredKind) || null : null;
+      const tipRows = hoveredRow ? [hoveredRow] : rows;
+      const tipTitle = hoveredRow ? null : '今日合计 ' + fmtTokens(dayTotal) + ' tokens · ' + fmtCount(dayCalls) + ' 次';
+      const hasMonthlyOnly = rows.some((row) => row.dayTokens === 0 && row.monthTokens > 0);
+      const centerLabel = slices.length > 0
+        ? fmtCount(dayCalls) + ' 次 · 悬停看明细'
+        : hasMonthlyOnly ? fmtCount(dayCalls) + ' 次 · 聚焦看本月' : fmtCount(dayCalls) + ' 次';
+
+      return h('div', { className: 'tluo-mem-kind-panel' },
+        h('div', { className: 'tluo-mem-kind-visual' },
+          h('div', { className: 'tluo-mem-kind-donut' },
+            h('svg', {
+              className: 'tluo-mem-kind-svg', viewBox: '0 0 120 120', role: 'img',
+              'aria-label': chartLabel, focusable: 'true', tabIndex: 0,
+              onFocus: () => setChartFocused(true),
+              onBlur: () => { setChartFocused(false); setHoveredKind(null); },
+            },
+              h('circle', { className: 'tluo-mem-kind-track', cx: '60', cy: '60', r: '42', fill: 'none', strokeWidth: '20' }),
+              slices.map(row => h('circle', {
+                key: row.kind,
+                className: 'tluo-mem-kind-slice tluo-mem-kind-tone-' + row.tone,
+                cx: '60', cy: '60', r: '42', fill: 'none', strokeWidth: '20',
+                pathLength: '100', strokeDasharray: row.dash + ' ' + (100 - row.dash),
+                strokeDashoffset: row.offset ? -row.offset : 0, transform: 'rotate(-90 60 60)',
+                'data-kind': row.kind,
+                onMouseEnter: () => setHoveredKind(row.kind),
+                onMouseLeave: () => setHoveredKind((current) => current === row.kind ? null : current),
+              }))),
+            h('div', { className: 'tluo-mem-kind-center', 'aria-hidden': 'true' },
+              h('span', { className: 'tluo-mem-kind-center-value' }, fmtTokens(dayTotal) + ' tokens'),
+              h('span', { className: 'tluo-mem-kind-center-label' }, centerLabel)),
+            hoveredRow || chartFocused
+              ? h('div', {
+                  id: 'tluo-mem-kind-tooltip',
+                  className: 'tluo-mem-kind-tooltip' + (hoveredRow ? ' tluo-mem-kind-tone-' + hoveredRow.tone : ''),
+                  role: 'tooltip',
+                },
+                  tipTitle ? h('div', { className: 'tluo-mem-kind-tip-title' }, tipTitle) : null,
+                  tipRows.map((row) => h('div', {
+                    key: row.kind,
+                    className: 'tluo-mem-kind-tip-item' + (hoveredRow ? '' : ' tluo-mem-kind-tone-' + row.tone),
+                    'data-kind': row.kind,
+                  },
+                    h('div', { className: 'tluo-mem-kind-tip-head' },
+                      h('span', { className: 'tluo-mem-kind-dot', 'aria-hidden': 'true' }),
+                      h('strong', { className: 'tluo-mem-kind-tip-name' }, row.label),
+                      h('span', { className: 'tluo-mem-kind-tip-share' }, row.share)),
+                    h('div', { className: 'tluo-mem-kind-tip-line' }, '今日 ' + fmtTokens(row.day.tokens) + ' tokens / ' + fmtCount(row.day.calls) + ' 次'),
+                    h('div', { className: 'tluo-mem-kind-tip-line' }, '本月 ' + fmtTokens(row.month.tokens) + ' tokens / ' + fmtCount(row.month.calls) + ' 次'),
+                    row.dayCalls > 0
+                      ? h('div', { className: 'tluo-mem-kind-tip-line tluo-mem-kind-tip-breakdown' },
+                          '今日输入 ' + fmtTokens(row.day.inputTokens) + ' · 输出 ' + fmtTokens(row.day.outputTokens) +
+                          ' · 缓存读 ' + fmtTokens(row.day.cacheReadTokens) + ' · 缓存写 ' + fmtTokens(row.day.cacheWriteTokens))
+                      : null)))
+              : null)));
+    }
     const DUTY_META = [
       { id: 's1', label: 'S1 主对话旁挂', legend: 'S1 主对话旁挂（检测/审计/核验）' },
       { id: 'idle', label: '会话整理', legend: 'S2 · 会话整理' },
@@ -2045,14 +2162,16 @@ window.__ModuleLoader__.load({
 .tluo-mem-usage-chart-head { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .tluo-mem-usage-chart-title { margin: 0; font-size: 13px; font-weight: 650; line-height: 1.4; color: var(--tm-fg); }
 .tluo-mem-usage-kinds { display: flex; flex-direction: column; gap: 8px; padding-top: 10px; border-top: 1px solid var(--tm-border); min-width: 0; }
-.tluo-mem-chart { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; align-items: end; padding: 4px 0 0; min-height: 184px; }
-.tluo-mem-chart-day { display: flex; flex-direction: column; align-items: center; gap: 6px; min-width: 0; padding: 4px 2px 6px; border-radius: 10px; outline: none; }
-.tluo-mem-chart-day:hover, .tluo-mem-chart-today { background: var(--tm-layer2); }
+.tluo-mem-chart { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 0; align-items: end; padding: 12px 10px 8px; min-height: 0; border: 1px solid var(--tm-border); border-radius: 14px; background: color-mix(in srgb, var(--tm-fg3) 5%, transparent); box-shadow: inset 0 1px 3px rgba(15, 23, 42, .04); }
+.tluo-mem-chart-day { display: flex; flex-direction: column; align-items: center; gap: 6px; min-width: 0; padding: 4px 4px 6px; border-radius: 10px; outline: none; transition: background .15s ease; }
+.tluo-mem-chart-day:hover { background: color-mix(in srgb, var(--tm-accent) 6%, transparent); }
+.tluo-mem-chart-today { background: color-mix(in srgb, var(--tm-accent) 8%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tm-accent) 20%, transparent); }
 .tluo-mem-chart-day:focus-visible { outline: 2px solid var(--tm-accent); outline-offset: 1px; }
-.tluo-mem-chart-total { min-height: 17px; font-size: 11px; font-weight: 550; color: var(--tm-fg2); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.tluo-mem-chart-today .tluo-mem-chart-total { color: var(--tm-fg); font-weight: 650; }
-.tluo-mem-chart-track { display: flex; align-items: flex-end; justify-content: center; width: 100%; height: 120px; border-radius: 8px 8px 5px 5px; background: color-mix(in srgb, var(--tm-fg3) 8%, transparent); }
-.tluo-mem-chart-bar { display: flex; flex-direction: column-reverse; width: 70%; max-width: 36px; min-width: 13px; border-radius: 6px 6px 3px 3px; overflow: hidden; box-shadow: inset 0 0 0 1px rgba(0,0,0,.04); }
+.tluo-mem-chart-total { min-height: 17px; font-size: 11.5px; font-weight: 600; color: var(--tm-fg2); font-variant-numeric: tabular-nums; letter-spacing: -.01em; white-space: nowrap; }
+.tluo-mem-chart-today .tluo-mem-chart-total { color: var(--tm-fg); font-weight: 700; }
+.tluo-mem-chart-track { position: relative; display: flex; align-items: flex-end; justify-content: center; width: 100%; height: 132px; background: transparent; }
+.tluo-mem-chart-track::before { content: ''; position: absolute; inset: 0; z-index: 0; pointer-events: none; background-image: linear-gradient(to top, color-mix(in srgb, var(--tm-fg3) 16%, transparent) 1px, transparent 1px); background-size: 100% 25%; opacity: .78; }
+.tluo-mem-chart-bar { position: relative; z-index: 1; display: flex; flex-direction: column-reverse; width: 62%; max-width: 82px; min-width: 14px; border-radius: 7px 7px 2px 2px; overflow: hidden; box-shadow: inset 0 0 0 1px rgba(0, 0, 0, .04); }
 .tluo-mem-chart-seg { display: block; flex: 0 0 auto; width: 100%; }
 .tluo-mem-chart-date { font-size: 11.5px; color: var(--tm-fg2); font-variant-numeric: tabular-nums; }
 .tluo-mem-chart-today .tluo-mem-chart-date { color: var(--tm-fg); font-weight: 650; }
@@ -2120,11 +2239,50 @@ window.__ModuleLoader__.load({
 .tluo-mem-back-top:focus-visible { outline: 2px solid var(--tm-accent); outline-offset: 2px; }
 .tluo-mem-back-top-arrow { color: var(--tm-accent); font-size: 15px; line-height: 1; font-weight: 700; }
 @media (prefers-reduced-motion: reduce) { .tluo-mem-back-top { transition: none; } .tluo-mem-back-top:hover { transform: none; } }
+.tluo-mem-kind-panel { display: flex; justify-content: center; align-items: flex-start; min-width: 0; position: relative; }
+.tluo-mem-kind-visual { display: flex; flex-direction: column; align-items: center; gap: 5px; min-width: 0; padding-top: 2px; }
+.tluo-mem-kind-donut { position: relative; width: 336px; height: 336px; max-width: 100%; flex: 0 0 auto; }
+.tluo-mem-kind-svg { display: block; width: 100%; height: 100%; overflow: visible; border-radius: 50%; cursor: default; }
+.tluo-mem-kind-svg:focus-visible { outline: 2px solid var(--tm-accent); outline-offset: 3px; }
+.tluo-mem-kind-track { stroke: var(--tm-layer2); }
+.tluo-mem-kind-slice { stroke: var(--tm-kind, #94a3b8); stroke-linecap: butt; pointer-events: stroke; transition: opacity .16s ease, stroke-width .16s ease; }
+.tluo-mem-kind-donut:hover .tluo-mem-kind-slice { opacity: .7; }
+.tluo-mem-kind-donut:hover .tluo-mem-kind-slice:hover { opacity: 1; stroke-width: 22px; }
+.tluo-mem-kind-center { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; padding: 0 24px; text-align: center; pointer-events: none; }
+.tluo-mem-kind-center-value { max-width: 100%; color: var(--tm-fg); font-size: 32px; font-weight: 700; line-height: 1.15; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.tluo-mem-kind-center-label { max-width: 100%; color: var(--tm-fg2); font-size: 14px; line-height: 1.35; white-space: nowrap; }
+.tluo-mem-kind-tooltip { position: absolute; top: calc(100% + 14px); left: 50%; transform: translateX(-50%); z-index: 40; width: max-content; max-width: min(320px, calc(100vw - 56px)); padding: 10px 12px; border: 1px solid var(--tm-border3); border-radius: 10px; background: var(--tm-layer); color: var(--tm-fg); box-shadow: 0 8px 24px rgba(15, 23, 42, .2); font-size: 11.5px; line-height: 1.55; text-align: left; font-variant-numeric: tabular-nums; pointer-events: none; animation: tluo-mem-kind-tip-in .12s ease-out; }
+@keyframes tluo-mem-kind-tip-in { from { opacity: 0; } to { opacity: 1; } }
+.tluo-mem-kind-tip-title { padding-bottom: 6px; margin-bottom: 2px; border-bottom: 1px solid var(--tm-border); color: var(--tm-fg); font-size: 11.5px; font-weight: 650; }
+.tluo-mem-kind-tip-item { min-width: 0; padding-top: 6px; }
+.tluo-mem-kind-tip-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.tluo-mem-kind-dot { width: 9px; height: 9px; border-radius: 3px; flex: 0 0 auto; background: var(--tm-kind, #94a3b8); }
+.tluo-mem-kind-tip-name { flex: 1 1 auto; min-width: 0; color: var(--tm-fg); font-size: 12px; font-weight: 650; line-height: 1.45; overflow-wrap: anywhere; }
+.tluo-mem-kind-tip-share { flex: 0 0 auto; padding: 1px 6px; border-radius: 999px; background: var(--tm-layer2); color: var(--tm-fg); font-size: 10.5px; font-weight: 650; line-height: 1.5; }
+.tluo-mem-kind-tip-line { color: var(--tm-fg2); font-size: 11px; line-height: 1.55; overflow-wrap: anywhere; }
+.tluo-mem-kind-tip-breakdown { color: var(--tm-fg3); font-size: 10.5px; line-height: 1.55; }
+.tluo-mem-kind-tone-0 { --tm-kind: #2563eb; }
+.tluo-mem-kind-tone-1 { --tm-kind: #059669; }
+.tluo-mem-kind-tone-2 { --tm-kind: #d97706; }
+.tluo-mem-kind-tone-3 { --tm-kind: #7c3aed; }
+.tluo-mem-kind-tone-4 { --tm-kind: #db2777; }
+.tluo-mem-kind-tone-5 { --tm-kind: #0891b2; }
+.tluo-mem-kind-tone-6 { --tm-kind: #65a30d; }
+.tluo-mem-kind-tone-7 { --tm-kind: #ea580c; }
+.tluo-mem-kind-tone-8 { --tm-kind: #4f46e5; }
+.tluo-mem-kind-tone-9 { --tm-kind: #0d9488; }
+.tluo-mem-kind-tone-10 { --tm-kind: #c026d3; }
+.tluo-mem-kind-tone-11 { --tm-kind: #475569; }
+.tluo-mem-kind-tone-12 { --tm-kind: #dc2626; }
+.tluo-mem-kind-tone-13 { --tm-kind: #a16207; }
+.tluo-mem-kind-tone-14 { --tm-kind: #0369a1; }
+.tluo-mem-kind-tone-15 { --tm-kind: #9333ea; }
 @media (max-width: 760px) {
   .tluo-mem-status-strip { position: static; gap: 5px 10px; padding: 8px 10px; border-radius: 12px; }
   .tluo-mem-memory-bubbles { padding: 10px; border-radius: 16px; }
-  .tluo-mem-chart { gap: 2px; min-height: 160px; }
-  .tluo-mem-chart-track { height: 100px; }
+  .tluo-mem-chart { gap: 0; min-height: 0; padding: 10px 4px 6px; border-radius: 12px; }
+  .tluo-mem-chart-day { padding: 4px 2px 6px; }
+  .tluo-mem-chart-track { height: 112px; }
   .tluo-mem-chart-total { font-size: 10px; }
   .tluo-mem-chart-legend-item { white-space: normal; }
   .tluo-mem-query-grid { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); }
@@ -2135,7 +2293,10 @@ window.__ModuleLoader__.load({
   .tluo-mem-detail-row { grid-template-columns: 1fr; gap: 2px; }
   .tluo-mem-back-top { right: 12px; bottom: 12px; }
   .tluo-mem-pager { padding: 9px 10px; }
+  .tluo-mem-kind-donut { width: 312px; height: 312px; }
 }
+@media (prefers-reduced-motion: reduce) { .tluo-mem-kind-slice { transition: none; } .tluo-mem-kind-tooltip { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .tluo-mem-chart-day { transition: none; } }
 `;
 
     const inject = ['slots'];

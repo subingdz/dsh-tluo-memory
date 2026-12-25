@@ -1636,6 +1636,12 @@ await ta('总览：三角色状态常驻顶部、记忆气泡分组、每日用�
   assert.equal(findAll(chartCard, (n) => hasClass(n, 'tluo-mem-chart-today')).length, 1);
   assert.equal(nodeText(findAll(chartCard, (n) => hasClass(n, 'tluo-mem-chart-today'))[0]), '12M今天');
   assert.deepEqual(rows.map((r) => findAll(r, (n) => hasClass(n, 'tluo-mem-chart-seg')).length), [0, 1, 0, 0, 0, 2, 4]);
+  assert.match(clientSource, /\.tluo-mem-chart \{ display: grid; grid-template-columns: repeat\(7, minmax\(0, 1fr\)\); gap: 0;[^}]*border: 1px solid var\(--tm-border\);[^}]*border-radius: 14px;[^}]*background: color-mix\(in srgb, var\(--tm-fg3\) 5%, transparent\);[^}]*box-shadow: inset 0 1px 3px/, '七根柱子共用一块连续圆角灰底绘图区，不再按天分隔成七个灰框');
+  assert.match(clientSource, /\.tluo-mem-chart-track \{ position: relative;[^}]*height: 132px; background: transparent; \}/, '每日轨道本身透明，条形由统一绘图区承载');
+  assert.match(clientSource, /\.tluo-mem-chart-track::before \{[^}]*pointer-events: none;[^}]*linear-gradient\(to top, color-mix\(in srgb, var\(--tm-fg3\) 16%, transparent\) 1px, transparent 1px\);[^}]*background-size: 100% 25%;/, '统一绘图区绘制贯穿各日的四等分水平网格线');
+  assert.match(clientSource, /\.tluo-mem-chart-bar \{[^}]*position: relative; z-index: 1;[^}]*width: 62%; max-width: 82px; min-width: 14px;[^}]*border-radius: 7px 7px 2px 2px;/, '柱体占轨道约六成并设上限，居中、圆角顶部并叠在网格线上方');
+  assert.match(clientSource, /\.tluo-mem-chart-today \{[^}]*background: color-mix\(in srgb, var\(--tm-accent\) 8%, transparent\);[^}]*box-shadow: inset 0 0 0 1px/, '今天仅以柔和强调色高亮所在列，不增加外框');
+  assert.doesNotMatch(clientSource, /\.tluo-mem-chart-track \{[^}]*background: color-mix/, '旧版逐日灰色轨道底已移除');
 
   const todaySegs = findAll(rows[6], (n) => hasClass(n, 'tluo-mem-chart-seg'));
   assert.deepEqual(todaySegs.map((n) => n.props.className.match(/tluo-mem-duty-(\w+)/)[1]), ['s1', 'idle', 'backlog', 'timer']);
@@ -2283,6 +2289,194 @@ await ta('总览状态语义：当前进程状态与上次持久结果分离；�
   assert.match(nodeText(authoritativeRoles[0]), /会话整理空闲尚无已结束运行/, '字段存在时以全量查询结果为准，不做有损的旧桥回退');
 });
 
+await ta('模型用量：各环节用量只显示环形图，悬停扇区或聚焦图表才展示今日、本月与分项', async () => {
+  const backend = createBackendHarness();
+  backend.state.s2Usage = {
+    day: '2026-12-25', month: '2026-12',
+    calls: 6, tokens: 4000000,
+    byDuty: { s1: { calls: 1, tokens: 500000 }, timer: { calls: 5, tokens: 3500000 } },
+    byKind: {
+      scan: { calls: 2, tokens: 3000000, inputTokens: 900000, outputTokens: 600000, cacheReadTokens: 1300000, cacheWriteTokens: 200000 },
+      'tool:memory_search': { calls: 4, tokens: 1000000, inputTokens: 200000, outputTokens: 150000, cacheReadTokens: 600000, cacheWriteTokens: 50000 },
+    },
+    monthByKind: {
+      scan: { calls: 9, tokens: 12000000 },
+      'tool:memory_search': { calls: 16, tokens: 5000000 },
+      answer: { calls: 4, tokens: 4000000 },
+      'context:compact': { calls: 3, tokens: 300000, inputTokens: 120000, outputTokens: 30000, cacheReadTokens: 140000, cacheWriteTokens: 10000 },
+    },
+  };
+  backend.harness.mountView('page');
+  await backend.harness.flush();
+  const tree = backend.harness.getTree();
+  const wrappers = findAll(tree, (n) => hasClass(n, 'tluo-mem-usage-kinds'));
+  assert.equal(wrappers.length, 1);
+  const panels = findAll(wrappers[0], (n) => hasClass(n, 'tluo-mem-kind-panel'));
+  assert.equal(panels.length, 1, '各环节用量由紧凑图表面板承载');
+  assert.equal(findAll(wrappers[0], (n) => hasClass(n, 'tluo-mem-list-item')).length, 0, '不再使用长列表逐项堆叠');
+  assert.equal(findAll(wrappers[0], (n) => hasClass(n, 'tluo-mem-kind-annotations') || hasClass(n, 'tluo-mem-kind-note') || hasClass(n, 'tluo-mem-kind-total')).length, 0, '常驻 DOM 不再含右侧标注列表或合计行');
+  assert.equal(findAll(wrappers[0], (n) => n.props && (n.props.role === 'list' || n.props.role === 'listitem' || n.props.role === 'tooltip')).length, 0, '未悬停也未聚焦时不渲染浮层');
+  assert.match(nodeText(wrappers[0]), /^2026-12-25 各环节用量（本月 2026-12 对照）4M tokens6 次 · 悬停看明细$/);
+  assert.match(nodeText(panels[0]), /^4M tokens6 次 · 悬停看明细$/, '图内只保留环心两行（合计与内联提示），环节数据不常驻显示');
+  assert.equal(findAll(panels[0], (n) => hasClass(n, 'tluo-mem-kind-hint')).length, 0, '图下不再另起一行提示');
+  assert.doesNotMatch(nodeText(panels[0]), /存量审查|memory_search|本月 12M|今日输入/, '环节名称、份额与分项默认隐藏，等待悬停显示');
+
+  const svgs = findAll(panels[0], (n) => n.type === 'svg');
+  assert.equal(svgs.length, 1);
+  const svg = svgs[0];
+  assert.equal(svg.props.role, 'img');
+  assert.equal(svg.props.viewBox, '0 0 120 120');
+  assert.equal(svg.props.tabIndex, 0, '图表可由键盘聚焦，以浮层查看全量说明');
+  assert.match(svg.props['aria-label'], /今日各环节 token 分布环形图/);
+  assert.match(svg.props['aria-label'], /存量审查：今日占比 75\.0%，3M tokens \/ 2 次；本月 12M tokens \/ 9 次；今日输入 900k \/ 输出 600k \/ 缓存读 1\.3M \/ 缓存写 200k/);
+  assert.match(svg.props['aria-label'], /工具 · memory_search：今日占比 25\.0%，1M tokens \/ 4 次；本月 5M tokens \/ 16 次/);
+  assert.match(svg.props['aria-label'], /未调用工具的回复：今日占比 0%，0 tokens \/ 0 次；本月 4M tokens \/ 4 次/);
+  assert.doesNotMatch(svg.props['aria-label'], /未调用工具的回复[^；]*今日输入/, '仅本月有的记录不编造今日分项');
+  assert.equal(findAll(svg, (n) => hasClass(n, 'tluo-mem-kind-track')).length, 1, '环形图保留底环');
+  const slices = findAll(svg, (n) => hasClass(n, 'tluo-mem-kind-slice'));
+  assert.equal(slices.length, 2, '仅为今日有正 tokens 的环节绘制扇区');
+  assert.equal(slices[0].props['data-kind'], 'scan');
+  assert.equal(slices[0].props.pathLength, '100');
+  assert.equal(slices[0].props.strokeDasharray, '75 25');
+  assert.equal(slices[0].props.strokeDashoffset, 0);
+  assert.equal(slices[0].props.transform, 'rotate(-90 60 60)');
+  assert.match(slices[0].props.className, /tluo-mem-kind-tone-0/);
+  assert.equal(slices[1].props['data-kind'], 'tool:memory_search');
+  assert.equal(slices[1].props.strokeDasharray, '25 75');
+  assert.equal(slices[1].props.strokeDashoffset, -75);
+  assert.match(slices[1].props.className, /tluo-mem-kind-tone-1/);
+  assert.equal(nodeText(findAll(panels[0], (n) => hasClass(n, 'tluo-mem-kind-center-value'))[0]), '4M tokens', '环心第一行是今日合计 token');
+  assert.equal(nodeText(findAll(panels[0], (n) => hasClass(n, 'tluo-mem-kind-center-label'))[0]), '6 次 · 悬停看明细', '环心第二行是今日调用次数与内联悬停提示');
+
+  // 浮层绝对定位、不占布局；样式表也不再有常驻标注网格。
+  assert.match(clientSource, /\.tluo-mem-kind-tooltip \{[^}]*position: absolute;[^}]*pointer-events: none;/);
+  assert.match(clientSource, /\.tluo-mem-kind-svg:focus-visible \{[^}]*outline: 2px solid/);
+  assert.match(clientSource, /@media \(prefers-reduced-motion: reduce\) \{ \.tluo-mem-kind-slice \{ transition: none; \} \.tluo-mem-kind-tooltip \{ animation: none; \} \}/);
+  assert.match(clientSource, /\.tluo-mem-kind-donut \{ position: relative; width: 336px; height: 336px;/, '环形图直径较初版 168px 翻倍');
+  assert.match(clientSource, /@media \(max-width: 760px\) \{[\s\S]*?\.tluo-mem-kind-donut \{ width: 312px; height: 312px; \}/, '窄屏环形图直径同步翻倍（156px → 312px）');
+  assert.match(clientSource, /\.tluo-mem-kind-center-value \{[^}]*font-size: 32px;[^}]*white-space: nowrap;/);
+  assert.match(clientSource, /\.tluo-mem-kind-center-label \{[^}]*font-size: 14px;[^}]*white-space: nowrap;/);
+  assert.doesNotMatch(clientSource, /\.tluo-mem-kind-hint\s*\{/, '图下不再另起第三行提示样式');
+  assert.doesNotMatch(clientSource, /\.tluo-mem-kind-annotations\s*\{/, '已移除右侧标注网格样式');
+
+  const livePanel = () => findAll(backend.harness.getTree(), (n) => hasClass(n, 'tluo-mem-kind-panel'))[0];
+  const liveSlices = () => findAll(livePanel(), (n) => hasClass(n, 'tluo-mem-kind-slice'));
+  const liveSvg = () => findAll(livePanel(), (n) => n.type === 'svg')[0];
+  const tooltipOf = (panel) => findAll(panel, (n) => n.props && n.props.role === 'tooltip');
+  const tipItems = (tip) => findAll(tip, (n) => hasClass(n, 'tluo-mem-kind-tip-item'));
+
+  // 鼠标悬停扇区：只弹出被指环节的说明，含今日份额、今日/本月总量与次数、今日分项。
+  liveSlices()[0].props.onMouseEnter();
+  await backend.harness.flush();
+  let tips = tooltipOf(livePanel());
+  assert.equal(tips.length, 1, '悬停第一个扇区后出现数据说明浮层');
+  assert.equal(tips[0].props.id, 'tluo-mem-kind-tooltip');
+  assert.match(tips[0].props.className, /tluo-mem-kind-tone-0/);
+  assert.equal(findAll(tips[0], (n) => hasClass(n, 'tluo-mem-kind-tip-title')).length, 0, '单环节悬停不显示汇总标题');
+  let items = tipItems(tips[0]);
+  assert.equal(items.length, 1, '悬停时仅说明当前扇区，不恢复常驻列表');
+  assert.equal(items[0].props['data-kind'], 'scan');
+  assert.equal(nodeText(items[0]), '存量审查75.0%今日 3M tokens / 2 次本月 12M tokens / 9 次今日输入 900k · 输出 600k · 缓存读 1.3M · 缓存写 200k');
+  assert.equal(findAll(items[0], (n) => hasClass(n, 'tluo-mem-kind-dot')).length, 1);
+
+  // 移到第二个扇区后说明切换，旧环节数据不再出现在浮层。
+  liveSlices()[1].props.onMouseEnter();
+  await backend.harness.flush();
+  tips = tooltipOf(livePanel());
+  assert.equal(tips.length, 1);
+  assert.match(tips[0].props.className, /tluo-mem-kind-tone-1/);
+  items = tipItems(tips[0]);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].props['data-kind'], 'tool:memory_search');
+  assert.equal(nodeText(items[0]), '工具 · memory_search25.0%今日 1M tokens / 4 次本月 5M tokens / 16 次今日输入 200k · 输出 150k · 缓存读 600k · 缓存写 50k');
+
+  // 鼠标离开扇区即收起，不留占位内容。
+  liveSlices()[1].props.onMouseLeave();
+  await backend.harness.flush();
+  assert.equal(tooltipOf(livePanel()).length, 0, '离开扇区后浮层消失');
+  assert.equal(liveSlices().length, 2);
+
+  // 键盘聚焦整图：浮层补全所有环节（包括无今日扇区的月度环节），可从属过滤。
+  liveSvg().props.onFocus();
+  await backend.harness.flush();
+  tips = tooltipOf(livePanel());
+  assert.equal(tips.length, 1, '聚焦图表出现完整数据说明');
+  assert.equal(nodeText(findAll(tips[0], (n) => hasClass(n, 'tluo-mem-kind-tip-title'))[0]), '今日合计 4M tokens · 6 次');
+  items = tipItems(tips[0]);
+  assert.deepEqual(items.map((n) => n.props['data-kind']), ['scan', 'tool:memory_search', 'answer', 'context:compact'], '覆盖今日与本月环节并集');
+  assert.deepEqual(items.map((n) => (n.props.className.match(/tluo-mem-kind-tone-\d+/) || [''])[0]), ['tluo-mem-kind-tone-0', 'tluo-mem-kind-tone-1', 'tluo-mem-kind-tone-2', 'tluo-mem-kind-tone-3']);
+  assert.equal(nodeText(items[0]), '存量审查75.0%今日 3M tokens / 2 次本月 12M tokens / 9 次今日输入 900k · 输出 600k · 缓存读 1.3M · 缓存写 200k');
+  assert.equal(nodeText(items[1]), '工具 · memory_search25.0%今日 1M tokens / 4 次本月 5M tokens / 16 次今日输入 200k · 输出 150k · 缓存读 600k · 缓存写 50k');
+  assert.equal(nodeText(items[2]), '未调用工具的回复0%今日 0 tokens / 0 次本月 4M tokens / 4 次', '仅本月有记录项显示为 0% 且不编造今日分项');
+  assert.doesNotMatch(nodeText(items[2]), /今日输入/);
+  assert.equal(findAll(items[2], (n) => hasClass(n, 'tluo-mem-kind-dot')).length, 1, '浮层用色点对应扇区色系');
+  assert.equal(nodeText(items[3]), 'context:compact0%今日 0 tokens / 0 次本月 300k tokens / 3 次');
+  assert.doesNotMatch(nodeText(items[3]), /今日输入/, '仅有本月分项不冒充今日数据');
+
+  // 失焦收起；再次操作仍可独立响应。
+  liveSvg().props.onBlur();
+  await backend.harness.flush();
+  assert.equal(tooltipOf(livePanel()).length, 0);
+  liveSvg().props.onFocus();
+  await backend.harness.flush();
+  liveSlices()[0].props.onMouseEnter();
+  await backend.harness.flush();
+  assert.equal(tipItems(tooltipOf(livePanel())[0]).length, 1, '聚焦期间鼠标悬停仍只显示当前环节');
+  liveSlices()[0].props.onMouseLeave();
+  await backend.harness.flush();
+  assert.equal(tipItems(tooltipOf(livePanel())[0]).length, 4, '鼠标移开后恢复聚焦全量说明');
+  liveSvg().props.onBlur();
+  await backend.harness.flush();
+
+  // 空日汇总：不画扇区、不显示误导游标或本月提示，静默安全渲染；聚焦仍能查到零值记录。
+  const emptyBackend = createBackendHarness();
+  emptyBackend.state.s2Usage = {
+    day: '2026-12-25', month: '2026-12', calls: 0, tokens: 0, byDuty: {},
+    byKind: { scan: { calls: 0, tokens: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 } },
+    monthByKind: {},
+  };
+  emptyBackend.harness.mountView('page');
+  await emptyBackend.harness.flush();
+  let emptyPanel = findAll(emptyBackend.harness.getTree(), (n) => hasClass(n, 'tluo-mem-kind-panel'))[0];
+  assert.ok(emptyPanel, '旧数据只有空日汇总时仍显示图表结构');
+  let emptySvg = findAll(emptyPanel, (n) => n.type === 'svg')[0];
+  assert.equal(findAll(emptySvg, (n) => hasClass(n, 'tluo-mem-kind-slice')).length, 0, '无有效今日用量时不画误导性扇区');
+  assert.match(emptySvg.props['aria-label'], /今日尚无已记账的 tokens/);
+  assert.doesNotMatch(emptySvg.props['aria-label'], /本月有记录/);
+  assert.equal(nodeText(findAll(emptyPanel, (n) => hasClass(n, 'tluo-mem-kind-center-value'))[0]), '0 tokens');
+  assert.equal(nodeText(findAll(emptyPanel, (n) => hasClass(n, 'tluo-mem-kind-center-label'))[0]), '0 次');
+  assert.equal(tooltipOf(emptyPanel).length, 0);
+  assert.equal(nodeText(emptyPanel), '0 tokens0 次', '没有任何记录时环心只留两行零值');
+  emptySvg.props.onFocus();
+  await emptyBackend.harness.flush();
+  emptyPanel = findAll(emptyBackend.harness.getTree(), (n) => hasClass(n, 'tluo-mem-kind-panel'))[0];
+  const emptyTip = tooltipOf(emptyPanel)[0];
+  assert.equal(nodeText(findAll(emptyTip, (n) => hasClass(n, 'tluo-mem-kind-tip-title'))[0]), '今日合计 0 tokens · 0 次');
+  assert.equal(nodeText(tipItems(emptyTip)[0]), '存量审查0%今日 0 tokens / 0 次本月 0 tokens / 0 次');
+  assert.doesNotMatch(nodeText(tipItems(emptyTip)[0]), /今日输入/);
+
+  // 只有本月记录的零今日：保持不画扇区，但给出可发现的聚焦提示和无障碍数据。
+  const monthOnly = createBackendHarness();
+  monthOnly.state.s2Usage = {
+    day: '2026-12-25', month: '2026-12', calls: 0, tokens: 0, byDuty: {},
+    byKind: {}, monthByKind: { scan: { calls: 2, tokens: 500000, inputTokens: 300000, outputTokens: 200000 } },
+  };
+  monthOnly.harness.mountView('page');
+  await monthOnly.harness.flush();
+  let monthPanel = findAll(monthOnly.harness.getTree(), (n) => hasClass(n, 'tluo-mem-kind-panel'))[0];
+  assert.equal(findAll(monthPanel, (n) => hasClass(n, 'tluo-mem-kind-slice')).length, 0);
+  assert.equal(nodeText(findAll(monthPanel, (n) => hasClass(n, 'tluo-mem-kind-center-value'))[0]), '0 tokens');
+  assert.equal(nodeText(findAll(monthPanel, (n) => hasClass(n, 'tluo-mem-kind-center-label'))[0]), '0 次 · 聚焦看本月', '仅本月有记录时在环心第二行内联提示聚焦');
+  const monthSvg = findAll(monthPanel, (n) => n.type === 'svg')[0];
+  assert.match(monthSvg.props['aria-label'], /今日尚无已记账的 tokens；本月有记录：存量审查：今日占比 0%，0 tokens \/ 0 次；本月 500k tokens \/ 2 次/);
+  monthSvg.props.onFocus();
+  await monthOnly.harness.flush();
+  monthPanel = findAll(monthOnly.harness.getTree(), (n) => hasClass(n, 'tluo-mem-kind-panel'))[0];
+  const monthTip = tooltipOf(monthPanel)[0];
+  assert.equal(tipItems(monthTip).length, 1);
+  assert.equal(nodeText(tipItems(monthTip)[0]), '存量审查0%今日 0 tokens / 0 次本月 500k tokens / 2 次');
+  assert.doesNotMatch(nodeText(tipItems(monthTip)[0]), /今日输入/, '月度分项不冒充今日数据');
+});
 if (failures.length > 0) {
   console.error('\n' + failures.length + ' UI test(s) failed; ' + passed + ' passed.');
   process.exit(1);
