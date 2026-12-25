@@ -53,6 +53,28 @@ function publicMemory(m) {
   }
 }
 
+/**
+ * 记忆查询表与详情弹窗使用的只读视图。
+ * 保留 publicMemory 的轻量契约，只补充展示所需的元数据；不暴露
+ * fingerprint、embedding 等内部存储字段。
+ */
+function catalogMemory(m) {
+  if (!m) return null
+  const p = m.provenance && typeof m.provenance === 'object' ? m.provenance : null
+  return {
+    ...publicMemory(m),
+    salienceNote: m.salienceNote || null,
+    questionedAt: m.questionedAt || null,
+    duplicateOf: m.duplicateOf || null,
+    archivedReason: m.archivedReason || null,
+    provenance: p
+      ? { sessionId: p.sessionId || '', seqStart: p.seqStart ?? null, seqEnd: p.seqEnd ?? null }
+      : null,
+    migratedFrom: m.migratedFrom || null,
+    migratedAt: m.migratedAt || null,
+  }
+}
+
 /** 把已合并/已失效/已归档的条目从可操作列表里分出去，面板仍能看到但不会误操作。 */
 function activeMemory(m) {
   return m && !m.mergedInto && !m.archivedAt && m.validity !== 'invalid' && m.validity !== 'stale'
@@ -391,6 +413,15 @@ export function createUiBridge({
       return [...items].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).map(publicMemory)
     },
 
+    // 全部记忆的只读查询视图（含人工、系统提炼及已归档/合并/失效等历史记录）。
+    // 面板在本地筛选，避免每输入一个字都走一次宿主桥；写入仍只走 manual.* 与已有专用审批接口。
+    async 'memory.list'() {
+      const items = typeof store?.allMemories === 'function' ? store.allMemories() : []
+      return [...items]
+        .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0) || String(a.id || '').localeCompare(String(b.id || '')))
+        .map(catalogMemory)
+    },
+
     async 'manual.save'(args = {}) {
       if (!manual) throw new Error('memoryManual service is unavailable')
       const saved = await manual.save({
@@ -535,7 +566,7 @@ export function createUiBridge({
     }
   }
 
-  return { handlers, dispatch, publicMemory, activeMemory, dashboard }
+  return { handlers, dispatch, publicMemory, catalogMemory, activeMemory, dashboard }
 }
 
 /** 与 free-search 相同的宿主准入检查；拿不到 connection 时返回 503（失败关闭）。 */
