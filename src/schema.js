@@ -166,6 +166,11 @@ export const findingSchema = z.object({
 export const runSchema = z.object({
   id: z.string(),
   trigger: z.enum(['idle', 'backlog', 'timer', 'manual']),
+  /**
+   * 该次运行所属的整理角色。旧版本的 run 没有写 role（部分旧记录只有
+   * trigger），所以必须可空并保留默认值；读取侧会按 trigger / ledger 回退。
+   */
+  role: z.string().nullable().default(null),
   scope: z.string(),
   status: z.enum(['running', 'completed', 'partial', 'failed', 'skipped']),
   detail: z.string().nullable(),
@@ -272,6 +277,11 @@ export const runSchema = z.object({
     .optional(),
   startedAt: z.number(),
   endedAt: z.number().nullable(),
+  /**
+   * 启动时回收上一进程遗留 running 记录的时刻。`endedAt` 仍保持为空：
+   * 进程退出发生在什么时候无人知晓，不能把恢复时刻伪装成真实结束时间。
+   */
+  orphanedAt: z.number().nullable().default(null),
 })
 
 const usageCounterSchema = z.object({

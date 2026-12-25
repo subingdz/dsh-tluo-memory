@@ -19,6 +19,7 @@ import { createPinnedApi } from '../src/pinned.js'
 import { createUiBridge } from '../src/ui-bridge.js'
 import { configSnapshot } from '../src/config-meta.js'
 import { localDayKey } from '../src/s2/budget.js'
+import { runSchema } from '../src/schema.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const CLIENT_SOURCE = readFileSync(join(HERE, '..', 'client.js'), 'utf8')
@@ -739,6 +740,102 @@ await ta('memory.list：全量只读视图按更新时间倒序，补齐详情�
   assert.deepEqual(archived.provenance, { sessionId: 's-old', seqStart: 1, seqEnd: 2 })
   const emptyBridge = createUiBridge({ store: {}, config: configSnapshot({}) })
   assert.deepEqual(await emptyBridge.handlers['memory.list'](), [], '缺少 allMemories 能力的宿主返回空列表而非抛错')
+})
+
+// ===========================================================================
+console.log('[audit-ui: durable run roles + last finished per role]')
+// ===========================================================================
+
+await ta('run durability：startRun 写入角色，旧记录按 ledger/trigger 归一，schema 保留角色与孤儿发现时间', async () => {
+  const store = v3store()
+  const explicit = await store.startRun({ id: 'r-idle', role: 'idle', trigger: 'manual', status: 'running', startedAt: 10 })
+  assert.equal(explicit.role, 'idle')
+  assert.equal(store.runs.get('r-idle').role, 'idle')
+  const inferred = await store.startRun({ id: 'r-backlog', trigger: 'backlog', status: 'running', startedAt: 11 })
+  assert.equal(inferred.role, 'backlog')
+  const ledger = await store.startRun({ id: 'r-ledger', trigger: 'timer', ledger: { role: ' backLog ' }, status: 'running', startedAt: 12 })
+  assert.equal(ledger.role, 'backlog', 'ledger 角色优先于 trigger')
+  const unknown = await store.startRun({ id: 'r-unknown', trigger: 'manual', status: 'running', startedAt: 13 })
+  assert.equal(unknown.role, null)
+  const schemaBase = { ...explicit, trigger: 'manual', scope: 'workspace', status: 'running', detail: null, findings: 0, changes: 0, endedAt: null }
+  const parsed = runSchema.parse(schemaBase)
+  assert.equal(parsed.role, 'idle')
+  assert.equal(parsed.orphanedAt, null)
+  const orphan = runSchema.parse({ ...schemaBase, status: 'skipped', endedAt: null, orphanedAt: 1234 })
+  assert.equal(orphan.endedAt, null)
+  assert.equal(orphan.orphanedAt, 1234)
+  const { role: _role, ...withoutRole } = schemaBase
+  const legacy = runSchema.parse({ ...withoutRole, id: 'old', status: 'completed' })
+  assert.equal(legacy.role, null)
+})
+
+await ta('dashboard：running 不冒充上次结果；重启留下的孤儿保留未知结束时间并显示发现时间', async () => {
+  const store = v3store()
+  await store.startRun({ id: 'old-ok', role: 'backlog', status: 'running', startedAt: 100 })
+  await store.finishRun('old-ok', { status: 'completed', detail: '上次成功', endedAt: 200 })
+  await store.startRun({ id: 'interrupted', trigger: 'timer', status: 'running', startedAt: 300 })
+  await store.runs.put('legacy-no-role', { id: 'legacy-no-role', trigger: 'idle', status: 'failed', detail: '旧失败', startedAt: 50, endedAt: 60 })
+  await store.runs.put('legacy-orphan', { id: 'legacy-orphan', role: 'timer', status: 'skipped', detail: 'orphaned: process ended before this run finished', startedAt: 10, endedAt: 4000 })
+  assert.equal(await store.reapOrphanRuns(5000), 1)
+  const reaped = store.runs.get('interrupted')
+  assert.equal(reaped.status, 'skipped')
+  assert.equal(reaped.role, 'timer')
+  assert.equal(reaped.endedAt, null)
+  assert.equal(reaped.orphanedAt, 5000)
+  const bridge = createUiBridge({
+    store, config: configSnapshot({}),
+    runner: { snapshot: () => ({ idle: { busy: true, queued: 1 }, backlog: { busy: false, queued: 0 }, timer: { busy: false, queued: 0 } }) },
+  })
+  const dash = await bridge.handlers.dashboard()
+  assert.equal(dash.s2.running, true)
+  assert.deepEqual(Object.keys(dash.s2.lastFinishedByRole).sort(), ['backlog', 'idle', 'timer'])
+  assert.equal(dash.s2.lastFinishedByRole.backlog.id, 'old-ok')
+  assert.equal(dash.s2.lastFinishedByRole.backlog.status, 'completed')
+  assert.equal(dash.s2.lastFinishedByRole.timer.id, 'interrupted')
+  assert.equal(dash.s2.lastFinishedByRole.timer.status, 'skipped')
+  assert.equal(dash.s2.lastFinishedByRole.timer.endedAt, null, '不能用发现/恢复时间伪造实际结束时间')
+  assert.equal(dash.s2.lastFinishedByRole.timer.orphanedAt, 5000)
+  assert.equal(dash.s2.lastFinishedByRole.idle.id, 'legacy-no-role', '旧记录也可由 trigger 归一')
+  assert.equal(dash.s2.lastFinishedByRole.idle.role, 'idle')
+  assert.equal(Object.hasOwn(store.runs.get('legacy-no-role'), 'role'), false, '读时兼容不改写旧记录')
+  const recent = await bridge.handlers['runs.list']({ limit: 20 })
+  assert.equal(recent.find((r) => r.id === 'interrupted').orphanedAt, 5000)
+  assert.equal(recent.find((r) => r.id === 'interrupted').endedAt, null)
+  // 旧版本的孤儿记录曾把恢复时刻写进 endedAt；读视图同样迁移为发现时间，
+  // 避免把升级前遗留的记录继续显示成“刚刚正常结束”。原记录保持不变。
+  const oldOrphan = recent.find((r) => r.id === 'legacy-orphan')
+  assert.equal(oldOrphan.endedAt, null)
+  assert.equal(oldOrphan.orphanedAt, 4000)
+  assert.equal(store.runs.get('legacy-orphan').endedAt, 4000, '只读归一不回写旧记录')
+})
+
+await ta('dashboard：每角色独立扫描全量 runs，running 不算上次结果，低频角色不被最近 20 条挤出', async () => {
+  const store = v3store()
+  const put = (id, rec) => store.runs.put(id, { id, ...rec })
+  await put('backlog-old', { role: 'backlog', status: 'failed', detail: '旧失败', startedAt: 100, endedAt: 200 })
+  await put('idle-partial', { ledger: { role: 'idle' }, trigger: 'other', status: 'partial', detail: '部分完成', startedAt: 150, endedAt: 250 })
+  await put('timer-old', { role: 'timer', status: 'completed', detail: '旧成功', startedAt: 300, endedAt: 400 })
+  for (let i = 0; i < 220; i++) {
+    await put('timer-later-' + i, { role: 'timer', status: 'completed', startedAt: 1000 + i, endedAt: 1000 + i })
+  }
+  await put('timer-newest-ok', { role: 'timer', status: 'completed', detail: '新成功', startedAt: 5000, endedAt: 5100 })
+  // 更新但尚未结束：它不该覆盖“上次已结束”的结果。
+  await put('idle-running', { role: 'idle', status: 'running', detail: '仍在运行', startedAt: 6000 })
+  await put('timer-running', { role: 'timer', status: 'running', detail: '仍在运行', startedAt: 7000 })
+  const bridge = createUiBridge({
+    store, config: configSnapshot({}),
+    runner: { snapshot: () => ({ idle: { busy: true, queued: 0 }, backlog: { busy: false, queued: 0 }, timer: { busy: true, queued: 0 } }) },
+  })
+  const dash = await bridge.handlers.dashboard()
+  assert.equal(dash.s2.running, true)
+  assert.equal(dash.s2.lastRun, null, '进程内 lastRun 仍为空，不代表没有持久化的上次结果')
+  assert.equal(dash.recentRuns.length, 20)
+  assert.ok(!dash.recentRuns.some((r) => r.id === 'backlog-old'), '最近列表确实截断')
+  assert.equal(dash.s2.lastFinishedByRole.backlog.id, 'backlog-old')
+  assert.equal(dash.s2.lastFinishedByRole.idle.id, 'idle-partial')
+  assert.equal(dash.s2.lastFinishedByRole.timer.id, 'timer-newest-ok')
+  assert.equal(dash.s2.lastFinishedByRole.timer.status, 'completed')
+  assert.equal(store.runs.get('timer-running').status, 'running', '展示查询无副作用')
 })
 
 // ===========================================================================

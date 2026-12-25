@@ -1211,8 +1211,13 @@ export class Store {
   }
 
   async startRun(rec) {
-    await withKey('run:' + rec.id, () => this.runs.put(rec.id, rec))
-    return rec
+    const row = { ...rec }
+    const roles = new Set(['idle', 'backlog', 'timer'])
+    const candidates = [row.role, row.ledger?.role, row.trigger]
+    const normalized = candidates.map((v) => (typeof v === 'string' ? v.trim().toLowerCase() : '')).find((v) => roles.has(v))
+    row.role = normalized || null
+    await withKey('run:' + rec.id, () => this.runs.put(rec.id, row))
+    return row
   }
 
   async finishRun(id, patch) {
@@ -1259,7 +1264,10 @@ export class Store {
           ...cur,
           status: 'skipped',
           detail: 'orphaned: process ended before this run finished',
-          endedAt: now,
+          // 恢复时刻不是实际结束时刻。保留 endedAt 的未知语义，另记发现时间；
+          // 否则面板会把刚启动误报成“刚刚结束了一次运行”。
+          endedAt: cur.endedAt ?? null,
+          orphanedAt: now,
         }))
       })
     }

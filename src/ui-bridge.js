@@ -132,24 +132,73 @@ export function createUiBridge({
     return { writable: true, reason: '', editor, entry }
   }
 
+  const RUN_ROLES = new Set(['idle', 'backlog', 'timer'])
+  const FINAL_RUN_STATUSES = new Set(['completed', 'partial', 'failed', 'skipped'])
+
+  /**
+   * 运行记录可能来自旧版本：有些只有 trigger（manual 无法据此区分角色），
+   * 有些只在 ledger 里保存了角色。读时归一，不改写旧记录本身。
+   */
+  function runRole(r) {
+    const explicit = typeof r?.role === 'string' ? r.role.trim().toLowerCase() : ''
+    if (RUN_ROLES.has(explicit)) return explicit
+    const ledgerRole = typeof r?.ledger?.role === 'string' ? r.ledger.role.trim().toLowerCase() : ''
+    if (RUN_ROLES.has(ledgerRole)) return ledgerRole
+    const trigger = typeof r?.trigger === 'string' ? r.trigger.trim().toLowerCase() : ''
+    return RUN_ROLES.has(trigger) ? trigger : null
+  }
+
+  function publicRun(r) {
+    // 旧版本把“重启后发现遗留 running”的恢复时刻写进了 endedAt。该时刻
+    // 不是实际结束时刻；读视图把它迁到 orphanedAt，旧存储本身不改写。
+    const legacyOrphan = r.status === 'skipped'
+      && !(Number(r.orphanedAt) > 0)
+      && typeof r.detail === 'string'
+      && r.detail.startsWith('orphaned:');
+    return {
+      id: r.id,
+      role: runRole(r),
+      status: r.status,
+      detail: text(r.detail, 300),
+      changes: r.changes || 0,
+      findings: r.findings || 0,
+      startedAt: r.startedAt || 0,
+      endedAt: legacyOrphan ? null : (r.endedAt || null),
+      orphanedAt: r.orphanedAt || (legacyOrphan ? r.endedAt || null : null),
+      scan: r.scan ? { scanned: r.scan.scanned || 0, error: text(r.scan.error, 200) || null } : null,
+      usage: r.usage || null,
+    }
+  }
+
   function recentRuns(limit = 20) {
     const table = store?.runs
     if (!table || typeof table.entries !== 'function') return []
     return [...table.entries()]
-      .map(([, r]) => ({
-        id: r.id,
-        role: r.role,
-        status: r.status,
-        detail: text(r.detail, 300),
-        changes: r.changes || 0,
-        findings: r.findings || 0,
-        startedAt: r.startedAt || 0,
-        endedAt: r.endedAt || null,
-        scan: r.scan ? { scanned: r.scan.scanned || 0, error: text(r.scan.error, 200) || null } : null,
-        usage: r.usage || null,
-      }))
+      .map(([, r]) => publicRun(r))
       .sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0))
       .slice(0, Math.max(1, Math.min(100, limit)))
+  }
+
+  /**
+   * 总览顶部不能依赖进程内槽位或 recentRuns 的前 N 条：前者重启即丢，
+   * 后者是跨角色截断，低频角色会被挤出。这里直接遍历持久化 runs，
+   * 每个角色独立取最近一条**已结束**记录；running 不算“上次运行”。
+   */
+  function lastFinishedByRole() {
+    const out = { idle: null, backlog: null, timer: null }
+    const table = store?.runs
+    if (!table || typeof table.entries !== 'function') return out
+    for (const [, r] of table.entries()) {
+      if (!r || !FINAL_RUN_STATUSES.has(r.status)) continue
+      const role = runRole(r)
+      if (!role || !Object.hasOwn(out, role)) continue
+      const view = publicRun(r)
+      const cur = out[role]
+      if (!cur || view.startedAt > cur.startedAt || (view.startedAt === cur.startedAt && (view.endedAt || 0) > (cur.endedAt || 0))) {
+        out[role] = view
+      }
+    }
+    return out
   }
 
   function feedbackSummary() {
@@ -268,6 +317,7 @@ export function createUiBridge({
     }
     const lastRun = runner?.lastRun || null
     const runState = runningInfo()
+    const finishedByRole = lastFinishedByRole()
     const s2State = store.getS2State()
     const usage = usageSummary(s2State, config)
     const configTarget = resolveConfigTarget()
@@ -297,6 +347,8 @@ export function createUiBridge({
         // running 是布尔值：空闲时调度器快照仍是对象（每个槽位 busy:false），不能当“运行中”用。
         running: runState.running,
         snapshot: runState.snapshot,
+        // 与上方当前进程快照分开：这些是持久化的“上次已结束运行”结果。
+        lastFinishedByRole: finishedByRole,
         lastRun: lastRun
           ? {
               runId: lastRun.runId,

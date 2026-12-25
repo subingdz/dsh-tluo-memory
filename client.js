@@ -183,6 +183,8 @@ window.__ModuleLoader__.load({
       { id: 'backlog', label: '工作区整理' },
       { id: 'timer', label: '全库整理' },
     ];
+    const RUN_RESULT_LABEL = { completed: '成功', partial: '部分完成', failed: '失败', skipped: '已跳过' };
+    const FINISHED_RUN_STATUSES = new Set(['completed', 'partial', 'failed', 'skipped']);
 
     function clientDayKey(d) {
       const p = (n) => String(n).padStart(2, '0');
@@ -200,26 +202,43 @@ window.__ModuleLoader__.load({
       return out;
     }
 
+    function lastFinishedRoleRun(s2, id, recentRuns) {
+      const byRole = s2 && s2.lastFinishedByRole;
+      if (byRole && typeof byRole === 'object' && Object.prototype.hasOwnProperty.call(byRole, id)) {
+        return byRole[id] || null;
+      }
+      // 兼容尚未提供 lastFinishedByRole 的旧桥。fallback 列表可能被截断，
+      // 因此只用于过渡，不能作为当前后端的权威来源。
+      let best = null;
+      for (const run of Array.isArray(recentRuns) ? recentRuns : []) {
+        if (!run || run.role !== id || !FINISHED_RUN_STATUSES.has(run.status)) continue;
+        const startedAt = Number(run.startedAt) || 0;
+        const cur = best ? Number(best.startedAt) || 0 : -1;
+        if (!best || startedAt > cur || (startedAt === cur && (Number(run.endedAt) || 0) > (Number(best.endedAt) || 0))) best = run;
+      }
+      return best;
+    }
+
+    function runOutcome(run) {
+      if (!run) return null;
+      const orphaned = run.status === 'skipped' && Number(run.orphanedAt) > 0;
+      const label = orphaned ? '已中断' : (RUN_RESULT_LABEL[run.status] || run.status || '结果未知');
+      const tone = run.status === 'completed' ? 'completed' : run.status === 'partial' ? 'partial' : run.status === 'failed' ? 'failed' : 'skipped';
+      return { label, tone, orphaned: orphaned || null };
+    }
+
     function roleStatus(s2, id, recentRuns) {
       const snapshot = s2 && s2.snapshot;
       const slot = snapshot && typeof snapshot === 'object' && snapshot[id] && typeof snapshot[id] === 'object' ? snapshot[id] : null;
-      let last = slot ? Number(slot.lastRun && (slot.lastRun.endedAt || slot.lastRun.startedAt)) || 0 : 0;
-      // 进程内的槽位快照只记本次启动后的运行；重启后从持久化的最近运行补齐上次时间。
-      if (Array.isArray(recentRuns)) {
-        for (const run of recentRuns) {
-          if (!run || run.role !== id) continue;
-          const at = Number(run.endedAt || run.startedAt) || 0;
-          if (at > last) last = at;
-        }
-      }
-      if (!slot) return { text: '未知', tone: 'unknown', last, error: '', known: false };
+      const last = lastFinishedRoleRun(s2, id, recentRuns);
+      const lastResult = runOutcome(last);
+      if (!slot) return { text: '未知', tone: 'unknown', last, lastResult, known: false };
       const busy = slot.busy === true;
       const queued = Math.max(0, Number(slot.queued) || 0);
-      const error = typeof slot.lastError === 'string' ? slot.lastError : '';
-      if (busy) return { text: queued > 0 ? '运行中 · 排队 ' + queued : '运行中', tone: 'busy', last, error, known: true };
-      if (queued > 0) return { text: '排队 ' + queued + ' 项', tone: 'queued', last, error, known: true };
-      if (error) return { text: '上次异常', tone: 'bad', last, error, known: true };
-      return { text: '空闲', tone: 'idle', last, error, known: true };
+      // 这里只表达当前进程此刻在做什么；上次成功/失败/中断单独从持久化 run 读取。
+      if (busy) return { text: queued > 0 ? '运行中 · 排队 ' + queued : '运行中', tone: 'busy', last, lastResult, known: true };
+      if (queued > 0) return { text: '排队 ' + queued + ' 项', tone: 'queued', last, lastResult, known: true };
+      return { text: '空闲', tone: 'idle', last, lastResult, known: true };
     }
 
     /** 总览顶部常驻的一行：三项自动整理的活跃/排队状态与各自上次运行时间。 */
@@ -228,13 +247,26 @@ window.__ModuleLoader__.load({
         h('span', { className: 'tluo-mem-status-strip-title' }, '自动整理'),
         STATUS_ROLES.map((role) => {
           const info = roleStatus(s2, role.id, recentRuns);
-          const title = role.label + '：' + info.text + (!info.known ? '（当前进程未提供该任务状态）' : '') + (info.last ? '；上次运行 ' + fmtDate(info.last) : '；尚无运行记录') + (info.error ? '；' + info.error : '');
+          const last = info.last;
+          const lastTitle = last
+            ? '上次运行' + (info.lastResult ? info.lastResult.label : '结果未知') + '；开始 ' + fmtDate(last.startedAt)
+              + (info.lastResult && info.lastResult.orphaned
+                ? '；进程重启时发现该次运行尚未收尾，实际结束时间未知（发现于 ' + fmtDate(last.orphanedAt) + '）'
+                : last.endedAt
+                  ? '；结束 ' + fmtDate(last.endedAt) + '；用时 ' + fmtDuration(last.endedAt - last.startedAt)
+                  : '')
+              + (last.detail ? '；' + last.detail : '')
+            : '尚无已结束的运行记录';
+          const title = role.label + '：当前' + info.text + (!info.known ? '（当前进程未提供该任务状态）' : '') + '；' + lastTitle;
           return h('span', { className: 'tluo-mem-status-role', key: role.id, title },
             h('span', { className: 'tluo-mem-status-role-name' }, role.label),
             h('span', { className: 'tluo-mem-status-state tluo-mem-status-' + info.tone },
               h('span', { className: 'tluo-mem-status-dot', 'aria-hidden': 'true' }),
               info.text),
-            h('span', { className: 'tluo-mem-status-last' }, '上次运行 ' + (info.last ? fmtAgo(info.last) : '从未')));
+            h('span', { className: 'tluo-mem-status-last' + (info.lastResult ? ' tluo-mem-status-outcome-' + info.lastResult.tone : '') },
+              info.lastResult && last
+                ? '上次运行 ' + info.lastResult.label + ' · ' + fmtAgo(last.startedAt)
+                : '尚无已结束运行'));
         }));
     }
 
@@ -1999,9 +2031,12 @@ window.__ModuleLoader__.load({
 .tluo-mem-status-bad { color: var(--tm-bad); background: color-mix(in srgb, var(--tm-bad) 9%, transparent); }
 .tluo-mem-status-idle { color: var(--tm-fg2); }
 .tluo-mem-status-idle .tluo-mem-status-dot { background: #94a3b8; }
-.tluo-mem-status-unknown .tluo-mem-status-dot { background: var(--tm-fg3); }
-.tluo-mem-status-last { color: var(--tm-fg3); font-size: 11.5px; }
-@keyframes tluo-mem-status-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+    .tluo-mem-status-unknown .tluo-mem-status-dot { background: var(--tm-fg3); }
+    .tluo-mem-status-last { color: var(--tm-fg3); font-size: 11.5px; }
+    .tluo-mem-status-outcome-completed { color: #047857; }
+    .tluo-mem-status-outcome-failed, .tluo-mem-status-outcome-partial { color: var(--tm-bad); }
+    .tluo-mem-status-outcome-skipped { color: #b45309; }
+    @keyframes tluo-mem-status-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
 @media (prefers-reduced-motion: reduce) { .tluo-mem-status-busy .tluo-mem-status-dot { animation: none; } }
 .tluo-mem-memory-bubbles { display: flex; flex-direction: column; gap: 9px; padding: 12px 14px 14px; border: 1px solid var(--tm-border); border-radius: 20px; background: var(--tm-layer2); }
 .tluo-mem-memory-bubbles-title { font-size: 13px; font-weight: 650; color: var(--tm-fg2); }

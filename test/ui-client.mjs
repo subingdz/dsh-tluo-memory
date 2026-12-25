@@ -534,6 +534,7 @@ function makeDashboard(configOverrides, counts = {}) {
       enabled: cfg.s2Enabled, autoTriggers: cfg.s2AutoTriggers,
       state: { lastFullScanAt: NOW - 10000, lastBacklogScanAt: null, lastIdleScanAt: null, lastCollectError: null },
       running: counts.running ?? null, snapshot: counts.snapshot ?? null, lastRun: null,
+      ...(counts.lastFinishedByRole !== undefined ? { lastFinishedByRole: counts.lastFinishedByRole } : {}),
       ...(counts.usage !== undefined ? { usage: counts.usage } : {}),
     },
     config: cfg,
@@ -546,6 +547,17 @@ function makeDashboard(configOverrides, counts = {}) {
     maintenanceAvailable: true,
     errors: counts.errors || [],
   };
+}
+
+function terminalByRole(runs) {
+  const result = { idle: null, backlog: null, timer: null };
+  for (const run of runs || []) {
+    if (!['completed', 'partial', 'failed', 'skipped'].includes(run.status)) continue;
+    const role = run.role || run.trigger;
+    if (!result[role]) result[role] = run;
+    else if (run.startedAt > result[role].startedAt || (run.startedAt === result[role].startedAt && (run.endedAt || 0) > (result[role].endedAt || 0))) result[role] = run;
+  }
+  return result;
 }
 
 function createBackendHarness() {
@@ -600,9 +612,11 @@ function createBackendHarness() {
   function buildDashboard() {
     const proposals = { pending: 0, approved: 0, rejected: 0 };
     for (const p of state.proposals) proposals[p.status] += 1;
+    const finishedByRole = state.lastFinishedByRole !== undefined ? state.lastFinishedByRole : terminalByRole(state.runs);
     return makeDashboard(state.config, {
       proposals, ownerTotal: state.manualItems.length, pinsTotal: state.pins.length,
       preview: state.preview, logCount: state.logCount, runs: state.runs,
+      lastFinishedByRole: finishedByRole,
       configEditable: state.configEditable, configEditReason: state.configEditReason,
       running: state.s2Running, snapshot: state.s2Snapshot,
       ...(state.s2Usage !== undefined ? { usage: state.s2Usage } : {}),
@@ -1547,8 +1561,13 @@ await ta('总览：三角色状态常驻顶部、记忆气泡分组、每日用�
   const now = Date.now();
   backend.state.s2Snapshot = {
     idle: { busy: true, queued: 2, runs: 1, taskCount: 0, lastRun: { startedAt: now - 90000, endedAt: now - 60000 }, lastError: null },
-    backlog: { busy: false, queued: 0, runs: 1, taskCount: 0, lastRun: { startedAt: now - 120000, endedAt: now - 110000 }, lastError: '模型请求超时' },
+    backlog: { busy: false, queued: 0, runs: 1, taskCount: 0, lastRun: null, lastError: '模型请求超时' },
     timer: { busy: false, queued: 0, runs: 1, taskCount: 0, lastRun: null, lastError: null },
+  };
+  backend.state.lastFinishedByRole = {
+    idle: { id: 'run-idle-1', role: 'idle', status: 'completed', startedAt: now - 90000, endedAt: now - 60000, detail: '完成' },
+    backlog: { id: 'run-backlog-1', role: 'backlog', status: 'failed', startedAt: now - 120000, endedAt: now - 110000, detail: '模型请求超时' },
+    timer: { id: 'run-timer-1', role: 'timer', status: 'partial', startedAt: now - 180000, endedAt: now - 150000, detail: '部分完成' },
   };
   backend.state.s2Usage = {
     day: '2026-12-25', month: '2026-12', calls: 4, tokens: 12000000,
@@ -1578,17 +1597,18 @@ await ta('总览：三角色状态常驻顶部、记忆气泡分组、每日用�
   assert.equal(strips.length, 1);
   const roles = findAll(strips[0], (n) => hasClass(n, 'tluo-mem-status-role'));
   assert.equal(roles.length, 3, 'idle, backlog and timer resident roles are all visible');
-  assert.match(nodeText(roles[0]), /会话整理.*运行中 · 排队 2.*上次运行/);
+  assert.match(nodeText(roles[0]), /会话整理.*运行中 · 排队 2.*上次运行 成功/);
   assert.doesNotMatch(nodeText(roles[0]), /从未/);
-  assert.match(nodeText(roles[1]), /工作区整理.*上次异常.*上次运行/);
-  assert.match(nodeText(roles[2]), /全库整理.*空闲.*上次运行/);
-  assert.doesNotMatch(nodeText(roles[2]), /从未/, 'persisted recentRuns fill last-run time when this process has no slot.lastRun yet');
-  assert.match(roles[2].props.title, /上次运行 \d{4}\/\d{2}\/\d{2}/);
+  assert.match(nodeText(roles[1]), /工作区整理.*空闲.*上次运行 失败/);
+  assert.match(nodeText(roles[2]), /全库整理.*空闲.*上次运行 部分完成/);
+  assert.doesNotMatch(nodeText(roles[2]), /从未/);
+  assert.match(roles[2].props.title, /上次运行部分完成；开始 \d{4}\/\d{2}\/\d{2}/);
+  assert.match(roles[2].props.title, /结束 \d{4}\/\d{2}\/\d{2}/);
   assert.match(roles[1].props.title, /模型请求超时/);
   assert.match(roles[0].props.title, /上次运行/);
   assert.equal(findAll(strips[0], (n) => hasClass(n, 'tluo-mem-status-busy')).length, 1);
-  assert.equal(findAll(strips[0], (n) => hasClass(n, 'tluo-mem-status-bad')).length, 1);
-  assert.equal(findAll(strips[0], (n) => hasClass(n, 'tluo-mem-status-idle')).length, 1);
+  assert.equal(findAll(strips[0], (n) => hasClass(n, 'tluo-mem-status-outcome-failed')).length, 1);
+  assert.equal(findAll(strips[0], (n) => hasClass(n, 'tluo-mem-status-idle')).length, 2);
 
   const bubbles = findAll(tree, (n) => hasClass(n, 'tluo-mem-memory-bubbles'));
   assert.equal(bubbles.length, 1, 'the memory summary metrics are wrapped together in a bubble group');
@@ -2190,6 +2210,77 @@ await ta('返回顶部：所有页签共用滚动入口，下滚显示、回顶�
   assert.equal(secondScroll.target, nextPageNode);
   assert.equal(secondScroll.top, 0);
   assert.equal(findTopButton(), undefined);
+});
+
+await ta('总览状态语义：当前进程状态与上次持久结果分离；上次失败不因正在运行回落为“上次异常”，中断不伪造结束时间', async () => {
+  const now = Date.now();
+  // 1) 新桥：本轮正在跑，持久结果仍是上一次失败；快照里的旧 lastRun / lastError 不参与上次结果。
+  const backend = createBackendHarness();
+  backend.state.s2Snapshot = {
+    idle: { busy: true, queued: 1, runs: 9, taskCount: 0, lastRun: { startedAt: now - 500, endedAt: now - 100 }, lastError: '陈旧错误' },
+    backlog: { busy: false, queued: 0, runs: 4, taskCount: 0, lastRun: null, lastError: '旧错误不应继续显示为上次异常' },
+    // timer 槽位缺失：当前未知，但仍可展示持久化的上次中断记录。
+  };
+  backend.state.runs = [
+    { id: 'idle-failed', role: 'idle', status: 'failed', detail: '模型请求超时', startedAt: now - 200000, endedAt: now - 170000 },
+    { id: 'idle-running-now', role: 'idle', status: 'running', detail: '正在处理', startedAt: now - 1000, endedAt: null },
+    { id: 'backlog-ok', role: 'backlog', status: 'completed', detail: '关闭 2 条候选', startedAt: now - 250000, endedAt: now - 220000 },
+    { id: 'timer-orphan', role: 'timer', status: 'skipped', detail: 'orphaned: process ended before this run finished', startedAt: now - 300000, endedAt: null, orphanedAt: now - 10000 },
+  ];
+  backend.harness.mountView('page');
+  await backend.harness.flush();
+  let strips = findAll(backend.harness.getTree(), (n) => hasClass(n, 'tluo-mem-status-strip'));
+  let roles = findAll(strips[0], (n) => hasClass(n, 'tluo-mem-status-role'));
+  assert.match(nodeText(roles[0]), /会话整理运行中 · 排队 1上次运行 失败/);
+  assert.match(roles[0].props.title, /模型请求超时/);
+  assert.doesNotMatch(roles[0].props.title, /陈旧错误/);
+  assert.match(nodeText(roles[1]), /工作区整理空闲上次运行 成功/);
+  assert.doesNotMatch(nodeText(roles[1]), /异常/);
+  assert.match(nodeText(roles[2]), /全库整理未知上次运行 已中断/);
+  assert.match(roles[2].props.title, /当前进程未提供该任务状态/);
+  assert.match(roles[2].props.title, /实际结束时间未知.*发现于/);
+  assert.doesNotMatch(roles[2].props.title, /用时/);
+  assert.equal(findAll(strips[0], (n) => hasClass(n, 'tluo-mem-status-outcome-skipped')).length, 1);
+  assert.equal(findAll(strips[0], (n) => hasClass(n, 'tluo-mem-status-outcome-failed')).length, 1);
+  assert.equal(findAll(strips[0], (n) => hasClass(n, 'tluo-mem-status-outcome-completed')).length, 1);
+
+  // 2) 对不提供 lastFinishedByRole 的旧桥降级：忽略更新的 running，只挑已结束的最近一次。
+  const oldBridge = createBackendHarness();
+  oldBridge.state.s2Snapshot = {
+    idle: { busy: false, queued: 0, runs: 0, taskCount: 0, lastRun: null, lastError: null },
+    backlog: { busy: false, queued: 0, runs: 0, taskCount: 0, lastRun: null, lastError: null },
+    timer: { busy: false, queued: 0, runs: 0, taskCount: 0, lastRun: null, lastError: null },
+  };
+  oldBridge.state.runs = [
+    { id: 'older', role: 'idle', status: 'partial', startedAt: now - 50000, endedAt: now - 40000, detail: '部分完成' },
+    { id: 'newer-running', role: 'idle', status: 'running', startedAt: now - 1000, endedAt: null },
+  ];
+  const oldDashboard = oldBridge.handlers.dashboard;
+  oldBridge.handlers.dashboard = async () => {
+    const dash = await oldDashboard();
+    delete dash.s2.lastFinishedByRole;
+    return dash;
+  };
+  oldBridge.harness.mountView('page');
+  await oldBridge.harness.flush();
+  strips = findAll(oldBridge.harness.getTree(), (n) => hasClass(n, 'tluo-mem-status-strip'));
+  roles = findAll(strips[0], (n) => hasClass(n, 'tluo-mem-status-role'));
+  assert.match(nodeText(roles[0]), /会话整理空闲上次运行 部分完成/);
+  assert.match(nodeText(roles[2]), /全库整理空闲尚无已结束运行/);
+
+  // 3) 新桥明确返回 null 时以它为权威，不拿可能截断的 recentRuns 反驳（例如最近 20 条被挤出）。
+  const authoritative = createBackendHarness();
+  authoritative.state.s2Snapshot = {
+    idle: { busy: false, queued: 0, runs: 0, taskCount: 0, lastRun: null, lastError: null },
+    backlog: { busy: false, queued: 0, runs: 0, taskCount: 0, lastRun: null, lastError: null },
+    timer: { busy: false, queued: 0, runs: 0, taskCount: 0, lastRun: null, lastError: null },
+  };
+  authoritative.state.runs = [{ id: 'some-idle', role: 'idle', status: 'completed', startedAt: now - 30000, endedAt: now - 20000 }];
+  authoritative.state.lastFinishedByRole = { idle: null, backlog: null, timer: null };
+  authoritative.harness.mountView('page');
+  await authoritative.harness.flush();
+  const authoritativeRoles = findAll(authoritative.harness.getTree(), (n) => hasClass(n, 'tluo-mem-status-role'));
+  assert.match(nodeText(authoritativeRoles[0]), /会话整理空闲尚无已结束运行/, '字段存在时以全量查询结果为准，不做有损的旧桥回退');
 });
 
 if (failures.length > 0) {
