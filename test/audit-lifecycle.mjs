@@ -13,9 +13,10 @@ import { collectWorkspaces, normalizePath, readOpenWorkspaces, querySessionRows 
 import { completeJson } from '../src/llm.js'
 import { runOnce, makeScheduler } from '../src/s2/scheduler.js'
 import { createManualMemoryApi } from '../src/manual.js'
-import { localDayKey, initUsage, dynamicRequestBudget, normalizeUsage, sampleAgentUsage, beginTask, meterUsage, usageSummary } from '../src/s2/budget.js'
+import { localDayKey, initUsage, dynamicRequestBudget, normalizeUsage, sampleAgentUsage, beginTask, meterUsage, usageSummary, planModelUsage, recordModelUsage, forecastEquivalent } from '../src/s2/budget.js'
 import { createMaintenanceApi } from '../src/maintenance.js'
 import { s2StateSchema } from '../src/schema.js'
+import { GUARD_WEIGHTS, equivalentTokens, plannedEquivalent } from '../src/usage-guard.js'
 
 let passed = 0
 const failures = []
@@ -1753,3 +1754,101 @@ await t('usage history: duties are recorded by role, persist across day/month ro
   assert.equal(archived.byDuty.idle.tokens, 300)
   assert.equal(archived.byKind['s1.audit'].tokens, 600)
 })
+
+await t('usage guard: equivalent tokens weight cache reads, cache writes, uncached input and output; legacy forecasts fall back to raw tokens', async () => {
+  assert.deepEqual(GUARD_WEIGHTS, { uncachedInput: 1, cacheRead: 0.25, cacheWrite: 1.25, output: 5 })
+  assert.equal(equivalentTokens({ inputTokens: 100, cacheReadTokens: 1000, cacheWriteTokens: 100, outputTokens: 100 }), 975)
+  assert.equal(equivalentTokens({ totalTokens: 777 }), 777, 'without a breakdown no cache discount may be assumed')
+  assert.equal(equivalentTokens({ inputTokens: 100, cacheReadTokens: 200, cacheWriteTokens: 50, outputTokens: 20, totalTokens: 500 }), 443, 'unclassified total above the reported parts is charged as uncached input')
+  assert.equal(plannedEquivalent({ tokens: 123 }), 123, 'an old forecast has no units')
+  assert.equal(plannedEquivalent({ tokens: 123, units: 456 }), 456)
+  assert.equal(forecastEquivalent({ promptChars: 1200, maxOutput: 1000, calls: 1 }), 6000)
+  assert.equal(forecastEquivalent({ promptChars: 1200, maxOutput: 1000, calls: 5 }), 30000)
+})
+
+await t('usage guard: repeated cached reads stay below the threshold while the raw and weighted ledgers both persist', async () => {
+  const { store } = makeStore()
+  const config = schedConfig()
+  const ctx = {}
+  initUsage(ctx, { store, config })
+  const now = Date.now()
+  const meter = beginTask(ctx, { role: 'idle' })
+  const planned = await planModelUsage(ctx, meter, {
+    role: 'idle', kind: 'tool:memory_search', promptChars: 1200, maxOutput: 1000, calls: 5, now,
+  })
+  assert.deepEqual({ tokens: planned.tokens, units: planned.units, calls: planned.calls }, { tokens: 10000, units: 30000, calls: 5 })
+  const cached = { inputTokens: 100, cacheReadTokens: 900, cacheWriteTokens: 100, outputTokens: 1000 }
+  const eachEquivalent = 100 + 900 * GUARD_WEIGHTS.cacheRead + 100 * GUARD_WEIGHTS.cacheWrite + 1000 * GUARD_WEIGHTS.output
+  for (let i = 0; i < 5; i++) {
+    await recordModelUsage(ctx, meter, { role: 'idle', kind: 'tool:memory_search', usage: cached, now })
+  }
+  const state = store.getS2State()
+  const summary = usageSummary(state, config, now)
+  assert.equal(summary.tokens, 10500, 'the raw token ledger is unchanged')
+  assert.equal(summary.equivalent.day, eachEquivalent * 5)
+  assert.equal(summary.planned.day.units, 30000)
+  assert.equal(summary.ratio.day, 0.91)
+  assert.equal(summary.guard, null)
+  assert.equal(meter.exceeded, null)
+  const parsed = s2StateSchema.parse(state)
+  assert.equal(parsed.usage.forecast.day.units, 30000)
+  assert.equal(parsed.usage.total.cacheReadTokens, 4500)
+  assert.equal(parsed.usage.total.outputTokens, 5000)
+})
+
+await t('usage guard: output-heavy turns trip the persisted weighted guard, and owner acknowledgement raises both raw and weighted baselines', async () => {
+  const { store } = makeStore()
+  const config = schedConfig()
+  const ctx = {}
+  initUsage(ctx, { store, config })
+  const now = Date.now()
+  const meter = beginTask(ctx, { role: 'idle' })
+  await planModelUsage(ctx, meter, {
+    role: 'idle', kind: 'tool:memory_get', promptChars: 1200, maxOutput: 1000, calls: 5, now,
+  })
+  for (let i = 0; i < 5; i++) {
+    await recordModelUsage(ctx, meter, {
+      role: 'idle', kind: 'tool:memory_get',
+      usage: { inputTokens: 1000, outputTokens: 6000 }, now,
+    })
+  }
+  const state = store.getS2State()
+  const guard = state.usageGuard
+  assert.equal(guard.paused, true)
+  assert.equal(guard.code, 'usage-deviation')
+  assert.equal(guard.scope, 'day')
+  assert.equal(guard.actualTokens, 35000)
+  assert.equal(guard.plannedTokens, 10000)
+  assert.equal(guard.actualUnits, 155000)
+  assert.equal(guard.plannedUnits, 30000)
+  assert.equal(guard.ratio, 5.17)
+  assert.match(guard.reason, /折算用量 155000/)
+  assert.match(guard.reason, /原始 35000 tokens/)
+  assert.match(guard.reason, /不等同服务商实际账单/)
+  assert.ok(guard.actualTokens < Math.max(guard.plannedTokens * 3, guard.plannedTokens + 100000), 'the raw token counts alone would have stayed below the old trigger')
+  assert.match(String(meter.exceeded), /usage guard paused/)
+  const parsed = s2StateSchema.parse(state)
+  assert.equal(parsed.usage.forecast.day.units, 30000)
+  assert.equal(parsed.usage.byDuty.idle.outputTokens, 30000)
+  assert.equal(parsed.usageGuard.actualUnits, 155000)
+  assert.equal(parsed.usageGuard.plannedUnits, 30000)
+  const resumed = await store.ackUsageGuard(now + 1000)
+  assert.equal(resumed.paused, false)
+  const accepted = store.getS2State().usage.forecast
+  assert.equal(accepted.day.tokens, 35000)
+  assert.equal(accepted.day.units, 155000)
+  assert.equal(accepted.month.tokens, 35000)
+  assert.equal(accepted.month.units, 155000)
+  const afterAck = usageSummary(store.getS2State(), config, now + 1000)
+  assert.equal(afterAck.planned.day.units, 155000)
+  assert.equal(afterAck.ratio.day, 1)
+  const nextMeter = beginTask(ctx, { role: 'idle' })
+  await recordModelUsage(ctx, nextMeter, {
+    role: 'idle', kind: 'tool:memory_get', usage: { inputTokens: 1000, outputTokens: 100 }, now: now + 2000,
+  })
+  assert.equal(store.getS2State().usageGuard.paused, false, 'ordinary usage after acknowledgement does not immediately pause again')
+  assert.equal(nextMeter.exceeded, null)
+})
+
+console.log('\n' + passed + ' assertions passed' + (failures.length ? ', ' + failures.length + ' FAILED' : ''))
+if (failures.length) process.exitCode = 1

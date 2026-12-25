@@ -4,6 +4,7 @@ import { LIMITS } from './schema.js'
 import { FEEDBACK_LOCK_KEY, creditOfScore, penaltyOfScore, round4 } from './reinforce.js'
 import { emptyForgetCounts, forgetTokens, redactText } from './forget.js'
 import { dutyBucketsFor, emptyDutyBuckets, usageDuty } from './usage-duty.js'
+import { equivalentTokens, plannedEquivalent } from './usage-guard.js'
 
 /**
  * Acquire several withKey lock chains at once, in a fixed (sorted) order, and run
@@ -114,11 +115,13 @@ function storedCounter(v) {
 }
 
 function storedPlan(v) {
-  const c = { calls: 0, tokens: 0 }
+  const c = { calls: 0, tokens: 0, units: 0 }
   for (const key of Object.keys(c)) {
     const n = Number(v?.[key])
     c[key] = Number.isFinite(n) && n > 0 ? Math.floor(n) : 0
   }
+  // 旧账没有折算预期：当时存的就是原始 tokens 预期，不能当零预算。
+  if (!c.units) c.units = c.tokens
   return c
 }
 
@@ -1359,10 +1362,12 @@ export class Store {
    * 每次模型请求发出前登记事前预期。日/月各自累计；轮转日/月时旧周期不计入
    * 新周期，预期也从新周期重新累计，避免昨天的高估豁免今天。
    */
-  async planUsage({ day, month, role = 'unknown', kind = 'unknown', tokens = 0, calls = 1, now = Date.now() } = {}) {
+  async planUsage({ day, month, role = 'unknown', kind = 'unknown', tokens = 0, units, calls = 1, now = Date.now() } = {}) {
     const ymd = day || localDateKey(now)
     const ym = month || ymd.slice(0, 7)
     const t = Math.max(0, Math.floor(Number(tokens) || 0))
+    const rawUnits = Number(units)
+    const u = Number.isFinite(rawUnits) && rawUnits > 0 ? Math.floor(rawUnits) : t
     const c = Math.max(0, Math.floor(Number(calls) || 0))
     await withKey('s2state', async () => {
       const cur = this.s2state.get('global')
@@ -1376,8 +1381,10 @@ export class Store {
       }
       const ledger = usageLedgerFor(base.usage, ymd, ym)
       ledger.forecast.day.tokens += t
+      ledger.forecast.day.units += u
       ledger.forecast.day.calls += c
       ledger.forecast.month.tokens += t
+      ledger.forecast.month.units += u
       ledger.forecast.month.calls += c
       const next = { ...base, usage: ledger, updatedAt: now }
       if (cur) await this.s2state.update('global', () => next)
@@ -1432,10 +1439,12 @@ export class Store {
         const ledger = usageLedgerFor(usage, usage.day, usage.month)
         if (usage.day === guard.day) {
           ledger.forecast.day.tokens = Math.max(ledger.forecast.day.tokens, ledger.total.tokens)
+          ledger.forecast.day.units = Math.max(plannedEquivalent(ledger.forecast.day), equivalentTokens(ledger.total))
           ledger.forecast.day.calls = Math.max(ledger.forecast.day.calls, ledger.total.calls)
         }
         if (usage.month === guard.month) {
           ledger.forecast.month.tokens = Math.max(ledger.forecast.month.tokens, ledger.monthTotal.tokens)
+          ledger.forecast.month.units = Math.max(plannedEquivalent(ledger.forecast.month), equivalentTokens(ledger.monthTotal))
           ledger.forecast.month.calls = Math.max(ledger.forecast.month.calls, ledger.monthTotal.calls)
         }
         usage = ledger

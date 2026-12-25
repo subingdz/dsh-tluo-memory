@@ -333,8 +333,8 @@ export const s2StateSchema = z.object({
         cacheWriteTokens: z.number().default(0),
       }).default({}),
       forecast: z.object({
-        day: z.object({ calls: z.number().default(0), tokens: z.number().default(0) }).default({}),
-        month: z.object({ calls: z.number().default(0), tokens: z.number().default(0) }).default({}),
+        day: z.object({ calls: z.number().default(0), tokens: z.number().default(0), units: z.number().default(0) }).default({}),
+        month: z.object({ calls: z.number().default(0), tokens: z.number().default(0), units: z.number().default(0) }).default({}),
       }).default({}),
       byRole: z.record(z.object({
         calls: z.number().default(0),
@@ -386,6 +386,8 @@ export const s2StateSchema = z.object({
       month: z.string().nullable().default(null),
       actualTokens: z.number().default(0),
       plannedTokens: z.number().default(0),
+      actualUnits: z.number().default(0),
+      plannedUnits: z.number().default(0),
       ratio: z.number().default(0),
       role: z.string().nullable().default(null),
       kind: z.string().nullable().default(null),

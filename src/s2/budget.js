@@ -3,8 +3,10 @@
  *
  * 单次请求能装多少材料由当前路由模型的窗口按比例动态推导；不设固定的单任务
  * token / 调用次数 / 每日额度上限。每次模型调用前先按提示规模登记“事前预期”，
- * 调用后用真实用量累计；当天或当月的实际花费达到预期的数倍时暂停记忆模型调用，
- * 在面板里持续告警，等 owner 确认后才恢复。自动触发的失败退避与熔断是内部策略，
+ * 调用后用真实用量累计；实际与预期都按缓存读、缓存写、未缓存输入和输出折算成
+ * 等效输入 token，当天或当月累计明显偏离预期时暂停记忆模型调用。折算权重是识别
+ * 异常用的保守估计，不等同服务商账单；在面板持续告警，等 owner 确认后才恢复。
+ * 自动触发的失败退避与熔断是内部策略，
  * 不对 owner 暴露额外配置项。
  *
  * 用量口径与 DSH assistant/message.usage 一致：totalTokens 若由上游给出就直接用，
@@ -12,6 +14,7 @@
  */
 
 import { dutyBucketsFor, emptyDutyBuckets } from '../usage-duty.js'
+import { GUARD_WEIGHTS, equivalentTokens, plannedEquivalent } from '../usage-guard.js'
 
 const CONTEXT = new WeakMap()
 const DEFAULT_WINDOW = 32768
@@ -66,7 +69,7 @@ export function emptyCounter() {
 }
 
 function emptyPlan() {
-  return { calls: 0, tokens: 0 }
+  return { calls: 0, tokens: 0, units: 0 }
 }
 
 function counterOf(v) {
@@ -76,7 +79,7 @@ function counterOf(v) {
 }
 
 function planOf(v) {
-  return { calls: num(v?.calls), tokens: num(v?.tokens) }
+  return { calls: num(v?.calls), tokens: num(v?.tokens), units: plannedEquivalent(v) }
 }
 
 function counterMapOf(v) {
@@ -113,7 +116,12 @@ export function usageSummary(state = {}, _config = {}, now = Date.now()) {
   const planDay = sameDay ? planOf(u.forecast?.day) : emptyPlan()
   const planMonth = sameMonth ? planOf(u.forecast?.month) : emptyPlan()
   const guard = state?.usageGuard || null
-  const ratio = (actual, plan) => (plan.tokens > 0 ? Math.round((actual.tokens / plan.tokens) * 100) / 100 : 0)
+  const dayEquivalent = equivalentTokens(actualDay)
+  const monthEquivalent = equivalentTokens(actualMonth)
+  const ratio = (actualUnits, plan) => {
+    const plannedUnits = plannedEquivalent(plan)
+    return plannedUnits > 0 ? Math.round((actualUnits / plannedUnits) * 100) / 100 : 0
+  }
   // 每日用量只在跨日时归档；今天是活账。旧版账本没有历史或 byDuty 时也能读：
   // 从旧 byRole/byKind 还原职责，过去的天若从未归档则不补造。
   const history = {}
@@ -144,7 +152,8 @@ export function usageSummary(state = {}, _config = {}, now = Date.now()) {
     byDuty: sameDay ? dutyBucketsFor(u) : emptyDutyBuckets(),
     history,
     planned: { day: planDay, month: planMonth },
-    ratio: { day: ratio(actualDay, planDay), month: ratio(actualMonth, planMonth) },
+    equivalent: { day: dayEquivalent, month: monthEquivalent },
+    ratio: { day: ratio(dayEquivalent, planDay), month: ratio(monthEquivalent, planMonth) },
     guard,
     paused: !!guard?.paused,
   }
@@ -192,6 +201,7 @@ export function beginTask(ctx, { role, controller = null } = {}) {
     cacheWriteTokens: 0,
     byKind: {},
     plannedTokens: 0,
+    plannedUnits: 0,
     plannedCalls: 0,
     exceeded: null,
     abortedReason: null,
@@ -230,6 +240,14 @@ export function forecastTokens({ promptChars = 0, maxOutput = 0, calls = 1 } = {
   return Math.max(1, Math.ceil((input + output) * c))
 }
 
+/** 与账本同一折算口径的事前预期：新请求的输入按未缓存计，输出按输出权重计。 */
+export function forecastEquivalent({ promptChars = 0, maxOutput = 0, calls = 1 } = {}) {
+  const c = Math.max(1, Math.round(Number(calls) || 1))
+  const input = Math.ceil(Math.max(0, Number(promptChars) || 0) / 1.2)
+  const output = Math.max(0, Number(maxOutput) || 0)
+  return Math.max(1, equivalentTokens({ inputTokens: input * c, outputTokens: output * c }))
+}
+
 /** 每次真正发请求前登记预期，供天/月累计与真实花费对照。 */
 export async function planModelUsage(ctx, meter, {
   role = 'unknown',
@@ -241,8 +259,10 @@ export async function planModelUsage(ctx, meter, {
 } = {}) {
   const nCalls = Math.max(1, Math.round(Number(calls) || 1))
   const tokens = forecastTokens({ promptChars, maxOutput, calls: nCalls })
+  const units = forecastEquivalent({ promptChars, maxOutput, calls: nCalls })
   if (meter) {
     meter.plannedTokens += tokens
+    meter.plannedUnits = (meter.plannedUnits || 0) + units
     meter.plannedCalls += nCalls
   }
   const h = handlerOf(ctx)
@@ -255,6 +275,7 @@ export async function planModelUsage(ctx, meter, {
         role: role || 'unknown',
         kind: kind || 'unknown',
         tokens,
+        units,
         calls: nCalls,
         now,
       })
@@ -262,12 +283,12 @@ export async function planModelUsage(ctx, meter, {
       /* forecast accounting must not prevent the request */
     }
   }
-  return { tokens, calls: nCalls, ledger }
+  return { tokens, units, calls: nCalls, ledger }
 }
 
-function anomalyReason(scope, actual, planned) {
-  const ratio = planned > 0 ? Math.round((actual / planned) * 100) / 100 : 0
-  return `${scope === 'month' ? '本月' : '今日'}记忆模型花费明显高于事前预期：实际 ${actual} tokens，预期约 ${planned} tokens（${ratio} 倍）`
+function anomalyReason(scope, actualUnits, plannedUnits, actual) {
+  const ratio = plannedUnits > 0 ? Math.round((actualUnits / plannedUnits) * 100) / 100 : 0
+  return `${scope === 'month' ? '本月' : '今日'}记忆模型折算花费明显高于事前预期：折算用量 ${actualUnits}（原始 ${actual.tokens} tokens，其中输出 ${actual.outputTokens}、缓存读 ${actual.cacheReadTokens}、缓存写 ${actual.cacheWriteTokens}），预期约 ${plannedUnits} 折算 token（${ratio} 倍）。按未缓存输入×${GUARD_WEIGHTS.uncachedInput}、缓存读×${GUARD_WEIGHTS.cacheRead}、缓存写×${GUARD_WEIGHTS.cacheWrite}、输出×${GUARD_WEIGHTS.output} 估算，不等同服务商实际账单。`
 }
 
 async function pauseForAnomaly(h, alert, now) {
@@ -286,7 +307,7 @@ async function pauseForAnomaly(h, alert, now) {
 }
 
 /**
- * 记一次真实用量并对照天/月事前预期。若大幅偏离或护栏已暂停，打开当前任务的
+ * 记一次真实用量，并按同一折算口径对照天/月事前预期。若大幅偏离或护栏已暂停，打开当前任务的
  * circuit，让调度器停止继续追加模型调用；hook 等一次性调用下次会在 completeJson 入口被拦下。
  */
 export async function recordModelUsage(ctx, meter, { role = 'unknown', kind = 'unknown', usage, now = Date.now() } = {}) {
@@ -333,23 +354,32 @@ export async function recordModelUsage(ctx, meter, { role = 'unknown', kind = 'u
     return ledger
   }
   const checks = [
-    { scope: 'day', actual: summary.tokens, planned: summary.planned.day.tokens },
-    { scope: 'month', actual: summary.monthTotal.tokens, planned: summary.planned.month.tokens },
+    {
+      scope: 'day', actualUnits: summary.equivalent.day, planned: summary.planned.day,
+      actual: { tokens: summary.tokens, outputTokens: summary.outputTokens, cacheReadTokens: summary.cacheReadTokens, cacheWriteTokens: summary.cacheWriteTokens },
+    },
+    {
+      scope: 'month', actualUnits: summary.equivalent.month, planned: summary.planned.month,
+      actual: { tokens: summary.monthTotal.tokens, outputTokens: summary.monthTotal.outputTokens, cacheReadTokens: summary.monthTotal.cacheReadTokens, cacheWriteTokens: summary.monthTotal.cacheWriteTokens },
+    },
   ]
   for (const check of checks) {
-    const threshold = Math.max(check.planned * ALERT_RATIO, check.planned + ALERT_MIN_EXCESS)
-    if (!(check.planned > 0 && check.actual > threshold)) continue
+    const plannedUnits = plannedEquivalent(check.planned)
+    const threshold = Math.max(plannedUnits * ALERT_RATIO, plannedUnits + ALERT_MIN_EXCESS)
+    if (!(plannedUnits > 0 && check.actualUnits > threshold)) continue
     const alert = {
       paused: true,
       code: 'usage-deviation',
       scope: check.scope,
-      reason: anomalyReason(check.scope, check.actual, check.planned),
+      reason: anomalyReason(check.scope, check.actualUnits, plannedUnits, check.actual),
       at: now,
       day: summary.day,
       month: summary.month,
-      actualTokens: check.actual,
-      plannedTokens: check.planned,
-      ratio: Math.round((check.actual / check.planned) * 100) / 100,
+      actualTokens: check.actual.tokens,
+      plannedTokens: check.planned.tokens,
+      actualUnits: check.actualUnits,
+      plannedUnits,
+      ratio: Math.round((check.actualUnits / plannedUnits) * 100) / 100,
       role,
       kind,
       acknowledgedAt: null,
