@@ -344,6 +344,14 @@ window.__ModuleLoader__.load({
       return { label, tone, orphaned: orphaned || null };
     }
 
+    // 仅当一次任务确实是多批中的一批才展示“第 N/M 批”；单批与旧记录不占位置。
+    function runBatch(batch) {
+      if (!batch || typeof batch !== 'object') return null;
+      const index = batch.index, total = batch.total;
+      if (!Number.isInteger(index) || !Number.isInteger(total) || index < 1 || total < 2 || index > total) return null;
+      return { index, total, label: '第 ' + index + '/' + total + ' 批' };
+    }
+
     function roleStatus(s2, id, recentRuns) {
       const snapshot = s2 && s2.snapshot;
       const slot = snapshot && typeof snapshot === 'object' && snapshot[id] && typeof snapshot[id] === 'object' ? snapshot[id] : null;
@@ -353,9 +361,9 @@ window.__ModuleLoader__.load({
       const busy = slot.busy === true;
       const queued = Math.max(0, Number(slot.queued) || 0);
       // 这里只表达当前进程此刻在做什么；上次成功/失败/中断单独从持久化 run 读取。
-      if (busy) return { text: queued > 0 ? '运行中 · 排队 ' + queued : '运行中', tone: 'busy', last, lastResult, known: true };
-      if (queued > 0) return { text: '排队 ' + queued + ' 项', tone: 'queued', last, lastResult, known: true };
-      return { text: '空闲', tone: 'idle', last, lastResult, known: true };
+      if (busy) return { text: queued > 0 ? '运行中 · 排队 ' + queued : '运行中', tone: 'busy', batch: runBatch(slot.batch), last, lastResult, known: true };
+      if (queued > 0) return { text: '排队 ' + queued + ' 项', tone: 'queued', batch: null, last, lastResult, known: true };
+      return { text: '空闲', tone: 'idle', batch: null, last, lastResult, known: true };
     }
 
     /** 总览顶部常驻的一行：三项自动整理的活跃/排队状态与各自上次运行时间。 */
@@ -365,8 +373,10 @@ window.__ModuleLoader__.load({
         STATUS_ROLES.map((role) => {
           const info = roleStatus(s2, role.id, recentRuns);
           const last = info.last;
+          const lastBatch = last ? runBatch(last.batch) : null;
           const lastTitle = last
             ? '上次运行' + (info.lastResult ? info.lastResult.label : '结果未知') + '；开始 ' + fmtDate(last.startedAt)
+              + (lastBatch ? '；' + lastBatch.label : '')
               + (info.lastResult && info.lastResult.orphaned
                 ? '；进程重启时发现该次运行尚未收尾，实际结束时间未知（发现于 ' + fmtDate(last.orphanedAt) + '）'
                 : last.endedAt
@@ -374,15 +384,19 @@ window.__ModuleLoader__.load({
                   : '')
               + (last.detail ? '；' + last.detail : '')
             : '尚无已结束的运行记录';
-          const title = role.label + '：当前' + info.text + (!info.known ? '（当前进程未提供该任务状态）' : '') + '；' + lastTitle;
+          const currentBatch = info.batch ? '；' + info.batch.label : '';
+          const title = role.label + '：当前' + info.text + currentBatch + (!info.known ? '（当前进程未提供该任务状态）' : '') + '；' + lastTitle;
           return h('span', { className: 'tluo-mem-status-role', key: role.id, title },
             h('span', { className: 'tluo-mem-status-role-name' }, role.label),
             h('span', { className: 'tluo-mem-status-state tluo-mem-status-' + info.tone },
               h('span', { className: 'tluo-mem-status-dot', 'aria-hidden': 'true' }),
               info.text),
+            info.batch
+              ? h('span', { className: 'tluo-mem-status-batch', title: '本轮分批运行 · ' + info.batch.label }, info.batch.label)
+              : null,
             h('span', { className: 'tluo-mem-status-last' + (info.lastResult ? ' tluo-mem-status-outcome-' + info.lastResult.tone : '') },
               info.lastResult && last
-                ? '上次运行 ' + info.lastResult.label + ' · ' + fmtAgo(last.startedAt)
+                ? '上次运行 ' + info.lastResult.label + (lastBatch ? ' · ' + lastBatch.label : '') + ' · ' + fmtAgo(last.startedAt)
                 : '尚无已结束运行'));
         }));
     }
@@ -2330,6 +2344,7 @@ window.__ModuleLoader__.load({
 .tluo-mem-status-role { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 5px 6px; min-width: 0; }
 .tluo-mem-status-role-name { color: var(--tm-fg2); font-weight: 600; }
 .tluo-mem-status-state { display: inline-flex; align-items: center; gap: 5px; padding: 1px 8px; border-radius: 999px; background: var(--tm-layer2); color: var(--tm-fg2); font-size: 11.5px; font-weight: 600; line-height: 1.55; }
+.tluo-mem-status-batch { display: inline-flex; align-items: center; padding: 1px 7px; border: 1px solid #bae6fd; border-radius: 999px; background: #e0f2fe; color: #075985; font-size: 11px; font-weight: 650; font-variant-numeric: tabular-nums; line-height: 1.55; white-space: nowrap; }
 .tluo-mem-status-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: 0 0 auto; }
 .tluo-mem-status-busy { color: #047857; background: color-mix(in srgb, #10b981 13%, transparent); }
 .tluo-mem-status-busy .tluo-mem-status-dot { animation: tluo-mem-status-pulse 1.5s ease-in-out infinite; }

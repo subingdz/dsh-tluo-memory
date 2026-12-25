@@ -736,6 +736,24 @@ await ta('runs 表的 scan 诊断能落盘读回，且老记录仍合法', async
   assert.equal(back.scan.route, 'p/m')
   assert.equal(back.status, 'completed')
   assert.deepEqual(back.side, { keywords: 12, archived: 6 }, '程序侧计数必须结构化落库')
+  assert.equal(back.batch, null, '没有批次元数据的运行不伪造批次')
+
+  await store.startRun({
+    id: 'run-batch',
+    role: 'timer',
+    trigger: 'timer',
+    scope: 'timer',
+    status: 'running',
+    batch: { index: 2, total: 5 },
+    detail: null,
+    findings: 0,
+    changes: 0,
+    startedAt: 10,
+    endedAt: null,
+  })
+  await store.finishRun('run-batch', { status: 'completed', endedAt: 20 })
+  const batchRun = runSchema.parse(runs.get('run-batch'))
+  assert.deepEqual(batchRun.batch, { index: 2, total: 5 }, '外层分页批次随 run 持久化，不依赖进程内存')
 
   // 老记录：没有 scan 字段。
   const old = runSchema.parse({
@@ -751,6 +769,9 @@ await ta('runs 表的 scan 诊断能落盘读回，且老记录仍合法', async
   })
   assert.equal(old.scan, null, '老记录的 scan 必须是 null 而不是抛错')
   assert.equal(old.side, null, '老记录没有 side，必须是 null')
+  assert.equal(old.batch, null, '老记录的 batch 必须是 null 而不是抛错')
+  assert.equal(runSchema.safeParse({ ...old, batch: { index: 6, total: 5 } }).success, false, '越界批次不合法')
+  assert.equal(runSchema.safeParse({ ...old, batch: { index: 0, total: 5 } }).success, false, '零批次不合法')
 })
 
 console.log('[material]')

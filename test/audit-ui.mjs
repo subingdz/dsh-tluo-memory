@@ -839,6 +839,42 @@ await ta('dashboard：每角色独立扫描全量 runs，running 不算上次结
   assert.equal(store.runs.get('timer-running').status, 'running', '展示查询无副作用')
 })
 
+await ta('运行批次：startRun/finishRun 持久化批次，读视图只放行合法多批，过期、越界与单批不显示', async () => {
+  const store = v3store()
+  const started = await store.startRun({
+    id: 'timer-b1', role: 'timer', trigger: 'timer', scope: 'timer', status: 'running',
+    detail: null, findings: 0, changes: 0, startedAt: 100, endedAt: null, batch: { index: 1, total: 3 },
+  })
+  assert.deepEqual(started.batch, { index: 1, total: 3 })
+  await store.finishRun('timer-b1', { status: 'completed', detail: '第 1 页完成', endedAt: 150 })
+  assert.deepEqual(store.runs.get('timer-b1').batch, { index: 1, total: 3 }, 'finishPatch 不覆盖启动时的批次快照')
+  assert.deepEqual(runSchema.parse(store.runs.get('timer-b1')).batch, { index: 1, total: 3 })
+  await store.runs.put('timer-bad', { id: 'timer-bad', role: 'timer', status: 'completed', detail: '越界旧记录', startedAt: 200, endedAt: 250, batch: { index: 4, total: 3 } })
+  const bridge = createUiBridge({
+    store, config: configSnapshot({}),
+    runner: { snapshot: () => ({ idle: { busy: false, queued: 0 }, backlog: { busy: false, queued: 0 }, timer: { busy: true, queued: 0, batch: { index: 2, total: 4 } } }) },
+  })
+  let dash = await bridge.handlers.dashboard()
+  assert.deepEqual(dash.s2.snapshot.timer.batch, { index: 2, total: 4 }, 'runner 快照中的当前批次交给客户端显示')
+  assert.equal(dash.s2.lastFinishedByRole.timer.id, 'timer-bad')
+  assert.equal(dash.s2.lastFinishedByRole.timer.batch, null, '上次结果中的越界批次被清为 null')
+  assert.deepEqual(dash.recentRuns.find((r) => r.id === 'timer-b1').batch, { index: 1, total: 3 }, '快照列表保留合法批次')
+  assert.equal(dash.recentRuns.find((r) => r.id === 'timer-bad').batch, null)
+  const listed = await bridge.handlers['runs.list']({ limit: 20 })
+  assert.deepEqual(listed.find((r) => r.id === 'timer-b1').batch, { index: 1, total: 3 })
+  assert.equal(listed.find((r) => r.id === 'timer-bad').batch, null, 'runs.list 同样按白名单清洗批次')
+  assert.deepEqual(store.runs.get('timer-bad').batch, { index: 4, total: 3 }, '只清洗读视图，不改写已存记录')
+
+  await store.startRun({ id: 'timer-b2', role: 'timer', status: 'completed', startedAt: 300, endedAt: 350, batch: { index: 3, total: 3 } })
+  dash = await bridge.handlers.dashboard()
+  assert.deepEqual(dash.s2.lastFinishedByRole.timer.batch, { index: 3, total: 3 })
+  await store.startRun({ id: 'timer-single', role: 'timer', status: 'completed', startedAt: 400, endedAt: 450, batch: { index: 1, total: 1 } })
+  dash = await bridge.handlers.dashboard()
+  assert.equal(dash.s2.lastFinishedByRole.timer.id, 'timer-single')
+  assert.equal(dash.s2.lastFinishedByRole.timer.batch, null, '单批没有可展示的多批进度')
+  assert.equal((await bridge.handlers['runs.list']({ limit: 20 })).find((r) => r.id === 'timer-single').batch, null)
+})
+
 await ta('owner 记忆审批：可认可/标记不可信/修正正文并更新置信度，版本冲突与物理删除均受保护', async () => {
   const store = v3store()
   const config = configSnapshot({})

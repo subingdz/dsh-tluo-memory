@@ -1165,7 +1165,7 @@ await t('P2#14 pickSessions/collectWorkspaces: genuine empty successful list has
   assert.deepEqual(ws, [])
   assert.equal(sink.lastCollectError, null, 'empty successful list is not "session list unavailable"')
   const rEmpty = await pickSessions({ ctx: emptySessionsCtx, config: {}, cwd: 'D:\\p' })
-  assert.deepEqual(rEmpty, { list: [], done: true, nextCursor: null, error: null })
+  assert.deepEqual(rEmpty, { list: [], done: true, nextCursor: null, batch: null, error: null })
 
   const failSink = { lastCollectError: null }
   const failCtx = { sessions: { list: () => { throw new Error('LIST_DOWN') } } }
@@ -1212,6 +1212,9 @@ await t('review#1 ensure() failure uses fresh run state: not completed, timer cu
   try {
     const r1 = await scheduler.tickTimer()
     assert.equal(r1.status, 'completed', JSON.stringify({ detail: r1.detail, warnings: fx.warnings }))
+    assert.deepEqual(r1.batch, { index: 1, total: 2 }, 'first automatic timer page is batch 1 of 2')
+    const run1 = [...store.runs.entries()].map(([, run]) => run).find((run) => run.id === r1.runId)
+    assert.deepEqual(run1.batch, { index: 1, total: 2 }, 'batch metadata is persisted on startRun')
     const after1 = store.getS2State()
     assert.ok(after1.lastScanCursor, 'first page persisted a cursor to s1')
     assert.equal(after1.lastScanCursor.includes('s1'), true, after1.lastScanCursor)
@@ -1222,10 +1225,13 @@ await t('review#1 ensure() failure uses fresh run state: not completed, timer cu
     const r2 = await scheduler.tickTimer()
     assert.notEqual(r2.status, 'completed', 'ensure failure must never inherit previous completed report')
     assert.equal(r2.status, 'failed')
+    assert.deepEqual(r2.batch, { index: 2, total: 2 }, 'the failed retry still carries the batch it attempted')
     assert.ok(String(r2.detail).includes('ensure boom'), r2.detail)
     const after2 = store.getS2State()
     assert.equal(after2.lastScanCursor, after1.lastScanCursor, 'failed ensure must not advance timer cursor')
     assert.equal(after2.lastFullScanAt, 0, 'failed ensure must not mark whole-circle completion')
+    const failedRun = [...store.runs.entries()].map(([, run]) => run).find((run) => run.id === r2.runId)
+    assert.deepEqual(failedRun.batch, { index: 2, total: 2 }, 'failed attempt keeps its batch snapshot separate from the last successful batch')
   } finally {
     await scheduler.disposeAll()
   }
@@ -1848,6 +1854,64 @@ await t('usage guard: output-heavy turns trip the persisted weighted guard, and 
   })
   assert.equal(store.getS2State().usageGuard.paused, false, 'ordinary usage after acknowledgement does not immediately pause again')
   assert.equal(nextMeter.exceeded, null)
+})
+
+await t('timer batches: automatic full-library pagination exposes and persists page index/total across all pages', async () => {
+  const { store } = makeStore()
+  const ids = ['s1', 's2', 's3', 's4', 's5']
+  const liveSessions = Object.fromEntries(ids.map((id) => [id, {
+    header: { id, cwd: 'D:\\open', origin: 'user' },
+    snapshotEvents: () => liveSessionEvents('hello'),
+  }]))
+  const fx = makeSchedulerFixture({ sessionIds: ids, liveSessions })
+  const config = schedConfig({
+    auditEnabled: false,
+    's2MaxSessionsPerRun': 2,
+    's2FullScanIntervalMs': 600000,
+  })
+  store.setS2State({ lastFullScanAt: 0, lastScanCursor: null, lastCollectError: null })
+  let scheduler
+  let duringStart = null
+  const originalStartRun = store.startRun.bind(store)
+  store.startRun = async (record) => {
+    const started = await originalStartRun(record)
+    const snap = scheduler.snapshot().timer
+    duringStart = { busy: snap.busy, batch: snap.batch, persisted: started.batch }
+    return started
+  }
+  scheduler = makeScheduler({ ctx: fx.ctx, store, config, defineTool: (spec) => spec })
+  try {
+    const r1 = await scheduler.tickTimer()
+    assert.equal(r1.status, 'completed', JSON.stringify({ detail: r1.detail, warnings: fx.warnings }))
+    assert.deepEqual(r1.batch, { index: 1, total: 3 })
+    assert.deepEqual(duringStart, { busy: true, batch: { index: 1, total: 3 }, persisted: { index: 1, total: 3 } }, 'snapshot exposes the active batch and the run row persists it')
+    assert.deepEqual(scheduler.slots.get('timer').lastRun.batch, { index: 1, total: 3 })
+    assert.equal(scheduler.snapshot().timer.batch, null, 'finished slot no longer advertises an active batch')
+    assert.equal(store.getS2State().lastFullScanAt, 0, 'first page does not complete the whole circle')
+    assert.ok(store.getS2State().lastScanCursor)
+
+    const r2 = await scheduler.tickTimer()
+    assert.equal(r2.status, 'completed', JSON.stringify({ detail: r2.detail, warnings: fx.warnings }))
+    assert.deepEqual(r2.batch, { index: 2, total: 3 })
+    assert.equal(store.getS2State().lastFullScanAt, 0, 'second page still does not complete the whole circle')
+    assert.notEqual(store.getS2State().lastScanCursor, null)
+
+    const r3 = await scheduler.tickTimer()
+    assert.equal(r3.status, 'completed', JSON.stringify({ detail: r3.detail, warnings: fx.warnings }))
+    assert.deepEqual(r3.batch, { index: 3, total: 3 })
+    assert.ok(store.getS2State().lastFullScanAt > 0, 'last page completes the full scan')
+    assert.equal(store.getS2State().lastScanCursor, null)
+
+    const runs = [...store.runs.entries()].map(([, run]) => run)
+    assert.equal(runs.length, 3)
+    assert.deepEqual(runs.sort((a, b) => a.startedAt - b.startedAt).map((run) => run.batch), [
+      { index: 1, total: 3 },
+      { index: 2, total: 3 },
+      { index: 3, total: 3 },
+    ], 'every page keeps the snapshot it actually ran with')
+  } finally {
+    await scheduler.disposeAll()
+  }
 })
 
 console.log('\n' + passed + ' assertions passed' + (failures.length ? ', ' + failures.length + ' FAILED' : ''))

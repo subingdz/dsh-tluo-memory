@@ -214,9 +214,11 @@ export async function archiveTaskSession(ctx, sessionId) {
 /**
  * 挑一批会话。游标是 `cwd|sessionId`（上次处理到的那条），下一次从它后面接。
  * `limit<=0` 表示不限（经济模式读候选料时用，材料很小，一次看完）。
- * 返回 `{ list, done, nextCursor, error }`：
+ * 返回 `{ list, done, nextCursor, batch, error }`：
  *  - `error === null` 且 `list=[]` 是**成功的空清单**（合法空库，done=true、nextCursor=null）；
  *  - 只有会话清单查询不可用/失败时 `error` 才非空（此时 list=[]，done/nextCursor 无意义）。
+ *  - `batch` 是本次分页在**当前**会话清单里的序号/总批数；会话增删或每批条数
+ *    改变后，后续批次的总数可能随之变化。空清单单批不分页，batch=null。
  */
 export async function pickSessions({ ctx, config, cursor, cwd, limit }) {
   const sink = { lastCollectError: null }
@@ -239,7 +241,9 @@ export async function pickSessions({ ctx, config, cursor, cwd, limit }) {
   const slice = flat.slice(start, start + n)
   const done = start + n >= flat.length
   const nextCursor = done ? null : (slice[slice.length - 1]?.cwd || '') + '|' + (slice[slice.length - 1]?.sessionId || '')
-  return { list: slice, done, nextCursor, error: sink.lastCollectError }
+  const total = slice.length ? Math.ceil(flat.length / n) : 0
+  const batch = total ? { index: Math.min(total, Math.floor(start / n) + 1), total } : null
+  return { list: slice, done, nextCursor, batch, error: sink.lastCollectError }
 }
 
 export { scanOneSession, loadScan, loadMerge, loadTidy }

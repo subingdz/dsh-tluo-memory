@@ -49,6 +49,14 @@ function warn(ctx, tag, err) {
   }
 }
 
+/** run 只接收正整数轴、且序号不超过总数的批次快照；其余一律视作未分批。 */
+function validRunBatch(batch) {
+  if (!batch || typeof batch !== 'object') return null
+  const { index, total } = batch
+  if (!Number.isInteger(index) || !Number.isInteger(total) || index < 1 || total < 1 || index > total) return null
+  return { index, total }
+}
+
 /**
  * 角色任务的有效候选清单。
  *
@@ -91,6 +99,7 @@ class RoleSlot {
     this.taskCount = 0
     this.runs = 0
     this.lastRun = null
+    this.currentBatch = null
     this.running = false
     this.lastError = null
     this.pendingKeys = new Set()
@@ -219,6 +228,7 @@ class RoleSlot {
     const stallMs = Math.max(60000, Number(config.s2TaskStallMs) || 1200000)
 
     this.running = true
+    this.currentBatch = validRunBatch(task.batch)
     this.state.cwd = task.cwd || ''
     this.state.archived = 0
     const runLedger = emptyLedger({ runId, taskSessionId: this.sessionId || '', role: role.id })
@@ -248,6 +258,7 @@ class RoleSlot {
         trigger: role.id,
         scope: task.scope || '',
         status: 'running',
+        batch: this.currentBatch,
         detail: null,
         findings: 0,
         changes: 0,
@@ -569,6 +580,7 @@ class RoleSlot {
       runId,
       role: role.id,
       status,
+      batch: this.currentBatch,
       detail: meter.exceeded ? detail : (this.state.report?.summary || detail || '（无报告）'),
       changes: this.state.changes,
       findings: this.state.findings.length,
@@ -753,10 +765,11 @@ class RoleSlot {
       warn(ctx, 'auto forget failed', err)
     }
       return report
-    } finally {
-      // 整个任务（含 tidy 与收尾）超时后才清计时器；同时摘掉外部取消监听。
-      clearTimeout(timer)
-      try {
+      } finally {
+        // 整个任务（含 tidy 与收尾）超时后才清计时器；同时摘掉外部取消监听。
+        clearTimeout(timer)
+        this.currentBatch = null
+        try {
         if (task.signal && typeof onOuterAbort === 'function') task.signal.removeEventListener('abort', onOuterAbort)
       } catch {
         /* ignore */
@@ -942,6 +955,7 @@ export function makeScheduler({ ctx, store, config, defineTool }) {
       cwd: '',
       sessionIds: picked.list.map((s) => s.sessionId),
       revisions: revisionMap(picked.list),
+      batch: picked.batch,
     })
     // 同一角色槽已有本批任务在跑时 submit 会 skipped；失败/部分完成同样不能把这一批记成已扫，
     // 否则游标越过了没处理完的会话，下次也就是 7 天后了。只有完整 completed 才推进。
@@ -1084,6 +1098,7 @@ export function makeScheduler({ ctx, store, config, defineTool }) {
         runs: s.runs,
         taskCount: s.taskCount,
         sessionId: s.sessionId,
+        batch: s.busy ? s.currentBatch : null,
         lastRun: s.lastRun,
         lastError: s.lastError,
       }

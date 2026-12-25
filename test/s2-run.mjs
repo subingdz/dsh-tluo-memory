@@ -620,6 +620,7 @@ assert.equal(await archiveTaskSession(fakeCtx, liveId, null), false, 'a live age
   assert.equal(picks.list.length, 2, 'page size must be respected')
   assert.deepEqual(picks.list.map((s) => s.sessionId), ['a', 'b'], 'must be deterministic')
   assert.equal(picks.done, false)
+  assert.deepEqual(picks.batch, { index: 1, total: 2 }, 'first page reports batch 1 of 2')
   assert.ok(picks.nextCursor)
 
   const second = await pickSessions({
@@ -644,6 +645,8 @@ assert.equal(await archiveTaskSession(fakeCtx, liveId, null), false, 'a live age
     cursor: picks.nextCursor,
   })
   assert.deepEqual(second.list.map((s) => s.sessionId), ['z'], 'cursor must continue, not restart')
+  assert.equal(second.done, true)
+  assert.deepEqual(second.batch, { index: 2, total: 2 }, 'last page reports batch 2 of 2')
 
   const merge = mergeCandidates([
     { id: 'm1', domain: 'project', domainKey: '/p' },

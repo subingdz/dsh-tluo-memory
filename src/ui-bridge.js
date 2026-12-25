@@ -148,6 +148,14 @@ export function createUiBridge({
     return RUN_ROLES.has(trigger) ? trigger : null
   }
 
+  /** 只透传确实分成多批的合法页码对；旧 run 无 batch、单批或损坏值，一律显示为未分批。 */
+  function publicBatch(batch) {
+    if (!batch || typeof batch !== 'object') return null
+    const { index, total } = batch
+    if (!Number.isInteger(index) || !Number.isInteger(total) || index < 1 || total < 2 || index > total) return null
+    return { index, total }
+  }
+
   function publicRun(r) {
     // 旧版本把“重启后发现遗留 running”的恢复时刻写进了 endedAt。该时刻
     // 不是实际结束时刻；读视图把它迁到 orphanedAt，旧存储本身不改写。
@@ -159,6 +167,7 @@ export function createUiBridge({
       id: r.id,
       role: runRole(r),
       status: r.status,
+      batch: publicBatch(r.batch),
       detail: text(r.detail, 300),
       changes: r.changes || 0,
       findings: r.findings || 0,
@@ -354,6 +363,7 @@ export function createUiBridge({
               runId: lastRun.runId,
               role: lastRun.role,
               status: lastRun.status,
+              batch: publicBatch(lastRun.batch),
               detail: text(lastRun.detail, 300),
               changes: lastRun.changes || 0,
               findings: lastRun.findings || 0,

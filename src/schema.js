@@ -173,6 +173,18 @@ export const runSchema = z.object({
   role: z.string().nullable().default(null),
   scope: z.string(),
   status: z.enum(['running', 'completed', 'partial', 'failed', 'skipped']),
+  /**
+   * 外层会话批次（目前仅自动全库整理按游标跨轮分批）。记录该次运行开始时
+   * 的页序号/总页数快照；旧 run、单批任务和会话/工作区整理为 null。
+   */
+  batch: z
+    .object({
+      index: z.number().int().positive(),
+      total: z.number().int().positive(),
+    })
+    .refine((b) => b.index <= b.total, { message: 'batch.index must not exceed batch.total' })
+    .nullable()
+    .default(null),
   detail: z.string().nullable(),
   findings: z.number(),
   changes: z.number(),

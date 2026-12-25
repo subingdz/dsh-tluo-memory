@@ -2337,6 +2337,72 @@ await ta('总览状态语义：当前进程状态与上次持久结果分离；�
   assert.match(nodeText(authoritativeRoles[0]), /会话整理空闲尚无已结束运行/, '字段存在时以全量查询结果为准，不做有损的旧桥回退');
 });
 
+await ta('分批运行状态：自动分页显示第 index/total 批，单批、非运行态和坏数据不伪造批次', async () => {
+  const now = Date.now();
+  const backend = createBackendHarness();
+  backend.state.s2Snapshot = {
+    // 残留的批次在非运行态不得显示；单批也不显示。
+    idle: { busy: false, queued: 0, runs: 4, taskCount: 0, batch: { index: 2, total: 3 }, lastRun: null, lastError: null },
+    backlog: { busy: true, queued: 1, runs: 4, taskCount: 0, batch: { index: 2, total: 2 }, lastRun: null, lastError: '旧错误' },
+    timer: { busy: true, queued: 0, runs: 8, taskCount: 0, batch: { index: 6, total: 9 }, lastRun: null, lastError: '上一次的旧错误不应冒充本轮' },
+  };
+  backend.state.lastFinishedByRole = {
+    idle: { id: 'idle-done', role: 'idle', status: 'completed', detail: '完成', startedAt: now - 50000, endedAt: now - 40000, batch: { index: 1, total: 1 } },
+    backlog: { id: 'backlog-failed', role: 'backlog', status: 'failed', detail: '上次超时', startedAt: now - 500000, endedAt: now - 480000, batch: { index: 1, total: 2 } },
+    timer: { id: 'timer-page-5', role: 'timer', status: 'completed', detail: '第 5 页完成', startedAt: now - 200000, endedAt: now - 150000, batch: { index: 5, total: 9 } },
+  };
+  backend.harness.mountView('page');
+  await backend.harness.flush();
+  let strips = findAll(backend.harness.getTree(), (n) => hasClass(n, 'tluo-mem-status-strip'));
+  let roles = findAll(strips[0], (n) => hasClass(n, 'tluo-mem-status-role'));
+  assert.match(nodeText(roles[0]), /会话整理空闲上次运行 成功/, '会话整理是非自动分页角色');
+  assert.doesNotMatch(nodeText(roles[0]), /批/);
+  assert.doesNotMatch(roles[0].props.title, /第 \d+\/\d+ 批/);
+  assert.equal(findAll(roles[0], (n) => hasClass(n, 'tluo-mem-status-batch')).length, 0);
+
+  assert.match(nodeText(roles[1]), /工作区整理运行中 · 排队 1第 2\/2 批上次运行 失败 · 第 1\/2 批/);
+  assert.match(nodeText(roles[2]), /全库整理运行中第 6\/9 批上次运行 成功 · 第 5\/9 批/);
+  assert.match(roles[2].props.title, /第 6\/9 批；上次运行成功；.*；第 5\/9 批；/);
+  assert.doesNotMatch(roles[2].props.title, /旧错误/);
+  const batchNodes = findAll(strips[0], (n) => hasClass(n, 'tluo-mem-status-batch'));
+  assert.deepEqual(batchNodes.map(nodeText), ['第 2/2 批', '第 6/9 批'], '当前运行态各显示一个批次徽标；上次结果的批次并入“上次运行”文案');
+  assert.equal(batchNodes[0].props.title, '本轮分批运行 · 第 2/2 批');
+  assert.equal(batchNodes[1].props.title, '本轮分批运行 · 第 6/9 批');
+  assert.match(clientSource, /\.tluo-mem-status-batch \{[^}]*border: 1px solid #bae6fd;[^}]*background: #e0f2fe;[^}]*color: #075985;[^}]*font-variant-numeric: tabular-nums;/, '批次徽标使用清晰的浅蓝底深蓝字与等宽数字');
+
+  // 旧桥回退与防御：只在 busy 时读当前批，且拒绝总数 1、越界、非正整数等坏数据。
+  const legacy = createBackendHarness();
+  legacy.state.s2Snapshot = {
+    idle: { busy: true, queued: 0, runs: 1, taskCount: 0, batch: { index: 1, total: 1 }, lastRun: null, lastError: null },
+    backlog: { busy: true, queued: 0, runs: 1, taskCount: 0, batch: { index: 0, total: 3 }, lastRun: null, lastError: null },
+    timer: { busy: true, queued: 0, runs: 1, taskCount: 0, batch: { index: 4, total: '9' }, lastRun: null, lastError: null },
+  };
+  legacy.state.runs = [
+    { id: 'idle-single', role: 'idle', status: 'partial', startedAt: now - 900000, endedAt: now - 880000, batch: { index: 1, total: 1 } },
+    { id: 'backlog-over', role: 'backlog', status: 'failed', startedAt: now - 800000, endedAt: now - 780000, batch: { index: 3, total: 2 } },
+    { id: 'timer-valid', role: 'timer', status: 'completed', startedAt: now - 700000, endedAt: now - 680000, batch: { index: 8, total: 9 } },
+    { id: 'timer-running', role: 'timer', status: 'running', startedAt: now - 1000, endedAt: null, batch: { index: 9, total: 9 } },
+  ];
+  const legacyDashboard = legacy.handlers.dashboard;
+  legacy.handlers.dashboard = async () => {
+    const dash = await legacyDashboard();
+    delete dash.s2.lastFinishedByRole;
+    return dash;
+  };
+  legacy.harness.mountView('page');
+  await legacy.harness.flush();
+  strips = findAll(legacy.harness.getTree(), (n) => hasClass(n, 'tluo-mem-status-strip'));
+  roles = findAll(strips[0], (n) => hasClass(n, 'tluo-mem-status-role'));
+  const legacyBatches = findAll(strips[0], (n) => hasClass(n, 'tluo-mem-status-batch'));
+  assert.deepEqual(legacyBatches.map(nodeText), [], '非法当前批、单批与非运行态均不渲染当前批次徽标');
+  assert.match(nodeText(roles[2]), /全库整理运行中上次运行 成功 · 第 8\/9 批/, '较新的 running 记录不能冒充上次结果');
+  assert.doesNotMatch(nodeText(roles[0]), /批/);
+  assert.doesNotMatch(nodeText(roles[1]), /批/);
+  assert.doesNotMatch(roles[0].props.title, /第 \d+\/\d+ 批/);
+  assert.doesNotMatch(roles[1].props.title, /第 \d+\/\d+ 批/);
+  assert.doesNotMatch(roles[2].props.title, /第 4\/9 批|第 9\/9 批/);
+});
+
 await ta('模型用量：各环节用量只显示环形图，悬停扇区或聚焦图表才展示今日、本月与分项', async () => {
   const backend = createBackendHarness();
   backend.state.s2Usage = {
