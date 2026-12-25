@@ -16,6 +16,7 @@ import { makePassive } from '../src/recall/passive.js'
 import { createManualMemoryApi } from '../src/manual.js'
 import { createMergeProposalApi } from '../src/merge-proposals.js'
 import { createPinnedApi } from '../src/pinned.js'
+import { createForgetApi } from '../src/forget.js'
 import { createUiBridge } from '../src/ui-bridge.js'
 import { configSnapshot } from '../src/config-meta.js'
 import { localDayKey } from '../src/s2/budget.js'
@@ -836,6 +837,137 @@ await ta('dashboard：每角色独立扫描全量 runs，running 不算上次结
   assert.equal(dash.s2.lastFinishedByRole.timer.id, 'timer-newest-ok')
   assert.equal(dash.s2.lastFinishedByRole.timer.status, 'completed')
   assert.equal(store.runs.get('timer-running').status, 'running', '展示查询无副作用')
+})
+
+await ta('owner 记忆审批：可认可/标记不可信/修正正文并更新置信度，版本冲突与物理删除均受保护', async () => {
+  const store = v3store()
+  const config = configSnapshot({})
+  const manual = createManualMemoryApi({ store })
+  const forget = createForgetApi({ store, config })
+  const bridge = createUiBridge({ store, config, manual, forget })
+  let derived = await v3mem(store, {
+    origin: 'derived', content: '系统提炼的原始正文', summary: '系统摘要', keywords: ['旧词'],
+    confidence: 0.3, needsReview: true,
+  })
+  await store.memories.put(derived.id, {
+    ...store.memories.get(derived.id), questioned: true, questionedBy: 'verify', questionedNote: '证据不足', questionedAt: 50,
+  })
+  derived = store.getMemory(derived.id)
+  assert.equal(derived.version, 1)
+  assert.equal(derived.needsReview, true)
+  assert.equal(derived.questioned, true)
+  const approved = await bridge.handlers['memory.owner.review']({
+    id: derived.id, expectVersion: 1, decision: 'approve', confidence: 0.9,
+  })
+  assert.equal(approved.origin, 'derived')
+  assert.equal(approved.needsReview, false)
+  assert.equal(approved.questioned, false)
+  assert.equal(approved.questionedBy, null)
+  assert.equal(approved.questionedNote, null)
+  assert.equal(approved.questionedAt, null)
+  assert.equal(approved.confidence, 0.9)
+  assert.equal(approved.version, 2)
+  assert.equal(Object.hasOwn(approved, 'fingerprint'), false, '审批响应仍走只读白名单')
+  await assert.rejects(
+    () => bridge.handlers['memory.owner.edit']({
+      id: derived.id, expectVersion: 1, content: '不应覆盖', summary: '旧版本', keywords: [], confidence: 0.8,
+    }),
+    /version conflict/,
+  )
+  assert.equal(store.getMemory(derived.id).content, '系统提炼的原始正文', '陈旧版本不得覆盖正文')
+  const edited = await bridge.handlers['memory.owner.edit']({
+    id: derived.id, expectVersion: 2, content: 'owner 修正后的正文', summary: 'owner 修正后的摘要',
+    keywords: ['修订', '核心', '修订'], confidence: 0.85,
+  })
+  assert.equal(edited.content, 'owner 修正后的正文')
+  assert.equal(edited.summary, 'owner 修正后的摘要')
+  assert.deepEqual(edited.keywords, ['修订', '核心'], '关键词去空白去重')
+  assert.equal(edited.confidence, 0.85)
+  assert.equal(edited.version, 3)
+  assert.equal(edited.origin, 'derived')
+  assert.equal(edited.domain, derived.domain)
+  assert.equal(edited.domainKey, derived.domainKey)
+  assert.equal(edited.validity, 'valid')
+  const savedDerived = store.getMemory(derived.id)
+  assert.notEqual(savedDerived.fingerprint, derived.fingerprint, '改正文同步重算指纹')
+  assert.equal(savedDerived.duplicateOf, null)
+  await assert.rejects(
+    () => bridge.handlers['memory.owner.review']({
+      id: derived.id, expectVersion: 2, decision: 'untrusted', note: '陈旧',
+    }),
+    /version conflict/,
+  )
+  const untrusted = await bridge.handlers['memory.owner.review']({
+    id: derived.id, expectVersion: 3, decision: 'untrusted', confidence: 0.12, note: '来源不可靠',
+  })
+  assert.equal(untrusted.version, 4)
+  assert.equal(untrusted.needsReview, false)
+  assert.equal(untrusted.questioned, true)
+  assert.equal(untrusted.questionedBy, 'owner')
+  assert.equal(untrusted.questionedNote, '来源不可靠')
+  assert.equal(typeof untrusted.questionedAt, 'number')
+  assert.equal(untrusted.validity, 'valid', '标记不可信只举旗，不擅自改有效性')
+  assert.equal(untrusted.confidence, 0.12)
+  assert.equal(untrusted.origin, 'derived')
+  await assert.rejects(
+    () => bridge.handlers['memory.owner.review']({ id: derived.id, expectVersion: 4, decision: 'delete' }),
+    /decision must be approve or untrusted/,
+  )
+  await assert.rejects(
+    () => bridge.handlers['memory.owner.edit']({
+      id: derived.id, expectVersion: 4, content: '正文', summary: '摘要', keywords: [], confidence: 1.2,
+    }),
+    /confidence must be a number/,
+  )
+  await assert.rejects(
+    () => bridge.handlers['memory.owner.edit']({
+      id: derived.id, expectVersion: 4, content: '   ', summary: '摘要', keywords: [], confidence: 0.5,
+    }),
+    /content is required/,
+  )
+  await assert.rejects(
+    () => bridge.handlers['memory.owner.edit']({
+      id: derived.id, expectVersion: 4, content: '正文', summary: '摘要', keywords: ['1','2','3','4','5','6','7','8','9','10','11'], confidence: 0.5,
+    }),
+    /keywords too long/,
+  )
+  assert.equal(store.getMemory(derived.id).version, 4, '校验失败不得写入或递增版本')
+
+  const ownerRow = await manual.save({
+    scope: 'workspace', scopeKey: 'D:\\p', content: 'owner 原始记忆', summary: '人工摘要', keywords: ['人工'], confidence: 0.7,
+  })
+  assert.equal(ownerRow.origin, 'owner')
+  await assert.rejects(
+    () => store.patchMemory(ownerRow.id, { content: '整理流程试图覆盖' }, { actor: 'system' }),
+    /read-only for agents/,
+  )
+  const ownerEdited = await bridge.handlers['memory.owner.edit']({
+    id: ownerRow.id, expectVersion: ownerRow.version, content: 'owner 亲自修订的人工正文',
+    summary: '人工新摘要', keywords: ['人工', '修订'], confidence: 0.95,
+  })
+  assert.equal(ownerEdited.origin, 'owner')
+  assert.equal(ownerEdited.content, 'owner 亲自修订的人工正文')
+  assert.equal(ownerEdited.version, ownerRow.version + 1)
+  assert.equal(store.getMemory(ownerRow.id).content, 'owner 亲自修订的人工正文')
+
+  await assert.rejects(
+    () => bridge.handlers['memory.owner.delete']({ id: derived.id, expectVersion: 4, confirm: false }),
+    /confirm: true/,
+  )
+  await assert.rejects(
+    () => bridge.handlers['memory.owner.delete']({ id: derived.id, expectVersion: 3, confirm: true }),
+    /version conflict/,
+  )
+  assert.ok(store.getMemory(derived.id), '陈旧版本不得删除已被修改的记忆')
+  const removed = await bridge.handlers['memory.owner.delete']({ id: derived.id, expectVersion: 4, confirm: true })
+  assert.deepEqual(removed, { id: derived.id, forgotten: true, cleaned: removed.cleaned })
+  assert.equal(store.getMemory(derived.id), null, 'owner 可物理删除系统提炼记忆')
+  assert.ok((await forget.log()).length >= 1, '删除留墓碑')
+  const removedOwner = await bridge.handlers['memory.owner.delete']({
+    id: ownerRow.id, expectVersion: ownerRow.version + 1, confirm: true,
+  })
+  assert.equal(removedOwner.forgotten, true)
+  assert.equal(store.getMemory(ownerRow.id), null, 'owner 也可物理删除人工记忆')
 })
 
 // ===========================================================================

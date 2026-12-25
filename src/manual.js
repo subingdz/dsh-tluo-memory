@@ -18,7 +18,9 @@ import { fingerprintOf } from './util/fingerprint.js'
  * - workspace → domain `project`，domainKey 为归一化 cwd；
  * - session   → domain `task`，domainKey 为会话 id。
  *
- * 设置面板以后接这个程序接口 `ctx.get('memoryManual')`；当前不开放给任何 agent 工具。
+ * 设置面板接这个程序接口 `ctx.get('memoryManual')`；当前不开放给任何 agent 工具。
+ * 除人工记忆 CRUD 外，owner 还可经这里审批/修正全部记忆（含系统提炼）；
+ * 系统流程仍然不能修改 owner 人工原文。
  */
 
 const SCOPE_DOMAIN = { global: 'owner', workspace: 'project', session: 'task' }
@@ -55,6 +57,33 @@ function cleanConfidence(input) {
 /** 默认摘要：压空白后取前 120 字（与 memories 的默认摘要口径一致）。 */
 function defaultSummary(text) {
   return text.replace(/\s+/g, ' ').trim().slice(0, 120)
+}
+
+function cleanId(input) {
+  const id = String(input ?? '').trim()
+  if (!id) throw new Error('memory id is required')
+  return id
+}
+
+function cleanVersion(input) {
+  if (typeof input !== 'number' || !Number.isInteger(input) || input < 1) {
+    throw new Error('expectVersion must be a positive integer from the memory being changed')
+  }
+  return input
+}
+
+function cleanKeywords(input) {
+  if (!Array.isArray(input)) throw new Error('keywords must be an array of strings')
+  const seen = new Set()
+  const out = []
+  for (const raw of input) {
+    const kw = String(raw ?? '').trim()
+    if (!kw || seen.has(kw)) continue
+    seen.add(kw)
+    out.push(kw)
+  }
+  if (out.length > LIMITS.keywords) throw new Error(`keywords too long (${out.length} > ${LIMITS.keywords})`)
+  return out
 }
 
 export function createManualMemoryApi({ store }) {
@@ -148,5 +177,69 @@ export function createManualMemoryApi({ store }) {
     })
   }
 
-  return { list, get, save }
+  /**
+   * owner 对任意一条记忆的审批（不仅限人工录入的记忆）。
+   * - approve：一次清除待复核/被质疑并可选更新置信度；
+   * - untrusted：记录 questioned=true、来源 owner 与说明，不改 validity/归属/origin。
+   * 必须带详情里读到的 expectVersion；期间被别的流程改过就抛版本冲突，不覆盖新版本。
+   */
+  async function review({ id, expectVersion, decision, confidence, note } = {}) {
+    const mid = cleanId(id)
+    const version = cleanVersion(expectVersion)
+    if (decision !== 'approve' && decision !== 'untrusted') {
+      throw new Error('decision must be approve or untrusted')
+    }
+    if (confidence !== undefined) cleanConfidence(confidence)
+    const cur = store.getMemory(mid)
+    if (!cur) throw new Error(`memory not found: ${mid}`)
+    const patch = decision === 'approve'
+      ? { needsReview: false, questioned: false, questionedBy: null, questionedNote: null, questionedAt: null }
+      : {
+          needsReview: false,
+          questioned: true,
+          questionedBy: 'owner',
+          questionedNote: String(note ?? '').trim().slice(0, 300) || 'owner 标记该条记忆不可信',
+          questionedAt: Date.now(),
+        }
+    if (confidence !== undefined) patch.confidence = confidence
+    const saved = await store.patchMemory(mid, patch, { actor: 'owner', expectVersion: version })
+    if (!saved) throw new Error(`memory not found: ${mid}`)
+    return saved
+  }
+
+  /**
+   * owner 修正任意记忆的正文/摘要/关键词/置信度（不改归属、origin 或有效性）。
+   * 正文变化时同步重算指纹与重复标记；必须带 expectVersion。
+   */
+  async function edit({ id, expectVersion, content, summary, keywords, confidence } = {}) {
+    const mid = cleanId(id)
+    const version = cleanVersion(expectVersion)
+    const cur = store.getMemory(mid)
+    if (!cur) throw new Error(`memory not found: ${mid}`)
+    const patch = {}
+    let text
+    if (content !== undefined) {
+      text = cleanContent(content)
+      patch.content = text
+      patch.fingerprint = fingerprintOf(text)
+      const dup = store.findByFingerprint?.(patch.fingerprint)
+      patch.duplicateOf = dup && dup.id !== mid ? dup.id : null
+      if (summary === undefined) patch.summary = defaultSummary(text)
+    }
+    if (summary !== undefined) {
+      const s = String(summary ?? '').trim()
+      if (s.length > LIMITS.summaryChars) {
+        throw new Error(`summary too long (${s.length} > ${LIMITS.summaryChars} chars)`)
+      }
+      patch.summary = s || defaultSummary(text ?? cur.content)
+    }
+    if (keywords !== undefined) patch.keywords = cleanKeywords(keywords)
+    if (confidence !== undefined) patch.confidence = cleanConfidence(confidence)
+    if (Object.keys(patch).length === 0) throw new Error('no editable memory fields provided')
+    const saved = await store.patchMemory(mid, patch, { actor: 'owner', expectVersion: version })
+    if (!saved) throw new Error(`memory not found: ${mid}`)
+    return saved
+  }
+
+  return { list, get, save, review, edit }
 }

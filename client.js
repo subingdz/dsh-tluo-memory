@@ -760,10 +760,89 @@ window.__ModuleLoader__.load({
       });
     }
 
-    function MemoryDetailDialog({ memory, onClose }) {
+    function detailActionError(err) {
+      const message = (err && err.message) || String(err);
+      if (/version conflict/i.test(message)) return '这条记忆刚被其他操作更新或删除，列表已刷新。请关闭详情后重新打开，再执行操作。';
+      return message;
+    }
+
+    function MemoryDetailDialog({ memory, onClose, onReview, onEdit, onDelete }) {
       if (!memory) return null;
       const m = memory;
       const pin = m.recordKind === 'pin';
+      const [confidence, setConfidence] = useState(String(m.confidence ?? 0.6));
+      const [note, setNote] = useState('');
+      const [content, setContent] = useState(m.content || '');
+      const [summary, setSummary] = useState(m.summary || '');
+      const [keywords, setKeywords] = useState((m.keywords || []).join('，'));
+      const [busy, setBusy] = useState(false);
+      const [actionError, setActionError] = useState('');
+
+      function parsedConfidence() {
+        const raw = String(confidence).trim();
+        const value = raw === '' ? NaN : Number(raw);
+        if (!Number.isFinite(value) || value < 0 || value > 1) throw new Error('置信度必须是 0 到 1 之间的数字');
+        return value;
+      }
+
+      async function review(decision) {
+        setActionError('');
+        let value;
+        try { value = parsedConfidence(); } catch (err) { setActionError(err.message); return; }
+        setBusy(true);
+        try {
+          const payload = { id: m.id, expectVersion: m.version || 1, decision, confidence: value };
+          if (decision === 'untrusted') payload.note = String(note || '').trim();
+          const saved = await onReview(payload);
+          if (saved) setNote('');
+        } catch (err) {
+          setActionError(detailActionError(err));
+        } finally {
+          setBusy(false);
+        }
+      }
+
+      async function submitEdit() {
+        setActionError('');
+        let payload;
+        try {
+          const nextContent = String(content || '').trim();
+          if (!nextContent) throw new Error('正文不能为空');
+          if (nextContent.length > 4000) throw new Error('正文最多 4000 个字符');
+          const nextSummary = String(summary || '').trim();
+          if (nextSummary.length > 200) throw new Error('摘要最多 200 个字符');
+          const nextKeywords = [...new Set(String(keywords || '').split(/[,，\n]/).map((s) => s.trim()).filter(Boolean))];
+          if (nextKeywords.length > 10) throw new Error('关键词最多 10 个');
+          payload = {
+            id: m.id, expectVersion: m.version || 1, content: nextContent, summary: nextSummary,
+            keywords: nextKeywords, confidence: parsedConfidence(),
+          };
+        } catch (err) {
+          setActionError(err.message);
+          return;
+        }
+        setBusy(true);
+        try {
+          await onEdit(payload);
+        } catch (err) {
+          setActionError(detailActionError(err));
+        } finally {
+          setBusy(false);
+        }
+      }
+
+      async function removeMemory() {
+        setActionError('');
+        setBusy(true);
+        try {
+          await onDelete(m);
+        } catch (err) {
+          setActionError(detailActionError(err));
+        } finally {
+          setBusy(false);
+        }
+      }
+
       const rows = pin ? [
         ['类型', '置顶提示 · 独立于记忆表的常驻指令'],
         ['作用范围', SCOPE_LABEL[m.scope] || m.scope || '—'],
@@ -799,6 +878,57 @@ window.__ModuleLoader__.load({
       if (p && (p.sessionId || p.seqStart != null || p.seqEnd != null)) {
         rows.push(['来源会话与序号', (p.sessionId || '—') + ' · seq ' + (p.seqStart ?? '—') + '–' + (p.seqEnd ?? '—')]);
       }
+      const ownerPanel = pin ? null : h('section', { className: 'tluo-mem-owner-panel', 'aria-label': 'owner 记忆审批与修订' },
+        h('h4', { className: 'tluo-mem-detail-heading' }, 'owner 审批与修订'),
+        h('div', { className: 'tluo-mem-muted tluo-mem-small' }, '你是所有者，可以认可这条记忆或将它标记为不可信，也可以直接修订正文、摘要、关键词和置信度，或永久删除。系统整理角色仍然不能修改 owner 人工原文；每次操作都会校验版本，避免覆盖并发更新。'),
+        actionError ? h('div', { className: 'tluo-mem-owner-error', role: 'alert' }, actionError) : null,
+        h('div', { className: 'tluo-mem-owner-grid' },
+          h(Field, { label: '置信度（0–1）', hint: '认可或保存修订时一并写入。' },
+            h('input', {
+              className: 'tluo-mem-input', type: 'number', min: '0', max: '1', step: '0.05',
+              'aria-label': '详情置信度', value: confidence, onChange: (e) => setConfidence(e.target.value), disabled: busy,
+            })),
+          h(Field, { label: '不可信说明（可选）', hint: '标记不可信时随旗标展示给召回模型；最多 300 字。' },
+            h('input', {
+              className: 'tluo-mem-input', 'aria-label': '不可信说明', value: note, maxLength: 300,
+              placeholder: '例如：来源已过期，请勿作为事实使用',
+              onChange: (e) => setNote(e.target.value), disabled: busy,
+            }))),
+        h('div', { className: 'tluo-mem-actions' },
+          h('button', {
+            type: 'button', className: 'tluo-mem-btn tluo-mem-btn-primary', 'aria-label': '认可该记忆',
+            onClick: () => review('approve'), disabled: busy,
+          }, busy ? '处理中…' : '认可并更新'),
+          h('button', {
+            type: 'button', className: 'tluo-mem-btn tluo-mem-btn-warn', 'aria-label': '标记不可信',
+            onClick: () => review('untrusted'), disabled: busy,
+          }, '标记为不可信')),
+        h('div', { className: 'tluo-mem-owner-divider' }),
+        h(Field, { label: '正文', hint: '最多 4000 字。保存后重算内容指纹，保留原来的来源、领域和范围。' },
+          h('textarea', {
+            className: 'tluo-mem-input tluo-mem-textarea', 'aria-label': '详情正文', value: content, rows: 6,
+            onChange: (e) => setContent(e.target.value), disabled: busy,
+          })),
+        h('div', { className: 'tluo-mem-form-grid' },
+          h(Field, { label: '摘要', hint: '最多 200 字；留空时由宿主按正文重新生成。' },
+            h('input', {
+              className: 'tluo-mem-input', 'aria-label': '详情摘要', value: summary, maxLength: 200,
+              onChange: (e) => setSummary(e.target.value), disabled: busy,
+            })),
+          h(Field, { label: '关键词', hint: '用逗号分隔，最多 10 个。' },
+            h('input', {
+              className: 'tluo-mem-input', 'aria-label': '详情关键词', value: keywords,
+              onChange: (e) => setKeywords(e.target.value), disabled: busy,
+            }))),
+        h('div', { className: 'tluo-mem-actions tluo-mem-owner-danger' },
+          h('button', {
+            type: 'button', className: 'tluo-mem-btn tluo-mem-btn-primary', 'aria-label': '保存正文修正',
+            onClick: submitEdit, disabled: busy,
+          }, busy ? '处理中…' : '保存正文修正'),
+          h('button', {
+            type: 'button', className: 'tluo-mem-btn tluo-mem-btn-danger', 'aria-label': '删除该记忆',
+            onClick: removeMemory, disabled: busy,
+          }, '永久删除这条记忆')));
       return h('div', {
         className: 'tluo-mem-modal-backdrop',
         onClick: (e) => { if (e && e.target === e.currentTarget) onClose(); },
@@ -821,7 +951,8 @@ window.__ModuleLoader__.load({
             h('dl', { className: 'tluo-mem-detail-grid' },
               rows.map((row, i) => h('div', { className: 'tluo-mem-detail-row', key: i },
                 h('dt', null, row[0]),
-                h('dd', null, row[1])))))));
+                h('dd', null, row[1]))))),
+            ownerPanel));
     }
 
     function MemoryPager({ page, pages, total, pageSize, onPage, onPageSize }) {
@@ -1010,6 +1141,53 @@ window.__ModuleLoader__.load({
         }
       }
 
+      async function ownerReview(payload) {
+        let saved;
+        try {
+          saved = await rpc('memory.owner.review', payload);
+        } catch (err) {
+          if (/version conflict/i.test((err && err.message) || String(err))) await load();
+          throw err;
+        }
+        flash(payload.decision === 'untrusted' ? '已将该记忆标记为不可信。' : '已认可该记忆并更新置信度。');
+        setDetail(saved);
+        await load();
+        refresh();
+        return saved;
+      }
+
+      async function ownerEdit(payload) {
+        let saved;
+        try {
+          saved = await rpc('memory.owner.edit', payload);
+        } catch (err) {
+          if (/version conflict/i.test((err && err.message) || String(err))) await load();
+          throw err;
+        }
+        flash('记忆正文与修订信息已保存。');
+        setDetail(saved);
+        await load();
+        refresh();
+        return saved;
+      }
+
+      async function ownerDelete(m) {
+        const title = m.summary || (m.content || '').slice(0, 60);
+        const kind = m.origin === 'owner' ? '这条人工记忆' : '这条系统提炼记忆';
+        if (!window.confirm('永久删除' + kind + '？\n\n' + title + '\n\n这会立即物理删除记忆正文及其关联数据并留下不含正文的删除记录，无法恢复。')) return false;
+        try {
+          await rpc('memory.owner.delete', { id: m.id, confirm: true, expectVersion: m.version || 1 });
+        } catch (err) {
+          if (/version conflict/i.test((err && err.message) || String(err))) await load();
+          throw err;
+        }
+        flash('记忆已永久删除。');
+        setDetail(null);
+        await load();
+        refresh();
+        return true;
+      }
+
       function setFilter(key, value) {
         setFilters((prev) => ({ ...prev, [key]: value }));
         setPage(1);
@@ -1182,7 +1360,11 @@ window.__ModuleLoader__.load({
         activeError ? h(ErrorBox, { message: activeError, onRetry: filters.pinned ? loadPins : load }) : null,
         listBody,
         pager,
-        detail ? h(MemoryDetailDialog, { memory: detail, onClose: () => setDetail(null) }) : null);
+        detail ? h(MemoryDetailDialog, {
+          key: detail.id + ':' + (detail.version || 1) + ':' + (detail.recordKind || 'memory'),
+          memory: detail, onClose: () => setDetail(null),
+          onReview: ownerReview, onEdit: ownerEdit, onDelete: ownerDelete,
+        }) : null);
     }
 
     // ------------------------------------------------------------------ 置顶
@@ -2006,7 +2188,7 @@ window.__ModuleLoader__.load({
     }
 
     const STYLE = `
-.tluo-mem { --tm-fg: var(--dsw-alias-label-primary, #1f2328); --tm-fg2: var(--dsw-alias-label-secondary, #57606a); --tm-fg3: var(--dsw-alias-label-tertiary, #8c959f); --tm-bg: var(--dsw-alias-bg-base, #ffffff); --tm-layer: var(--dsw-alias-bg-layer-1, #ffffff); --tm-layer2: var(--dsw-alias-bg-layer-2, #f6f8fa); --tm-border: var(--dsw-alias-border-l2, rgba(0,0,0,.10)); --tm-border3: var(--dsw-alias-border-l3, rgba(0,0,0,.14)); --tm-accent: var(--dsw-alias-state-business-primary, #3b82f6); --tm-good: var(--dsw-alias-state-success-primary, #16a34a); --tm-bad: var(--dsw-alias-state-error-primary, #dc2626); --tm-warn: var(--dsw-alias-state-warning-primary, var(--dsw-static-amber-500, #d97706)); font-family: var(--dsw-font-family, inherit); color: var(--tm-fg); font-size: 13px; line-height: 1.55; display: flex; flex-direction: column; gap: 14px; width: 100%; box-sizing: border-box; padding: 2px 0 28px; }
+.tluo-mem { --tm-fg: var(--dsw-alias-label-primary, #1f2328); --tm-fg2: var(--dsw-alias-label-secondary, #57606a); --tm-fg3: var(--dsw-alias-label-tertiary, #8c959f); --tm-bg: var(--dsw-alias-bg-base, #ffffff); --tm-layer: var(--dsw-alias-bg-layer-1, #ffffff); --tm-layer2: var(--dsw-alias-bg-layer-2, #f6f8fa); --tm-border: var(--dsw-alias-border-l2, rgba(0,0,0,.10)); --tm-border3: var(--dsw-alias-border-l3, rgba(0,0,0,.14)); --tm-accent: var(--dsw-alias-state-business-primary, #3b82f6); --tm-good: var(--dsw-alias-state-success-primary, #16a34a); --tm-bad: var(--dsw-alias-state-error-primary, #dc2626); --tm-warn: var(--dsw-alias-state-warning-primary, var(--dsw-static-amber-500, #d97706)); --tm-btn-bg: #e0f2fe; --tm-btn-strong: #bae6fd; --tm-btn-hover: #bae6fd; --tm-btn-border: #7dd3fc; --tm-btn-ink: #0c4a6e; font-family: var(--dsw-font-family, inherit); color: var(--tm-fg); font-size: 13px; line-height: 1.55; display: flex; flex-direction: column; gap: 14px; width: 100%; box-sizing: border-box; padding: 2px 0 28px; }
 .tluo-mem *, .tluo-mem *::before, .tluo-mem *::after { box-sizing: border-box; }
 .tluo-mem-page { flex: 1 1 auto; width: 100%; max-width: 1160px; height: 100%; min-height: 0; margin: 0 auto; padding: 20px 24px 36px; box-sizing: border-box; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; scrollbar-gutter: stable; color: var(--dsw-alias-label-primary, #1f2328); }
 .tluo-mem-settings-page { width: 100%; max-width: 1080px; margin: 0 auto; padding: 2px 2px 32px; box-sizing: border-box; color: var(--dsw-alias-label-primary, #1f2328); }
@@ -2041,6 +2223,8 @@ window.__ModuleLoader__.load({
 .tluo-mem-stat-good .tluo-mem-stat-value { color: var(--tm-good); }
 .tluo-mem-stat-warn .tluo-mem-stat-value { color: var(--tm-warn); }
 .tluo-mem-stat-bad .tluo-mem-stat-value { color: var(--tm-bad); }
+.tluo-mem-stat-clickable { cursor: pointer; text-align: left; }
+.tluo-mem-stat-clickable:focus-visible { outline: 2px solid var(--tm-accent); outline-offset: 2px; }
 .tluo-mem-banner { display: flex; flex-direction: column; gap: 6px; padding: 11px 13px; border: 1px solid var(--tm-border); border-left-width: 3px; border-radius: 10px; background: var(--tm-layer2); font-size: 12.5px; }
 .tluo-mem-banner strong { font-size: 13px; }
 .tluo-mem-banner-info { border-left-color: var(--tm-accent); }
@@ -2050,23 +2234,28 @@ window.__ModuleLoader__.load({
 .tluo-mem-toast { position: sticky; top: 6px; z-index: 5; display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--tm-border); background: var(--tm-layer2); font-size: 12.5px; box-shadow: 0 4px 16px rgba(0,0,0,.08); overflow-wrap: anywhere; }
 .tluo-mem-toast-ok { border-left: 3px solid var(--tm-good); }
 .tluo-mem-toast-bad { border-left: 3px solid var(--tm-bad); color: var(--tm-bad); }
-.tluo-mem-toast-close { border: none; background: transparent; cursor: pointer; color: var(--tm-fg2); font-size: 17px; line-height: 1; padding: 0 3px; }
+.tluo-mem-toast-close { flex: 0 0 auto; width: 24px; height: 24px; padding: 0; border: 1px solid var(--tm-btn-border); border-radius: 6px; background: var(--tm-btn-bg); cursor: pointer; color: var(--tm-btn-ink); font-size: 17px; line-height: 1; }
+.tluo-mem-toast-close:hover { background: var(--tm-btn-hover); color: #082f49; }
+.tluo-mem-toast-close:focus-visible { outline: 2px solid var(--tm-accent); outline-offset: 1px; }
 .tluo-mem-tabs { display: flex; flex-wrap: wrap; gap: 4px; padding-bottom: 8px; border-bottom: 1px solid var(--tm-border); }
-.tluo-mem-tab { border: 1px solid transparent; background: transparent; color: var(--tm-fg2); padding: 6px 11px; border-radius: 9px; cursor: pointer; font-size: 12.5px; display: inline-flex; align-items: center; gap: 5px; transition: background .12s, color .12s; }
-.tluo-mem-tab:hover { background: var(--tm-layer2); color: var(--tm-fg); }
+.tluo-mem-tab { border: 1px solid #bae6fd; background: #eff6ff; color: #075985; padding: 6px 11px; border-radius: 9px; cursor: pointer; font-size: 12.5px; display: inline-flex; align-items: center; gap: 5px; transition: background .12s, color .12s, border-color .12s; }
+.tluo-mem-tab:hover { background: var(--tm-btn-hover); border-color: var(--tm-btn-border); color: #082f49; }
 .tluo-mem-tab:focus-visible, .tluo-mem-btn:focus-visible, .tluo-mem-input:focus-visible, .tluo-mem-quick:focus-visible { outline: 2px solid var(--tm-accent); outline-offset: 1px; }
-.tluo-mem-tab-active { background: var(--tm-layer2); color: var(--tm-fg); border-color: var(--tm-border); font-weight: 650; }
+.tluo-mem-tab-active { background: var(--tm-btn-strong); color: var(--tm-btn-ink); border-color: #38bdf8; font-weight: 650; box-shadow: inset 0 -2px 0 #0284c7; }
 .tluo-mem-tab-badge { display: inline-flex; align-items: center; justify-content: center; min-width: 17px; height: 17px; padding: 0 4px; border-radius: 999px; background: var(--tm-warn); color: var(--dsw-alias-label-primary-inverted, #fff); font-size: 10px; font-weight: 650; }
 .tluo-mem-body { min-width: 0; }
-.tluo-mem-btn { border: 1px solid var(--tm-border3); background: var(--tm-layer); color: var(--tm-fg); padding: 6px 12px; border-radius: 8px; cursor: pointer; font-size: 12.5px; line-height: 1.4; white-space: nowrap; transition: background .12s, border-color .12s, opacity .12s; }
-.tluo-mem-btn:hover:not(:disabled) { background: var(--tm-layer2); }
-.tluo-mem-btn:disabled { opacity: .45; cursor: not-allowed; }
+.tluo-mem-btn { border: 1px solid var(--tm-btn-border); background: var(--tm-btn-bg); color: var(--tm-btn-ink); padding: 6px 12px; border-radius: 8px; cursor: pointer; font-size: 12.5px; font-weight: 600; line-height: 1.4; white-space: nowrap; transition: background .12s, border-color .12s, color .12s; }
+.tluo-mem-btn:hover:not(:disabled) { background: var(--tm-btn-hover); border-color: #38bdf8; color: #082f49; }
 .tluo-mem-btn-sm { padding: 3px 9px; font-size: 12px; }
-.tluo-mem-btn-primary { background: var(--dsw-alias-button-primary-fill, var(--tm-fg)); color: var(--dsw-alias-label-primary-inverted, #fff); border-color: transparent; font-weight: 600; }
-.tluo-mem-btn-primary:hover:not(:disabled) { background: var(--dsw-alias-button-primary-hover, var(--tm-fg)); opacity: .9; }
-.tluo-mem-btn-danger { color: var(--tm-bad); border-color: color-mix(in srgb, var(--tm-bad) 35%, var(--tm-border3)); }
-.tluo-mem-btn-danger:hover:not(:disabled) { background: color-mix(in srgb, var(--tm-bad) 8%, var(--tm-layer)); }
-.tluo-mem-btn-ghost { border-color: transparent; background: transparent; color: var(--tm-fg2); }
+.tluo-mem-btn-primary { background: var(--tm-btn-strong); color: var(--tm-btn-ink); border-color: #38bdf8; font-weight: 650; }
+.tluo-mem-btn-primary:hover:not(:disabled) { background: #7dd3fc; border-color: #38bdf8; color: #082f49; }
+.tluo-mem-btn-danger { background: var(--tm-btn-bg); color: #991b1b; border-color: var(--tm-btn-border); }
+.tluo-mem-btn-danger:hover:not(:disabled) { background: var(--tm-btn-hover); border-color: #38bdf8; color: #7f1d1d; }
+.tluo-mem-btn-warn { background: var(--tm-btn-bg); color: #92400e; border-color: var(--tm-btn-border); }
+.tluo-mem-btn-warn:hover:not(:disabled) { background: var(--tm-btn-hover); border-color: #38bdf8; color: #78350f; }
+.tluo-mem-btn-ghost { border-color: #bae6fd; background: #eff6ff; color: #075985; }
+.tluo-mem-btn-ghost:hover:not(:disabled) { background: var(--tm-btn-hover); border-color: var(--tm-btn-border); color: #082f49; }
+.tluo-mem-btn:disabled, .tluo-mem-btn-primary:disabled, .tluo-mem-btn-danger:disabled, .tluo-mem-btn-warn:disabled, .tluo-mem-btn-ghost:disabled { background: #eff6ff; color: #475569; border-color: #bae6fd; opacity: 1; cursor: not-allowed; }
 .tluo-mem-chip { display: inline-flex; align-items: center; max-width: 100%; padding: 1px 8px; border-radius: 999px; font-size: 11.5px; line-height: 1.65; border: 1px solid var(--tm-border); background: var(--tm-layer2); color: var(--tm-fg2); overflow-wrap: anywhere; }
 .tluo-mem-chip-info { color: var(--tm-accent); background: color-mix(in srgb, var(--tm-accent) 9%, var(--tm-layer)); border-color: color-mix(in srgb, var(--tm-accent) 25%, transparent); }
 .tluo-mem-chip-good { color: var(--tm-good); background: color-mix(in srgb, var(--tm-good) 9%, var(--tm-layer)); border-color: color-mix(in srgb, var(--tm-good) 25%, transparent); }
@@ -2087,8 +2276,8 @@ window.__ModuleLoader__.load({
 .tluo-mem-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; align-items: start; }
 .tluo-mem-self-center { align-self: end; padding-bottom: 7px; }
 .tluo-mem-quick-picks { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
-.tluo-mem-quick { border: 1px dashed var(--tm-border3); background: transparent; color: var(--tm-fg2); border-radius: 6px; padding: 1px 6px; font-size: 11px; cursor: pointer; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tluo-mem-quick:hover { background: var(--tm-layer2); color: var(--tm-fg); }
+.tluo-mem-quick { border: 1px dashed var(--tm-btn-border); background: #eff6ff; color: #075985; border-radius: 6px; padding: 1px 6px; font-size: 11px; cursor: pointer; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tluo-mem-quick:hover { background: var(--tm-btn-hover); border-style: solid; color: #082f49; }
 .tluo-mem-item { gap: 8px; }
 .tluo-mem-item-head { display: flex; flex-direction: column; gap: 5px; min-width: 0; flex: 1 1 240px; }
 .tluo-mem-item-title { font-weight: 650; font-size: 13.5px; overflow-wrap: anywhere; }
@@ -2200,7 +2389,7 @@ window.__ModuleLoader__.load({
 .tluo-mem-pager-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .tluo-mem-pager-size { display: inline-flex; align-items: center; gap: 5px; color: var(--tm-fg2); font-size: 12px; white-space: nowrap; }
 .tluo-mem-pager-select { width: auto; min-width: 58px; height: 28px; padding: 3px 8px; font-size: 12px; }
-.tluo-mem-pager-page { display: inline-flex; align-items: center; justify-content: center; min-width: 30px; height: 28px; padding: 0 8px; border-radius: 8px; background: var(--tm-layer2); color: var(--tm-fg); font-size: 12px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.tluo-mem-pager-page { display: inline-flex; align-items: center; justify-content: center; min-width: 30px; height: 28px; padding: 0 8px; border: 1px solid var(--tm-btn-border); border-radius: 8px; background: var(--tm-btn-strong); color: var(--tm-btn-ink); font-size: 12px; font-weight: 650; font-variant-numeric: tabular-nums; }
 .tluo-mem-query-row:hover td { background: var(--tm-layer2); }
 .tluo-mem-query-row-inactive td { color: var(--tm-fg2); }
 .tluo-mem-query-row-inactive .tluo-mem-col-summary .tluo-mem-cell-ellipsis { opacity: .72; }
@@ -2224,8 +2413,8 @@ window.__ModuleLoader__.load({
 .tluo-mem-modal-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 18px 20px 14px; border-bottom: 1px solid var(--tm-border); flex: 0 0 auto; }
 .tluo-mem-modal-title-wrap { min-width: 0; flex: 1 1 auto; }
 .tluo-mem-modal-title { margin: 2px 0 4px; font-size: 16px; font-weight: 650; line-height: 1.5; overflow-wrap: anywhere; }
-.tluo-mem-modal-close { flex: 0 0 auto; width: 30px; height: 30px; padding: 0; border: 1px solid var(--tm-border); border-radius: 8px; background: transparent; color: var(--tm-fg2); font-size: 19px; line-height: 1; cursor: pointer; }
-.tluo-mem-modal-close:hover { background: var(--tm-layer2); color: var(--tm-fg); }
+.tluo-mem-modal-close { flex: 0 0 auto; width: 30px; height: 30px; padding: 0; border: 1px solid var(--tm-btn-border); border-radius: 8px; background: var(--tm-btn-bg); color: var(--tm-btn-ink); font-size: 19px; line-height: 1; cursor: pointer; }
+.tluo-mem-modal-close:hover { background: var(--tm-btn-hover); border-color: #38bdf8; color: #082f49; }
 .tluo-mem-modal-close:focus-visible { outline: 2px solid var(--tm-accent); outline-offset: 2px; }
 .tluo-mem-modal-body { display: flex; flex-direction: column; gap: 14px; padding: 16px 20px 20px; overflow-y: auto; min-height: 0; }
 .tluo-mem-detail-heading { margin: 0 0 6px; font-size: 12.5px; font-weight: 650; color: var(--tm-fg2); }
@@ -2234,10 +2423,19 @@ window.__ModuleLoader__.load({
 .tluo-mem-detail-row { display: grid; grid-template-columns: 132px minmax(0, 1fr); gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--tm-border); font-size: 12.5px; line-height: 1.6; }
 .tluo-mem-detail-row dt { color: var(--tm-fg2); }
 .tluo-mem-detail-row dd { margin: 0; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-.tluo-mem-back-top { position: fixed; right: 24px; bottom: 24px; z-index: 95000; display: inline-flex; align-items: center; gap: 6px; height: 36px; padding: 0 14px 0 11px; border: 1px solid var(--tm-border3); border-radius: 999px; background: var(--tm-layer); color: var(--tm-fg); font: inherit; font-size: 12.5px; font-weight: 650; line-height: 1.4; box-shadow: 0 6px 20px rgba(15, 23, 42, .18); cursor: pointer; transition: background .15s ease, box-shadow .15s ease, transform .15s ease; }
-.tluo-mem-back-top:hover { background: var(--tm-layer2); box-shadow: 0 8px 24px rgba(15, 23, 42, .24); transform: translateY(-1px); }
+.tluo-mem-owner-panel { display: flex; flex-direction: column; gap: 10px; padding: 12px 14px 14px; border: 1px solid var(--tm-btn-border); border-radius: 12px; background: color-mix(in srgb, var(--tm-btn-bg) 28%, var(--tm-layer)); }
+.tluo-mem-owner-panel h4 { margin: 0; color: var(--tm-fg); font-size: 13.5px; font-weight: 650; }
+.tluo-mem-owner-panel .tluo-mem-muted { margin: 0; }
+.tluo-mem-owner-grid { display: grid; grid-template-columns: minmax(130px, .8fr) minmax(200px, 1.2fr); gap: 9px 12px; align-items: start; }
+.tluo-mem-owner-field-wide { grid-column: 1 / -1; }
+.tluo-mem-owner-divider { height: 1px; background: var(--tm-border); }
+.tluo-mem-owner-error { padding: 8px 10px; border: 1px solid color-mix(in srgb, var(--tm-bad) 38%, transparent); border-radius: 8px; background: color-mix(in srgb, var(--tm-bad) 8%, var(--tm-layer)); color: var(--tm-bad); font-size: 12px; overflow-wrap: anywhere; }
+.tluo-mem-owner-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.tluo-mem-owner-actions-split { justify-content: space-between; }
+.tluo-mem-back-top { position: fixed; right: 24px; bottom: 24px; z-index: 95000; display: inline-flex; align-items: center; gap: 6px; height: 36px; padding: 0 14px 0 11px; border: 1px solid var(--tm-btn-border); border-radius: 999px; background: var(--tm-btn-bg); color: var(--tm-btn-ink); font: inherit; font-size: 12.5px; font-weight: 650; line-height: 1.4; box-shadow: 0 6px 20px rgba(15, 23, 42, .18); cursor: pointer; transition: background .15s ease, box-shadow .15s ease, transform .15s ease; }
+.tluo-mem-back-top:hover { background: var(--tm-btn-hover); border-color: #38bdf8; color: #082f49; box-shadow: 0 8px 24px rgba(15, 23, 42, .24); transform: translateY(-1px); }
 .tluo-mem-back-top:focus-visible { outline: 2px solid var(--tm-accent); outline-offset: 2px; }
-.tluo-mem-back-top-arrow { color: var(--tm-accent); font-size: 15px; line-height: 1; font-weight: 700; }
+.tluo-mem-back-top-arrow { color: #0369a1; font-size: 15px; line-height: 1; font-weight: 700; }
 @media (prefers-reduced-motion: reduce) { .tluo-mem-back-top { transition: none; } .tluo-mem-back-top:hover { transform: none; } }
 .tluo-mem-kind-panel { display: flex; justify-content: center; align-items: flex-start; min-width: 0; position: relative; }
 .tluo-mem-kind-visual { display: flex; flex-direction: column; align-items: center; gap: 5px; min-width: 0; padding-top: 2px; }
@@ -2291,6 +2489,9 @@ window.__ModuleLoader__.load({
   .tluo-mem-modal-head { padding: 14px 14px 10px; }
   .tluo-mem-modal-body { padding: 12px 14px 16px; }
   .tluo-mem-detail-row { grid-template-columns: 1fr; gap: 2px; }
+  .tluo-mem-owner-grid { grid-template-columns: 1fr; }
+  .tluo-mem-owner-actions { align-items: stretch; }
+  .tluo-mem-owner-actions-split { flex-direction: column; }
   .tluo-mem-back-top { right: 12px; bottom: 12px; }
   .tluo-mem-pager { padding: 9px 10px; }
   .tluo-mem-kind-donut { width: 312px; height: 312px; }

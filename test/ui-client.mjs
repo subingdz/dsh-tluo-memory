@@ -607,7 +607,10 @@ function createBackendHarness() {
       timer: { busy: false, queued: 0, runs: 0, taskCount: 0, lastRun: null, lastError: null },
     },
   };
-  const calls = { manualSave: [], manualDelete: [], pinSet: [], pinRemove: [], proposalApprove: [], proposalReject: [], proposalDelete: [], runStart: [], sweep: 0, configSave: [] };
+  const calls = {
+    manualSave: [], manualDelete: [], pinSet: [], pinRemove: [], proposalApprove: [], proposalReject: [], proposalDelete: [],
+    runStart: [], sweep: 0, configSave: [], ownerReview: [], ownerEdit: [], ownerDelete: [],
+  };
 
   function buildDashboard() {
     const proposals = { pending: 0, approved: 0, rejected: 0 };
@@ -669,6 +672,50 @@ function createBackendHarness() {
       calls.manualDelete.push(p);
       state.manualItems = state.manualItems.filter((m) => m.id !== p.id);
       return { forgotten: true, memoryId: p.id };
+    },
+    'memory.owner.review': (p) => {
+      calls.ownerReview.push(p);
+      const list = state.memoryItems || state.manualItems;
+      const i = list.findIndex((m) => m.id === p.id);
+      if (i < 0) throw new Error('memory not found: ' + p.id);
+      const old = list[i];
+      if (old.version !== p.expectVersion) throw new Error('memory ' + p.id + ' version conflict: expected ' + p.expectVersion + ' but found ' + old.version);
+      if (!['approve', 'untrusted'].includes(p.decision)) throw new Error('invalid owner review decision');
+      const next = {
+        ...old, version: old.version + 1, updatedAt: NOW + 5000,
+        confidence: Number.isFinite(p.confidence) ? p.confidence : old.confidence,
+        ...(p.decision === 'approve'
+          ? { needsReview: false, questioned: false, questionedBy: null, questionedNote: null, questionedAt: null }
+          : { needsReview: false, questioned: true, questionedBy: 'owner', questionedNote: String(p.note || '').trim() || 'owner 标记该条记忆不可信', questionedAt: NOW + 5000 }),
+      };
+      list[i] = next;
+      return { ...next, keywords: [...(next.keywords || [])] };
+    },
+    'memory.owner.edit': (p) => {
+      calls.ownerEdit.push(p);
+      const list = state.memoryItems || state.manualItems;
+      const i = list.findIndex((m) => m.id === p.id);
+      if (i < 0) throw new Error('memory not found: ' + p.id);
+      const old = list[i];
+      if (old.version !== p.expectVersion) throw new Error('memory ' + p.id + ' version conflict: expected ' + p.expectVersion + ' but found ' + old.version);
+      const next = {
+        ...old, content: p.content, summary: p.summary || p.content.slice(0, 120), keywords: [...p.keywords],
+        confidence: p.confidence, version: old.version + 1, updatedAt: NOW + 6000,
+      };
+      list[i] = next;
+      return { ...next, keywords: [...next.keywords] };
+    },
+    'memory.owner.delete': (p) => {
+      calls.ownerDelete.push(p);
+      if (p.confirm !== true) throw new Error('owner delete requires explicit confirmation');
+      const list = state.memoryItems || state.manualItems;
+      const i = list.findIndex((m) => m.id === p.id);
+      if (i < 0) throw new Error('memory not found: ' + p.id);
+      const old = list[i];
+      if (old.version !== p.expectVersion) throw new Error('memory ' + p.id + ' version conflict: expected ' + p.expectVersion + ' but found ' + old.version);
+      list.splice(i, 1);
+      if (state.memoryItems) state.manualItems = state.manualItems.filter((m) => m.id !== p.id);
+      return { id: p.id, forgotten: true, cleaned: { findings: 1 } };
     },
     'pinned.list': () => state.pins.map((p) => ({ ...p })),
     'pinned.set': (p) => {
@@ -1794,7 +1841,7 @@ await ta('记忆总表：全量记忆按来源/领域/项目/时间/置信度/�
   assert.match(dialogText, /人工置顶前的核心约定/);
   assert.match(dialogText, /来源会话与序号/);
   assert.match(dialogText, /session-owner · seq 3–5/);
-  assert.equal(findAll(dialogs[0], (n) => n.type === 'button' && nodeText(n) === '编辑').length, 0, 'the dialog is read-only');
+  assert.equal(findAll(dialogs[0], (n) => n.type === 'section' && n.props['aria-label'] === 'owner 记忆审批与修订').length, 1, 'owner 可在详情弹窗直接审批和修订');
   const closeDetail = findAll(dialogs[0], (n) => n.type === 'button' && n.props['aria-label'] === '关闭记忆详情');
   assert.equal(closeDetail.length, 1);
   closeDetail[0].props.onClick();
@@ -1933,6 +1980,7 @@ await ta('记忆总表：全量记忆按来源/领域/项目/时间/置信度/�
   assert.match(pinDialogText, /项目 \/ 范围键/);
   assert.match(pinDialogText, /D:\\projA/);
   assert.doesNotMatch(pinDialogText, /置信度|显著性|召回档位/);
+  assert.equal(findAll(pinDialogs[0], (n) => n.type === 'section' && n.props['aria-label'] === 'owner 记忆审批与修订').length, 0, '置顶提示独立于记忆表，仅查看、不出现记忆审批或删除');
   const closePin = findAll(pinDialogs[0], (n) => n.type === 'button' && n.props['aria-label'] === '关闭置顶详情');
   assert.equal(closePin.length, 1);
   closePin[0].props.onClick();
@@ -2476,6 +2524,257 @@ await ta('模型用量：各环节用量只显示环形图，悬停扇区或聚�
   assert.equal(tipItems(monthTip).length, 1);
   assert.equal(nodeText(tipItems(monthTip)[0]), '存量审查0%今日 0 tokens / 0 次本月 500k tokens / 2 次');
   assert.doesNotMatch(nodeText(tipItems(monthTip)[0]), /今日输入/, '月度分项不冒充今日数据');
+});
+
+await ta('记忆详情 owner 操作：认可、标记不可信、调置信度、修订正文/摘要/关键词、冲突提示与确认后永久删除', async () => {
+  // 按钮统一使用固定的浅天蓝底和深蓝墨色，不跟随宿主把 primary 染成黑色。
+  const rootVars = clientSource.match(/\.tluo-mem \{ ([^\n]+?)font-family:/);
+  assert.ok(rootVars, '面板根变量存在');
+  for (const expected of ['--tm-btn-bg: #e0f2fe;', '--tm-btn-strong: #bae6fd;', '--tm-btn-hover: #bae6fd;', '--tm-btn-border: #7dd3fc;', '--tm-btn-ink: #0c4a6e;']) {
+    assert.ok(rootVars[1].includes(expected), '缺少浅蓝按钮色变量：' + expected);
+  }
+  assert.match(clientSource, /\.tluo-mem-btn \{[^}]*background: var\(--tm-btn-bg\);[^}]*color: var\(--tm-btn-ink\);/);
+  assert.match(clientSource, /\.tluo-mem-btn-primary \{ background: var\(--tm-btn-strong\); color: var\(--tm-btn-ink\);/);
+  assert.match(clientSource, /\.tluo-mem-btn-primary:hover:not\(:disabled\) \{ background: #7dd3fc;[^}]*color: #082f49;/);
+  assert.match(clientSource, /\.tluo-mem-btn-danger \{ background: var\(--tm-btn-bg\); color: #991b1b;/);
+  assert.match(clientSource, /\.tluo-mem-btn-warn \{ background: var\(--tm-btn-bg\); color: #92400e;/);
+  assert.match(clientSource, /\.tluo-mem-tab \{ border: 1px solid #bae6fd; background: #eff6ff; color: #075985;/);
+  // 总览入口卡片属于内容气泡，沿用主题的底色与语义文字色；浅蓝底只用于操作按钮。
+  assert.match(clientSource, /\.tluo-mem-stat-clickable \{ cursor: pointer; text-align: left; \}/);
+  assert.doesNotMatch(clientSource, /\.tluo-mem-stat-clickable(?::hover)? \{[^}]*(?:background|border-color|color):/);
+  assert.doesNotMatch(clientSource, /\.tluo-mem-stat-clickable[^{]*\.tluo-mem-stat-(?:label|value)/);
+  assert.match(clientSource, /\.tluo-mem-stat-info \.tluo-mem-stat-value \{ color: var\(--tm-accent\); \}/);
+  assert.match(clientSource, /\.tluo-mem-quick \{[^}]*background: #eff6ff; color: #075985;/);
+  assert.match(clientSource, /\.tluo-mem-modal-close \{[^}]*background: var\(--tm-btn-bg\);[^}]*color: var\(--tm-btn-ink\);/);
+  assert.match(clientSource, /\.tluo-mem-toast-close \{[^}]*background: var\(--tm-btn-bg\);[^}]*color: var\(--tm-btn-ink\);/);
+  assert.match(clientSource, /\.tluo-mem-back-top \{[^}]*background: var\(--tm-btn-bg\);[^}]*color: var\(--tm-btn-ink\);/);
+  assert.doesNotMatch(clientSource, /dsw-alias-button-primary-(fill|hover)/, '不再使用宿主的黑色 primary 填充与反转文字变量');
+  assert.match(clientSource, /\.tluo-mem-btn:disabled, \.tluo-mem-btn-primary:disabled, \.tluo-mem-btn-danger:disabled, \.tluo-mem-btn-warn:disabled, \.tluo-mem-btn-ghost:disabled \{[^}]*opacity: 1; cursor: not-allowed;/);
+  const channel = (v) => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4; };
+  const luminance = (hex) => {
+    const [r, g, b] = [1, 3, 5].map((i) => channel(parseInt(hex.slice(i, i + 2), 16)));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const contrast = (a, b) => { const x = luminance(a), y = luminance(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
+  for (const [ink, bg, usage] of [
+    ['#0c4a6e', '#e0f2fe', '普通/主要按钮默认态'], ['#0c4a6e', '#bae6fd', '主要按钮/激活页签'],
+    ['#082f49', '#7dd3fc', '主要按钮悬停/聚焦态'], ['#075985', '#eff6ff', '普通页签/幽灵按钮'],
+    ['#991b1b', '#e0f2fe', '危险按钮默认态'], ['#991b1b', '#bae6fd', '危险按钮悬停态'],
+    ['#92400e', '#e0f2fe', '不可信按钮默认态'], ['#92400e', '#bae6fd', '不可信按钮悬停态'],
+    ['#475569', '#eff6ff', '禁用按钮文字'],
+  ]) {
+    assert.ok(contrast(ink, bg) >= 4.5, `${usage} 对比度不足：${ink} on ${bg} = ${contrast(ink, bg).toFixed(2)}`);
+  }
+
+  const owner = {
+    id: 'm-owner-detail', origin: 'owner', domain: 'project', domainKey: 'D:\\proj',
+    content: '人工原文：发布前必须由我本人确认。', summary: '人工摘要：发布前确认', keywords: ['发布', '确认'],
+    confidence: 0.72, salience: 0.5, recall: 'unlisted', validity: 'valid', needsReview: true,
+    questioned: true, questionedBy: 's2', questionedNote: '旧疑点', questionedAt: NOW - 1000,
+    createdAt: NOW - 10000, updatedAt: NOW - 2000, version: 3,
+  };
+  const derived = {
+    id: 'm-derived-detail', origin: 'derived', domain: 'project', domainKey: 'D:\\proj',
+    content: '系统提炼：灰度发布。', summary: '系统摘要：灰度发布', keywords: ['部署'],
+    confidence: 0.64, salience: 0.4, recall: 'passive', validity: 'valid', needsReview: true,
+    questioned: false, createdAt: NOW - 8000, updatedAt: NOW - 3000, version: 2,
+  };
+  const backend = createBackendHarness();
+  backend.state.memoryItems = [owner, derived];
+  backend.state.manualItems = [owner];
+  backend.harness.mountView('page');
+  await backend.harness.flush();
+  openTab(backend.harness, '记忆');
+  await backend.harness.flush();
+  const tree = () => backend.harness.getTree();
+  const rows = () => findAll(tree(), (n) => hasClass(n, 'tluo-mem-query-row'));
+  const dialog = () => findAll(tree(), (n) => n.type === 'div' && n.props.role === 'dialog')[0];
+  const panelOf = (root) => findAll(root, (n) => n.type === 'section' && n.props['aria-label'] === 'owner 记忆审批与修订')[0];
+  const control = (type, label) => {
+    const found = findAll(dialog(), (n) => n.type === type && n.props['aria-label'] === label);
+    assert.equal(found.length, 1, '详情控件应唯一：' + label);
+    return found[0];
+  };
+  const action = (label) => {
+    const found = findAll(dialog(), (n) => n.type === 'button' && n.props['aria-label'] === label);
+    assert.equal(found.length, 1, '详情按钮应唯一：' + label);
+    return found[0];
+  };
+  const openMemory = (summary) => {
+    const row = rows().find((r) => nodeText(r).includes(summary));
+    assert.ok(row, '找不到记忆行：' + summary);
+    const view = findAll(row, (n) => n.type === 'button' && nodeText(n) === '查看详情');
+    assert.equal(view.length, 1);
+    view[0].props.onClick();
+  };
+  const setField = async (type, label, value) => {
+    setValue(control(type, label), value);
+    await backend.harness.flush();
+  };
+  const press = async (label) => {
+    action(label).props.onClick();
+    await backend.harness.flush();
+  };
+  const errorText = () => nodeText(findAll(dialog(), (n) => hasClass(n, 'tluo-mem-owner-error'))[0] || '');
+
+  // 系统提炼的普通记忆也可由 owner 审批；先验证“标记不可信”及理由、置信度落库。
+  openMemory('系统摘要：灰度发布');
+  let panel = panelOf(dialog());
+  assert.ok(panel, 'derived 记忆详情出现 owner 审批与修订区');
+  assert.match(nodeText(panel), /owner 审批与修订/);
+  assert.match(nodeText(panel), /系统整理角色仍然不能修改 owner 人工原文/);
+  assert.equal(control('textarea', '详情正文').props.value, '系统提炼：灰度发布。');
+  assert.equal(control('input', '详情置信度').props.value, '0.64');
+  assert.equal(control('input', '详情置信度').props.min, '0');
+  assert.equal(control('input', '详情置信度').props.max, '1');
+  assert.equal(control('input', '不可信说明').props.maxLength, 300);
+  assert.match(action('认可该记忆').props.className, /tluo-mem-btn-primary/);
+  assert.match(action('标记不可信').props.className, /tluo-mem-btn-warn/);
+  assert.match(action('保存正文修正').props.className, /tluo-mem-btn-primary/);
+  assert.match(action('删除该记忆').props.className, /tluo-mem-btn-danger/);
+  assert.equal(findAll(panel, (n) => hasClass(n, 'tluo-mem-btn')).length, 4, '认可、不可信、保存、删除四个操作');
+
+  await setField('input', '详情置信度', '0.12');
+  await setField('input', '不可信说明', '来源过期，仅作线索');
+  await press('标记不可信');
+  assert.deepEqual(backend.calls.ownerReview[0], {
+    id: 'm-derived-detail', expectVersion: 2, decision: 'untrusted', confidence: 0.12, note: '来源过期，仅作线索',
+  });
+  const untrusted = backend.state.memoryItems.find((m) => m.id === 'm-derived-detail');
+  assert.equal(untrusted.version, 3);
+  assert.equal(untrusted.needsReview, false);
+  assert.equal(untrusted.questioned, true);
+  assert.equal(untrusted.questionedBy, 'owner');
+  assert.equal(untrusted.questionedNote, '来源过期，仅作线索');
+  assert.equal(untrusted.validity, 'valid', '标记不可信只举旗，不改有效性');
+  assert.equal(untrusted.confidence, 0.12);
+  let text = nodeText(dialog());
+  assert.match(text, /12% · 较低/, '置信度降低后按既有档位展示');
+  assert.match(text, /有效性\s*有效/);
+  assert.match(text, /待复核\s*否/);
+  assert.match(text, /被举旗\s*是 · 来源：owner/);
+  assert.match(text, /说明：来源过期，仅作线索/);
+  assert.match(text, /版本\s*v3/);
+  assert.match(toastText(backend.harness), /已将该记忆标记为不可信/);
+
+  // 陈旧版本：另一处更新已推进到 v4；旧弹窗提交必须被拒绝、提示原因并刷新列表，不能覆盖新摘要。
+  backend.state.memoryItems[1] = { ...backend.state.memoryItems[1], version: 4, summary: '并发修订后的摘要', updatedAt: NOW + 9000 };
+  await setField('input', '详情置信度', '0.51');
+  await press('认可该记忆');
+  assert.equal(backend.calls.ownerReview[1].expectVersion, 3);
+  assert.match(errorText(), /这条记忆刚被其他操作更新或删除，列表已刷新。请关闭详情后重新打开，再执行操作。/);
+  assert.ok(rows().some((r) => nodeText(r).includes('并发修订后的摘要')), '冲突后列表已重新加载到最新版本');
+  assert.equal(backend.state.memoryItems[1].version, 4, '旧版提交未被写入');
+  assert.equal(backend.state.memoryItems[1].confidence, 0.12);
+  findAll(dialog(), (n) => n.type === 'button' && n.props['aria-label'] === '关闭记忆详情')[0].props.onClick();
+  await backend.harness.flush();
+  assert.equal(dialog(), undefined);
+  openMemory('并发修订后的摘要');
+  assert.match(nodeText(dialog()), /版本\s*v4/, '重新打开后使用刷新后的版本');
+  assert.match(nodeText(dialog()), /被举旗\s*是 · 来源：owner/);
+
+  // 人工记忆：表单校验失败不发 RPC；修正后保存修订，版本推进且原文、摘要、去重关键词、置信度均更新。
+  findAll(dialog(), (n) => n.type === 'button' && n.props['aria-label'] === '关闭记忆详情')[0].props.onClick();
+  await backend.harness.flush();
+  openMemory('人工摘要：发布前确认');
+  panel = panelOf(dialog());
+  assert.ok(panel);
+  assert.equal(control('textarea', '详情正文').props.value, '人工原文：发布前必须由我本人确认。');
+  assert.equal(control('input', '详情摘要').props.value, '人工摘要：发布前确认');
+  assert.equal(control('input', '详情关键词').props.value, '发布，确认');
+  assert.equal(control('input', '详情置信度').props.value, '0.72');
+  await setField('input', '详情置信度', '1.2');
+  await press('认可该记忆');
+  assert.equal(errorText(), '置信度必须是 0 到 1 之间的数字');
+  assert.equal(backend.calls.ownerReview.length, 2, '非法置信度不发送审批请求');
+
+  await setField('textarea', '详情正文', '   ');
+  await press('保存正文修正');
+  assert.equal(errorText(), '正文不能为空');
+  assert.equal(backend.calls.ownerEdit.length, 0, '空正文不发送编辑请求');
+  assert.equal(backend.state.memoryItems[0].version, 3);
+
+  await setField('textarea', '详情正文', '人工修订后的正文：发布前必须由本人确认。');
+  await setField('input', '详情摘要', '修订后的摘要');
+  await setField('input', '详情关键词', '发布，确认, 发布 , 灰度\n上线');
+  await setField('input', '详情置信度', '0.88');
+  await press('保存正文修正');
+  assert.deepEqual(backend.calls.ownerEdit[0], {
+    id: 'm-owner-detail', expectVersion: 3, content: '人工修订后的正文：发布前必须由本人确认。',
+    summary: '修订后的摘要', keywords: ['发布', '确认', '灰度', '上线'], confidence: 0.88,
+  });
+  const edited = backend.state.memoryItems.find((m) => m.id === 'm-owner-detail');
+  assert.equal(edited.version, 4);
+  assert.equal(edited.origin, 'owner');
+  assert.equal(edited.content, '人工修订后的正文：发布前必须由本人确认。');
+  assert.equal(edited.summary, '修订后的摘要');
+  assert.deepEqual(edited.keywords, ['发布', '确认', '灰度', '上线']);
+  assert.equal(edited.confidence, 0.88);
+  text = nodeText(dialog());
+  assert.match(text, /人工修订后的正文：发布前必须由本人确认。/);
+  assert.match(text, /修订后的摘要/);
+  assert.match(text, /88% · 确认正确/);
+  assert.match(text, /关键词\s*发布、确认、灰度、上线/);
+  assert.match(text, /版本\s*v4/);
+  assert.ok(findAll(tree(), (n) => hasClass(n, 'tluo-mem-summary-ellipsis')).map(nodeText).includes('修订后的摘要'), '修订后列表回显新摘要');
+  assert.match(toastText(backend.harness), /记忆正文与修订信息已保存/);
+  assert.equal(control('input', '详情置信度').props.value, '0.88');
+  assert.equal(control('input', '详情关键词').props.value, '发布，确认，灰度，上线');
+
+  // 认可并更新：清待复核和旧举旗，不携带不可信说明；然后再标不可信可按最新版本切回。
+  await setField('input', '详情置信度', '0.95');
+  await press('认可该记忆');
+  assert.deepEqual(backend.calls.ownerReview[2], { id: 'm-owner-detail', expectVersion: 4, decision: 'approve', confidence: 0.95 });
+  let ownerNow = backend.state.memoryItems.find((m) => m.id === 'm-owner-detail');
+  assert.equal(ownerNow.version, 5);
+  assert.equal(ownerNow.confidence, 0.95);
+  assert.equal(ownerNow.needsReview, false);
+  assert.equal(ownerNow.questioned, false);
+  assert.equal(ownerNow.questionedBy, null);
+  assert.equal(ownerNow.questionedNote, null);
+  text = nodeText(dialog());
+  assert.match(text, /95% · 确认正确/);
+  assert.match(text, /待复核\s*否/);
+  assert.match(text, /被举旗\s*否/);
+  assert.match(text, /版本\s*v5/);
+  assert.match(toastText(backend.harness), /已认可该记忆并更新置信度/);
+
+  await setField('input', '详情置信度', '0.25');
+  await press('标记不可信');
+  assert.deepEqual(backend.calls.ownerReview[3], {
+    id: 'm-owner-detail', expectVersion: 5, decision: 'untrusted', confidence: 0.25, note: '',
+  });
+  ownerNow = backend.state.memoryItems.find((m) => m.id === 'm-owner-detail');
+  assert.equal(ownerNow.version, 6);
+  assert.equal(ownerNow.questioned, true);
+  assert.equal(ownerNow.questionedBy, 'owner');
+  assert.equal(ownerNow.questionedNote, 'owner 标记该条记忆不可信');
+  assert.equal(ownerNow.validity, 'valid');
+  text = nodeText(dialog());
+  assert.match(text, /25% · 较低/);
+  assert.match(text, /说明：owner 标记该条记忆不可信/);
+  assert.match(text, /有效性\s*有效/);
+
+  // 删除：取消确认不发请求；确认后只按最新版本物理删除所选记录并清空详情、刷新列表。
+  backend.harness.setConfirm(false);
+  await press('删除该记忆');
+  assert.match(backend.harness.confirmations.at(-1), /永久删除这条人工记忆？/);
+  assert.match(backend.harness.confirmations.at(-1), /修订后的摘要/);
+  assert.match(backend.harness.confirmations.at(-1), /立即物理删除记忆正文及其关联数据/);
+  assert.match(backend.harness.confirmations.at(-1), /无法恢复/);
+  assert.equal(backend.calls.ownerDelete.length, 0, '取消确认不会调用删除');
+  assert.ok(dialog(), '取消后详情仍打开');
+  assert.ok(backend.state.memoryItems.some((m) => m.id === 'm-owner-detail'));
+
+  backend.harness.setConfirm(true);
+  await press('删除该记忆');
+  assert.deepEqual(backend.calls.ownerDelete[0], { id: 'm-owner-detail', confirm: true, expectVersion: 6 });
+  assert.equal(backend.state.memoryItems.some((m) => m.id === 'm-owner-detail'), false);
+  assert.equal(backend.state.manualItems.some((m) => m.id === 'm-owner-detail'), false);
+  assert.equal(dialog(), undefined, '删除成功后详情自动关闭');
+  assert.equal(rows().length, 1);
+  assert.deepEqual(findAll(tree(), (n) => hasClass(n, 'tluo-mem-summary-ellipsis')).map(nodeText), ['并发修订后的摘要']);
+  assert.match(toastText(backend.harness), /记忆已永久删除/);
 });
 if (failures.length > 0) {
   console.error('\n' + failures.length + ' UI test(s) failed; ' + passed + ' passed.');

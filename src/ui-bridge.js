@@ -498,6 +498,58 @@ export function createUiBridge({
       return { id, forgotten: true, cleaned: res.cleaned || {} }
     },
 
+    // owner 对任意一条记忆（人工或系统提炼）的审批、正文修正与物理删除。
+    // 写入都必须带详情读到的版本；系统流程仍无权修改 owner 人工原文。
+    async 'memory.owner.review'(args = {}) {
+      if (!manual || typeof manual.review !== 'function') {
+        throw new Error('owner memory review service is unavailable')
+      }
+      const saved = await manual.review({
+        id: args.id,
+        expectVersion: args.expectVersion,
+        decision: args.decision,
+        confidence: args.confidence,
+        note: args.note,
+      })
+      return catalogMemory(saved)
+    },
+
+    async 'memory.owner.edit'(args = {}) {
+      if (!manual || typeof manual.edit !== 'function') {
+        throw new Error('owner memory edit service is unavailable')
+      }
+      const saved = await manual.edit({
+        id: args.id,
+        expectVersion: args.expectVersion,
+        content: args.content,
+        summary: args.summary,
+        keywords: args.keywords,
+        confidence: args.confidence,
+      })
+      return catalogMemory(saved)
+    },
+
+    async 'memory.owner.delete'(args = {}) {
+      if (!forget || typeof store?.getMemory !== 'function') {
+        throw new Error('owner memory deletion service is unavailable')
+      }
+      const id = String(args.id ?? '').trim()
+      if (!id) throw new Error('memory id is required')
+      if (args.confirm !== true) throw new Error('explicit forget requires confirm: true (this cannot be undone)')
+      if (!Number.isInteger(args.expectVersion) || args.expectVersion < 1) {
+        throw new Error('expectVersion must be a positive integer from the memory being deleted')
+      }
+      const cur = store.getMemory(id)
+      if (!cur) throw new Error(`memory not found: ${id}`)
+      const res = await forget.forget(id, {
+        confirm: true,
+        reason: 'owner-panel-delete',
+        expectVersion: args.expectVersion,
+      })
+      if (!res.forgotten) throw new Error(`memory not deleted: ${id}`)
+      return { id, forgotten: true, cleaned: res.cleaned || {} }
+    },
+
     async 'pinned.list'({ scope, scopeKey } = {}) {
       return (pinned ? pinned.list({ scope, scopeKey }) : []).map((p) => ({
         id: p.id,

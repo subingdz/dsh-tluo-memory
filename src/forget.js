@@ -154,14 +154,31 @@ export function createForgetApi({ store, config = {}, sweeper = null } = {}) {
       return runAutoForget({ store, config, now })
     },
 
-    async forget(memoryId, { confirm = false, reason = '', now = Date.now() } = {}) {
+    async forget(memoryId, { confirm = false, reason = '', now = Date.now(), expectVersion } = {}) {
       const id = String(memoryId ?? '').trim()
       if (!id) throw new Error('memoryId is required')
       if (confirm !== true) {
         throw new Error('explicit forget requires confirm: true (this cannot be undone)')
       }
+      if (expectVersion !== undefined && (!Number.isInteger(expectVersion) || expectVersion < 1)) {
+        throw new Error('expectVersion must be a positive integer from the memory being deleted')
+      }
       const text = String(reason || 'owner-explicit').trim().slice(0, 120) || 'owner-explicit'
-      const res = await store.forgetMemories([id], { mode: 'owner', reason: text, now })
+      const guard = expectVersion === undefined ? null : (cur) => cur.version === expectVersion
+      const res = await store.forgetMemories([id], { mode: 'owner', reason: text, now, guard })
+      if (expectVersion !== undefined && !res.forgotten) {
+        const cur = store.getMemory(id)
+        if (cur && cur.version !== expectVersion) {
+          const err = new Error(
+            `memory ${id} version conflict: expected ${expectVersion} but found ${cur.version}; refusing to delete a newer revision`,
+          )
+          err.code = 'MEMORY_VERSION_CONFLICT'
+          err.memoryId = id
+          err.expectedVersion = expectVersion
+          err.currentVersion = cur.version
+          throw err
+        }
+      }
       return { ...res, forgotten: res.forgotten > 0, memoryId: id }
     },
 
