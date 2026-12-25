@@ -14,10 +14,10 @@ window.__ModuleLoader__.load({
     const { useState, useEffect, useRef, useCallback } = React;
 
     const RPC_URL = '/api/tluo-memory/rpc';
-    const TAB_IDS = ['overview', 'manual', 'pins', 'proposals', 'feedback', 'runs', 'forget', 'config'];
+    const TAB_IDS = ['overview', 'memories', 'pins', 'proposals', 'feedback', 'runs', 'forget', 'config'];
     const TABS = [
       { id: 'overview', label: '总览' },
-      { id: 'manual', label: '人工记忆' },
+      { id: 'memories', label: '记忆' },
       { id: 'pins', label: '置顶' },
       { id: 'proposals', label: '合并申请' },
       { id: 'feedback', label: '反馈观察' },
@@ -33,7 +33,14 @@ window.__ModuleLoader__.load({
     const VALIDITY_LABEL = { valid: '有效', stale: '已过时', invalid: '已失效' };
     const RECALL_LABEL = { active: '常驻 A', passive: '按需 B', unlisted: '未列入索引' };
     const RUN_STATUS = { completed: '已完成', partial: '部分完成', failed: '失败', skipped: '已跳过', running: '运行中', queued: '排队中' };
-    const ROLE_LABEL = { idle: '空闲观察', backlog: '积压整理', timer: '定时巡检' };
+    const ROLE_LABEL = { idle: '会话整理', backlog: '工作区整理', timer: '全库整理' };
+    const DOMAIN_LABEL = { owner: '用户全局（owner）', team: '团队（team）', project: '项目（project）', agent: '智能体（agent）', task: '任务会话（task）' };
+    const ORIGIN_LABEL = { owner: 'owner 人工', derived: 'derived 系统' };
+    const CONFIDENCE_BAND_LABEL = { high: '确认正确', medium: '好像正确', low: '较低' };
+    const EMPTY_FILTER = { q: '', origin: 'all', project: 'all', domain: 'all', timeField: 'updated', timeRange: 'all', confidence: 'all', status: 'all', pinned: false };
+    const PAGE_SIZE_OPTIONS = [5, 10, 20];
+    const DEFAULT_PAGE_SIZE = 10;
+    const BACK_TO_TOP_THRESHOLD = 240;
     async function rpc(action, payload = {}) {
       let response;
       try {
@@ -164,6 +171,128 @@ window.__ModuleLoader__.load({
       }));
     }
 
+    const DUTY_META = [
+      { id: 's1', label: 'S1 主对话旁挂', legend: 'S1 主对话旁挂（检测/审计/核验）' },
+      { id: 'idle', label: '会话整理', legend: 'S2 · 会话整理' },
+      { id: 'backlog', label: '工作区整理', legend: 'S2 · 工作区整理' },
+      { id: 'timer', label: '全库整理', legend: 'S2 · 全库整理' },
+      { id: 'other', label: '其他（未归类）', legend: '其他（未归类）' },
+    ];
+    const STATUS_ROLES = [
+      { id: 'idle', label: '会话整理' },
+      { id: 'backlog', label: '工作区整理' },
+      { id: 'timer', label: '全库整理' },
+    ];
+
+    function clientDayKey(d) {
+      const p = (n) => String(n).padStart(2, '0');
+      return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
+    }
+
+    function recentDayKeys(today, count) {
+      const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(today || ''));
+      const base = m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : new Date();
+      const out = [];
+      for (let i = count - 1; i >= 0; i -= 1) {
+        const d = new Date(base.getFullYear(), base.getMonth(), base.getDate() - i);
+        out.push(clientDayKey(d));
+      }
+      return out;
+    }
+
+    function roleStatus(s2, id, recentRuns) {
+      const snapshot = s2 && s2.snapshot;
+      const slot = snapshot && typeof snapshot === 'object' && snapshot[id] && typeof snapshot[id] === 'object' ? snapshot[id] : null;
+      let last = slot ? Number(slot.lastRun && (slot.lastRun.endedAt || slot.lastRun.startedAt)) || 0 : 0;
+      // 进程内的槽位快照只记本次启动后的运行；重启后从持久化的最近运行补齐上次时间。
+      if (Array.isArray(recentRuns)) {
+        for (const run of recentRuns) {
+          if (!run || run.role !== id) continue;
+          const at = Number(run.endedAt || run.startedAt) || 0;
+          if (at > last) last = at;
+        }
+      }
+      if (!slot) return { text: '未知', tone: 'unknown', last, error: '', known: false };
+      const busy = slot.busy === true;
+      const queued = Math.max(0, Number(slot.queued) || 0);
+      const error = typeof slot.lastError === 'string' ? slot.lastError : '';
+      if (busy) return { text: queued > 0 ? '运行中 · 排队 ' + queued : '运行中', tone: 'busy', last, error, known: true };
+      if (queued > 0) return { text: '排队 ' + queued + ' 项', tone: 'queued', last, error, known: true };
+      if (error) return { text: '上次异常', tone: 'bad', last, error, known: true };
+      return { text: '空闲', tone: 'idle', last, error, known: true };
+    }
+
+    /** 总览顶部常驻的一行：三项自动整理的活跃/排队状态与各自上次运行时间。 */
+    function RoleStatusStrip({ s2, recentRuns }) {
+      return h('div', { className: 'tluo-mem-status-strip', 'aria-label': '自动整理运行状态' },
+        h('span', { className: 'tluo-mem-status-strip-title' }, '自动整理'),
+        STATUS_ROLES.map((role) => {
+          const info = roleStatus(s2, role.id, recentRuns);
+          const title = role.label + '：' + info.text + (!info.known ? '（当前进程未提供该任务状态）' : '') + (info.last ? '；上次运行 ' + fmtDate(info.last) : '；尚无运行记录') + (info.error ? '；' + info.error : '');
+          return h('span', { className: 'tluo-mem-status-role', key: role.id, title },
+            h('span', { className: 'tluo-mem-status-role-name' }, role.label),
+            h('span', { className: 'tluo-mem-status-state tluo-mem-status-' + info.tone },
+              h('span', { className: 'tluo-mem-status-dot', 'aria-hidden': 'true' }),
+              info.text),
+            h('span', { className: 'tluo-mem-status-last' }, '上次运行 ' + (info.last ? fmtAgo(info.last) : '从未')));
+        }));
+    }
+
+    /**
+     * 模型用量卡内的最近 7 天每日用量柱状图。每根柱子按整理任务堆叠；
+     * 今天取账本活值，过去的天取后端持久化的 history，不用当前内存倒推历史。
+     */
+    function DailyUsageChart({ usage }) {
+      const u = usage || {};
+      const today = /^\d{4}-\d{2}-\d{2}$/.test(String(u.day || '')) ? u.day : clientDayKey(new Date());
+      const history = u.history && typeof u.history === 'object' ? u.history : {};
+      const rows = recentDayKeys(today, 7).map((day) => {
+        const todayRow = day === today;
+        const entry = history[day] || {};
+        const total = todayRow ? { calls: Number(u.calls) || 0, tokens: Number(u.tokens) || 0 } : (entry.total || { calls: 0, tokens: 0 });
+        const byDuty = todayRow ? (u.byDuty || {}) : (entry.byDuty || {});
+        const tokens = Math.max(0, Number(total.tokens) || 0);
+        return { day, tokens, calls: Math.max(0, Number(total.calls) || 0), byDuty, today: todayRow };
+      });
+      const maxTokens = Math.max(1, ...rows.map((r) => r.tokens));
+      const shownDuties = DUTY_META.filter((d) => d.id !== 'other' || rows.some((r) => Number(r.byDuty && r.byDuty.other && r.byDuty.other.tokens) > 0));
+      for (const row of rows) row.height = row.tokens > 0 ? Math.max(2, Math.round((row.tokens / maxTokens) * 10000) / 100) : 0;
+      const describe = (row) => {
+        const parts = DUTY_META.map((d) => {
+          const c = row.byDuty && row.byDuty[d.id] || {};
+          const t = Math.max(0, Number(c.tokens) || 0);
+          return t > 0 ? d.label + ' ' + fmtTokens(t) + ' tokens（' + fmtCount(c.calls) + ' 次）' : '';
+        }).filter(Boolean);
+        return row.day + '：' + fmtTokens(row.tokens) + ' tokens，' + fmtCount(row.calls) + ' 次模型调用' + (parts.length ? '；' + parts.join('；') : '');
+      };
+      return h('section', { className: 'tluo-mem-usage-chart', 'aria-label': 'token用量' },
+        h('div', { className: 'tluo-mem-usage-chart-head' },
+          h('h5', { className: 'tluo-mem-usage-chart-title' }, 'token用量'),
+          h('div', { className: 'tluo-mem-muted tluo-mem-small' }, '最近 7 天按整理任务堆叠，只统计记忆插件的模型调用；主对话自己的模型调用不在其中。')),
+        h('div', { className: 'tluo-mem-chart', role: 'list', 'aria-label': 'token用量柱状图，最近 7 天' },
+          rows.map((row) => h('div', { className: 'tluo-mem-chart-day' + (row.today ? ' tluo-mem-chart-today' : ''), role: 'listitem', tabIndex: 0, key: row.day, title: describe(row), 'aria-label': describe(row) },
+            h('div', { className: 'tluo-mem-chart-total' }, row.tokens > 0 ? fmtTokens(row.tokens) : '0'),
+            h('div', { className: 'tluo-mem-chart-track' },
+              row.tokens > 0
+                ? h('div', { className: 'tluo-mem-chart-bar', style: { height: row.height + '%' } },
+                    DUTY_META.map((d) => {
+                      const c = row.byDuty && row.byDuty[d.id] || {};
+                      const t = Math.max(0, Number(c.tokens) || 0);
+                      const tip = row.day + ' · ' + d.label + '：' + fmtTokens(t) + ' tokens（' + fmtCount(c.calls) + ' 次）';
+                      return t > 0
+                        ? h('span', { key: d.id, className: 'tluo-mem-chart-seg tluo-mem-duty-' + d.id, style: { height: (t / row.tokens * 100) + '%' }, title: tip, 'aria-label': tip })
+                        : null;
+                    }))
+                : null),
+            h('div', { className: 'tluo-mem-chart-date' }, row.today ? '今天' : row.day.slice(5)))),
+        ),
+        !rows.some((r) => r.tokens > 0) ? h('div', { className: 'tluo-mem-muted tluo-mem-small' }, '最近 7 天尚无记忆模型调用。') : null,
+        h('div', { className: 'tluo-mem-chart-legend', 'aria-label': '整理任务颜色图例' },
+          shownDuties.map((d) => h('span', { className: 'tluo-mem-chart-legend-item', key: d.id },
+            h('span', { className: 'tluo-mem-chart-swatch tluo-mem-duty-' + d.id, 'aria-hidden': 'true' }),
+            d.legend))));
+    }
+
     function clamp01Text(v) {
       const s = String(v ?? '').trim();
       if (s === '') return '';
@@ -271,11 +400,20 @@ window.__ModuleLoader__.load({
         children);
     }
 
-    function Stat({ label, value, hint, tone }) {
-      return h('div', { className: 'tluo-mem-stat' + (tone ? ' tluo-mem-stat-' + tone : '') },
+    function Stat({ label, value, hint, tone, onClick, actionLabel }) {
+      const cls = 'tluo-mem-stat' + (tone ? ' tluo-mem-stat-' + tone : '') + (onClick ? ' tluo-mem-stat-clickable' : '');
+      const content = [
         h('div', { className: 'tluo-mem-stat-label' }, label),
         h('div', { className: 'tluo-mem-stat-value' }, value),
-        hint ? h('div', { className: 'tluo-mem-muted tluo-mem-small' }, hint) : null);
+        hint ? h('div', { className: 'tluo-mem-muted tluo-mem-small' }, hint) : null,
+        onClick ? h('div', { className: 'tluo-mem-stat-action', 'aria-hidden': 'true' }, (actionLabel || '查看') + ' →') : null,
+      ];
+      if (!onClick) return h('div', { className: cls }, content);
+      return h('button', {
+        type: 'button', className: cls, onClick,
+        title: actionLabel ? (label + '：' + actionLabel) : ('查看' + label),
+        'aria-label': label + ' ' + value + (actionLabel ? '，' + actionLabel : '，点击查看'),
+      }, content);
     }
 
     function Field({ label, hint, children }) {
@@ -317,11 +455,16 @@ window.__ModuleLoader__.load({
       const preview = forget.preview || { count: 0 };
       const timer = forget.timer;
       const s2 = data.s2 || {};
-      const lastRun = s2.lastRun;
-      const state = s2.state || {};
       const usage = s2.usage || {};
       const monthUsage = usage.monthTotal || {};
+      const equivalent = usage.equivalent || {};
+      const plannedDay = (usage.planned && usage.planned.day) || {};
+      const plannedMonth = (usage.planned && usage.planned.month) || {};
+      const guardHint = '今日折算用量 ' + fmtTokens(equivalent.day || 0) + '，预期约 ' + fmtTokens(plannedDay.units || plannedDay.tokens || 0) +
+        '；本月折算 ' + fmtTokens(equivalent.month || 0) + '，预期约 ' + fmtTokens(plannedMonth.units || plannedMonth.tokens || 0) +
+        '（等效输入 token）。按未缓存输入×1、缓存读×0.25、缓存写×1.25、输出×5 折算；这是识别异常用的保守估计，不等同模型服务商实际账单。大幅偏高时暂停记忆模型调用。';
       return h('div', { className: 'tluo-mem-stack' },
+        h(RoleStatusStrip, { s2, recentRuns: data.recentRuns }),
         !s2.autoTriggers || !s2.enabled
           ? h('div', { className: 'tluo-mem-banner tluo-mem-banner-warn' },
               h('strong', null, '自动整理当前未完全开启。'),
@@ -337,37 +480,26 @@ window.__ModuleLoader__.load({
         !data.config.s2ForgetSweepEnabled
           ? h('div', { className: 'tluo-mem-banner tluo-mem-banner-warn' }, '每日自动遗忘定时器已关闭；只有手动清理或整理收尾会做自动遗忘。')
           : null,
-        h('div', { className: 'tluo-mem-grid' },
-          h(Stat, { label: '记忆总数', value: stats.memories ?? '—', hint: '仍保存在库中的全部记忆记录' }),
-          h(Stat, { label: '候选总数', value: stats.candidates ?? '—', hint: 'S1 产生的候选（含已审与非 pending）' }),
-          h(Stat, { label: '待审候选', value: stats.pending ?? 0, hint: '尚未由判定或 S2 处理的候选', tone: (stats.pending || 0) > 0 ? 'warn' : '' }),
-          h(Stat, { label: '人工记忆', value: owner.active ?? 0, hint: '有效 ' + (owner.active ?? 0) + ' / 全部 ' + (owner.total ?? 0) + '，仅显式 origin=owner', tone: 'info' }),
-          h(Stat, { label: '置顶提示', value: (data.pins && data.pins.total) ?? 0, hint: '独立于记忆，按 scope 注入常驻块' }),
-          h(Stat, { label: '待审批合并', value: proposals.pending ?? 0, hint: '已批准 ' + (proposals.approved ?? 0) + ' / 已驳回 ' + (proposals.rejected ?? 0), tone: (proposals.pending || 0) > 0 ? 'warn' : '' }),
-          h(Stat, { label: '可自动清理', value: preview.count ?? 0, hint: '已退场 derived 且满 ' + (forget.retentionDays ?? 30) + ' 天，尚未删除', tone: (preview.count || 0) > 0 ? 'warn' : '' }),
-          h(Stat, { label: '待处理举旗/复核', value: (data.flagged || []).length, hint: '只统计仍有效、未归档、未合并的条目' })),
-        h(Card, { title: '最近一次整理', sub: lastRun ? fmtDate(lastRun.startedAt) + ' · ' + fmtDuration((lastRun.endedAt || Date.now()) - lastRun.startedAt) : '尚无本次进程内整理记录',
-          actions: h(Btn, { size: 'sm', onClick: () => openTab('runs') }, '整理运行') },
-          lastRun
-            ? h('div', { className: 'tluo-mem-stack-sm' },
-                h('div', { className: 'tluo-mem-row' },
-                  h('div', null, h(Badges, { items: [[ROLE_LABEL[lastRun.role] || lastRun.role || '整理', 'info'], [RUN_STATUS[lastRun.status] || lastRun.status || '—', lastRun.status === 'completed' ? 'good' : lastRun.status === 'failed' ? 'bad' : 'warn']] })),
-                  h('span', { className: 'tluo-mem-muted tluo-mem-small' }, lastRun.runId || '')),
-                h('div', { className: 'tluo-mem-small' }, '改动 ' + (lastRun.changes ?? 0) + ' 条 · 产生发现 ' + (lastRun.findings ?? 0) + ' 条' + (lastRun.detail ? ' · ' + lastRun.detail : '')),
-                h('div', { className: 'tluo-mem-muted tluo-mem-small' }, '本次用量：' + usageLine(lastRun.usage)))
-            : h('div', { className: 'tluo-mem-muted' }, '整理任务尚未在本进程运行，或历史运行尚未加载。可到「整理运行」查看最近运行。'),
-          h('div', { className: 'tluo-mem-kv tluo-mem-small tluo-mem-muted' },
-            h('span', null, '上次巡检 ' + fmtAgo(state.lastFullScanAt)),
-            h('span', null, '上次积压检查 ' + fmtAgo(state.lastBacklogScanAt)),
-            h('span', null, '上次空闲检查 ' + fmtAgo(state.lastIdleScanAt)),
-            state.lastCollectError ? h('span', { className: 'tluo-mem-text-bad' }, '采集错误：' + state.lastCollectError) : null)),
-        h(Card, { title: '模型用量（按环节）', sub: '仅统计记忆插件的模型调用；主整理的一次调用按其实际选择的工具归因，上下文压缩按 summary 事件单独记账。' },
+        h('section', { className: 'tluo-mem-memory-bubbles', 'aria-label': '记忆总览' },
+          h('div', { className: 'tluo-mem-memory-bubbles-title' }, '记忆总览'),
+          h('div', { className: 'tluo-mem-grid' },
+            h(Stat, { label: '记忆总数', value: stats.memories ?? '—', hint: '仍保存在库中的全部记忆记录', actionLabel: '查看全部记忆', onClick: () => openTab('memories', {}) }),
+            h(Stat, { label: '候选总数', value: stats.candidates ?? '—', hint: 'S1 产生的候选（含已审与非 pending）', actionLabel: '前往整理运行', onClick: () => openTab('runs') }),
+            h(Stat, { label: '待审候选', value: stats.pending ?? 0, hint: '尚未由判定或 S2 处理的候选', tone: (stats.pending || 0) > 0 ? 'warn' : '', actionLabel: '前往整理运行', onClick: () => openTab('runs') }),
+            h(Stat, { label: '人工记忆', value: owner.active ?? 0, hint: '有效 ' + (owner.active ?? 0) + ' / 全部 ' + (owner.total ?? 0) + '，仅显式 origin=owner', tone: 'info', actionLabel: '筛选有效人工记忆', onClick: () => openTab('memories', { origin: 'owner', status: 'active' }) }),
+            h(Stat, { label: '置顶提示', value: (data.pins && data.pins.total) ?? 0, hint: '独立于记忆的常驻提示，按 scope 注入', actionLabel: '筛选查看置顶提示', onClick: () => openTab('memories', { pinned: true }) }),
+            h(Stat, { label: '待审批合并', value: proposals.pending ?? 0, hint: '已批准 ' + (proposals.approved ?? 0) + ' / 已驳回 ' + (proposals.rejected ?? 0), tone: (proposals.pending || 0) > 0 ? 'warn' : '', actionLabel: '查看合并申请', onClick: () => openTab('proposals') }),
+            h(Stat, { label: '可自动清理', value: preview.count ?? 0, hint: '已退场 derived 且满 ' + (forget.retentionDays ?? 30) + ' 天，尚未删除', tone: (preview.count || 0) > 0 ? 'warn' : '', actionLabel: '筛出可自动清理记忆', onClick: () => openTab('memories', { status: 'forget' }) }),
+            h(Stat, { label: '待处理举旗/复核', value: (data.flagged || []).length, hint: '只统计仍有效、未归档、未合并的条目', actionLabel: '筛出待举旗/复核记忆', onClick: () => openTab('memories', { status: 'flagged' }) }))),
+        h(Card, { title: '模型用量', sub: '仅统计记忆插件的模型调用；主整理的一次调用按其实际选择的工具归因，上下文压缩按 summary 事件单独记账。' },
           h('div', { className: 'tluo-mem-grid' },
             h(Stat, { label: '今日用量', value: fmtTokens(usage.tokens) + ' tokens', hint: usageLine(usage), tone: usage.paused ? 'warn' : '' }),
             h(Stat, { label: '本月用量', value: fmtTokens(monthUsage.tokens) + ' tokens', hint: usageLine(monthUsage) }),
-            h(Stat, { label: '日实际 / 预期', value: usage.ratio && usage.ratio.day ? usage.ratio.day + ' 倍' : '尚无预期', hint: '今日预期约 ' + fmtTokens(usage.planned && usage.planned.day && usage.planned.day.tokens) + ' tokens；月预期约 ' + fmtTokens(usage.planned && usage.planned.month && usage.planned.month.tokens) + ' tokens。大幅偏离时暂停记忆模型调用。', tone: usage.paused ? 'bad' : '' })),
-          h('div', { className: 'tluo-mem-muted tluo-mem-small' }, (usage.day || '今日') + ' 各环节用量（本月 ' + (usage.month || '—') + ' 对照）'),
-          h(UsageKinds, { daily: usage.byKind, monthly: usage.monthByKind })),
+            h(Stat, { label: '折算用量 / 预期', value: usage.ratio && usage.ratio.day ? usage.ratio.day + ' 倍' : '尚无预期', hint: guardHint, tone: usage.paused ? 'bad' : '' })),
+          h(DailyUsageChart, { usage }),
+          h('div', { className: 'tluo-mem-usage-kinds' },
+            h('div', { className: 'tluo-mem-muted tluo-mem-small' }, (usage.day || '今日') + ' 各环节用量（本月 ' + (usage.month || '—') + ' 对照）'),
+            h(UsageKinds, { daily: usage.byKind, monthly: usage.monthByKind }))),
         h(Card, { title: '自动遗忘定时器', sub: '独立于 S2 的纯程序维护，不调用模型；你不需要打开会话或整理即可触发。',
           actions: h(Btn, { size: 'sm', onClick: () => openTab('forget') }, '遗忘清理') },
           timer
@@ -386,24 +518,272 @@ window.__ModuleLoader__.load({
                   h('div', { className: 'tluo-mem-list-item', key: m.id }, h(MemoryBody, { m, compact: true }))))));
     }
 
-    // ------------------------------------------------------------------ 人工记忆
+    // ------------------------------------------------------------------ 记忆查询与人工维护
     function emptyManualForm(workspaces) {
       return { id: '', scope: 'workspace', scopeKey: (workspaces && workspaces[0] && workspaces[0].path) || '', content: '', summary: '', keywords: '', confidence: '0.6' };
     }
 
-    function ManualTab({ data, refresh, flash }) {
+    function confidenceBand(value) {
+      const n = Number(value);
+      if (!Number.isFinite(n)) return '';
+      if (n >= 0.8) return 'high';
+      if (n >= 0.6) return 'medium';
+      return 'low';
+    }
+
+    function isActiveMemory(m) {
+      return !!m && !m.mergedInto && !m.archivedAt && m.validity !== 'invalid' && m.validity !== 'stale';
+    }
+
+    function memoryStatusText(m) {
+      const parts = [];
+      if (m.mergedInto) parts.push('已合并');
+      if (m.archivedAt) parts.push('已归档');
+      if (m.validity === 'invalid') parts.push('已失效');
+      else if (m.validity === 'stale') parts.push('已过时');
+      else if (!m.mergedInto && !m.archivedAt) parts.push('有效');
+      if (m.needsReview) parts.push('待复核');
+      if (m.questioned) parts.push('被举旗');
+      return parts.join(' · ');
+    }
+
+    function timeRangeFloor(range, now) {
+      const day = 86400000;
+      if (range === 'today') {
+        const d = new Date(now);
+        d.setHours(0, 0, 0, 0);
+        return d.getTime();
+      }
+      const days = { '7d': 7, '30d': 30, '90d': 90 }[range];
+      return days ? now - days * day : null;
+    }
+
+    function filterMemories(items, filters, forgetIds, now) {
+      const q = String(filters.q || '').trim().toLowerCase();
+      const floor = filters.timeRange === 'all' ? null : timeRangeFloor(filters.timeRange, now);
+      return items.filter((m) => {
+        if (q) {
+          const haystack = [m.id, m.summary, m.content, m.domainKey, (m.keywords || []).join(' '), m.questionedNote]
+            .map((v) => String(v || '')).join('\n').toLowerCase();
+          if (!haystack.includes(q)) return false;
+        }
+        const origin = m.origin === 'owner' ? 'owner' : 'derived';
+        if (filters.origin !== 'all' && origin !== filters.origin) return false;
+        if (filters.domain !== 'all' && m.domain !== filters.domain) return false;
+        if (filters.project !== 'all') {
+          if (filters.project === '__no_domain_key__') {
+            if (m.domainKey) return false;
+          } else if ((m.domainKey || '') !== filters.project) return false;
+        }
+        if (floor !== null) {
+          const ts = Number(filters.timeField === 'created' ? m.createdAt : m.updatedAt);
+          if (!Number.isFinite(ts) || ts < floor) return false;
+        }
+        if (filters.confidence !== 'all' && confidenceBand(m.confidence) !== filters.confidence) return false;
+        switch (filters.status) {
+          case 'all': return true;
+          case 'active': return isActiveMemory(m);
+          case 'flagged': return isActiveMemory(m) && !!(m.needsReview || m.questioned);
+          case 'forget': return forgetIds.has(m.id);
+          case 'archived': return !!m.archivedAt;
+          case 'merged': return !!m.mergedInto;
+          case 'invalid': return m.validity === 'invalid';
+          case 'stale': return m.validity === 'stale';
+          default: return true;
+        }
+      });
+    }
+
+    function filterPins(items, filters, now) {
+      const q = String(filters.q || '').trim().toLowerCase();
+      const floor = filters.timeRange === 'all' ? null : timeRangeFloor(filters.timeRange, now);
+      return items.filter((p) => {
+        if (q) {
+          const haystack = [p.id, p.content, p.scope, SCOPE_LABEL[p.scope], p.scopeKey]
+            .map((v) => String(v || '')).join('\n').toLowerCase();
+          if (!haystack.includes(q)) return false;
+        }
+        if (floor !== null) {
+          const ts = Number(filters.timeField === 'created' ? p.createdAt : (p.updatedAt || p.createdAt));
+          if (!Number.isFinite(ts) || ts < floor) return false;
+        }
+        return true;
+      });
+    }
+
+    function MemoryDetailDialog({ memory, onClose }) {
+      if (!memory) return null;
+      const m = memory;
+      const pin = m.recordKind === 'pin';
+      const rows = pin ? [
+        ['类型', '置顶提示 · 独立于记忆表的常驻指令'],
+        ['作用范围', SCOPE_LABEL[m.scope] || m.scope || '—'],
+        ['项目 / 范围键', m.scope === 'global' ? '所有会话' : (m.scopeKey || '—')],
+        ['创建时间', fmtDate(m.createdAt)],
+        ['更新时间', fmtDate(m.updatedAt)],
+      ] : [
+        ['来源', m.origin === 'owner' ? 'owner · 人工录入' : 'derived · 系统提炼'],
+        ['领域', DOMAIN_LABEL[m.domain] || m.domain || '—'],
+        ['项目 / 范围键', m.domainKey || '—'],
+        ['置信度', fmtPercent(m.confidence) + (confidenceBand(m.confidence) ? ' · ' + CONFIDENCE_BAND_LABEL[confidenceBand(m.confidence)] : '')],
+        ['有效性', VALIDITY_LABEL[m.validity] || '有效'],
+        ['待复核', m.needsReview ? '是' : '否'],
+        ['被举旗', m.questioned
+          ? '是' + (m.questionedBy ? ' · 来源：' + m.questionedBy : '') + (m.questionedAt ? ' · ' + fmtDate(m.questionedAt) : '') + (m.questionedNote ? '\n说明：' + m.questionedNote : '')
+          : '否'],
+        ['显著性', fmtPercent(m.salience)],
+        ['召回档位', RECALL_LABEL[m.recall] || m.recall || '未列入索引'],
+        ['版本', 'v' + (m.version || 1)],
+        ['关键词', (m.keywords || []).length ? m.keywords.join('、') : '—'],
+        ['创建时间', fmtDate(m.createdAt)],
+        ['更新时间', fmtDate(m.updatedAt)],
+      ];
+      if (m.salienceNote) rows.push(['显著性说明', m.salienceNote]);
+      if (m.archivedAt) rows.push(['归档', fmtDate(m.archivedAt) + (m.archivedReason ? ' · ' + m.archivedReason : '')]);
+      else if (m.archivedReason) rows.push(['归档原因', m.archivedReason]);
+      if (m.mergedInto) rows.push(['已合并至', m.mergedInto]);
+      if (m.duplicateOf) rows.push(['重复条目标记', m.duplicateOf]);
+      if (m.migratedFrom || m.migratedAt) {
+        rows.push(['迁移记录', [m.migratedFrom ? '来自 ' + m.migratedFrom : '', m.migratedAt ? fmtDate(m.migratedAt) : ''].filter(Boolean).join(' · ')]);
+      }
+      const p = m.provenance;
+      if (p && (p.sessionId || p.seqStart != null || p.seqEnd != null)) {
+        rows.push(['来源会话与序号', (p.sessionId || '—') + ' · seq ' + (p.seqStart ?? '—') + '–' + (p.seqEnd ?? '—')]);
+      }
+      return h('div', {
+        className: 'tluo-mem-modal-backdrop',
+        onClick: (e) => { if (e && e.target === e.currentTarget) onClose(); },
+      },
+        h('div', {
+          className: 'tluo-mem-modal', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'tluo-mem-detail-title',
+          onClick: (e) => { if (e && typeof e.stopPropagation === 'function') e.stopPropagation(); },
+        },
+          h('div', { className: 'tluo-mem-modal-head' },
+            h('div', { className: 'tluo-mem-modal-title-wrap' },
+              h('div', { className: 'tluo-mem-small tluo-mem-muted' }, pin ? '置顶详情' : '记忆详情'),
+              h('h3', { className: 'tluo-mem-modal-title', id: 'tluo-mem-detail-title' }, pin ? (m.content || '（空）') : (m.summary || '（无摘要）')),
+              h('div', { className: 'tluo-mem-mono tluo-mem-small tluo-mem-muted' }, m.id)),
+            h('button', { type: 'button', className: 'tluo-mem-modal-close', onClick: onClose, 'aria-label': pin ? '关闭置顶详情' : '关闭记忆详情', title: '关闭', autoFocus: true }, '×')),
+          h('div', { className: 'tluo-mem-modal-body' },
+            h('div', { className: 'tluo-mem-chips' }, (pin ? [['置顶提示', 'info'], [SCOPE_LABEL[m.scope] || m.scope, 'neutral']] : memoryBadges(m)).map((it, i) => h(Chip, { key: i, tone: it[1] }, it[0]))),
+            h('section', { className: 'tluo-mem-detail-section' },
+              h('h4', { className: 'tluo-mem-detail-heading' }, '正文'),
+              h('div', { className: 'tluo-mem-detail-content' }, m.content || '（空）')),
+            h('dl', { className: 'tluo-mem-detail-grid' },
+              rows.map((row, i) => h('div', { className: 'tluo-mem-detail-row', key: i },
+                h('dt', null, row[0]),
+                h('dd', null, row[1])))))));
+    }
+
+    function MemoryPager({ page, pages, total, pageSize, onPage, onPageSize }) {
+      const first = (page - 1) * pageSize + 1;
+      const last = Math.min(total, page * pageSize);
+      return h('div', { className: 'tluo-mem-pager', role: 'navigation', 'aria-label': '记忆列表分页' },
+        h('div', { className: 'tluo-mem-pager-info' },
+          h('span', { className: 'tluo-mem-pager-count' }, '第 ' + page + ' / ' + pages + ' 页 · 共 ' + total + ' 条'),
+          h('span', { className: 'tluo-mem-pager-range tluo-mem-muted' }, '当前显示第 ' + first + '–' + last + ' 条')),
+        h('div', { className: 'tluo-mem-pager-controls' },
+          h('label', { className: 'tluo-mem-pager-size' }, '每页',
+            h('select', {
+              className: 'tluo-mem-input tluo-mem-pager-select', 'aria-label': '每页条数', value: String(pageSize),
+              onChange: (e) => onPageSize(Number(e.target.value)),
+            }, PAGE_SIZE_OPTIONS.map((n) => h('option', { key: n, value: String(n) }, String(n)))),
+            '条'),
+          h(Btn, { size: 'sm', onClick: () => onPage(page - 1), disabled: page <= 1, title: '上一页' }, '上一页'),
+          h('span', { className: 'tluo-mem-pager-page', 'aria-current': 'page' }, String(page)),
+          h(Btn, { size: 'sm', onClick: () => onPage(page + 1), disabled: page >= pages, title: '下一页' }, '下一页')));
+    }
+
+    function scrollingAncestor(node) {
+      if (!node || typeof window === 'undefined') return null;
+      let parent = node.parentElement || null;
+      while (parent) {
+        let overflowY = '';
+        try {
+          const style = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(parent) : parent.style;
+          overflowY = String((style && style.overflowY) || '');
+        } catch (err) {
+          overflowY = '';
+        }
+        if (overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay') return parent;
+        parent = parent.parentElement || null;
+      }
+      return null;
+    }
+
+    function BackToTop({ anchorRef, resetKey }) {
+      const targetRef = useRef(null);
+      const [shown, setShown] = useState(false);
+
+      useEffect(() => {
+        const root = anchorRef && anchorRef.current;
+        if (!root || typeof window === 'undefined') return undefined;
+        const target = scrollingAncestor(root);
+        targetRef.current = target;
+        const host = target || window;
+        if (typeof host.addEventListener !== 'function') return undefined;
+        const measure = () => {
+          const top = target
+            ? Number(target.scrollTop) || 0
+            : Math.max(Number(window.scrollY) || 0, Number(window.pageYOffset) || 0);
+          setShown(top > BACK_TO_TOP_THRESHOLD);
+        };
+        host.addEventListener('scroll', measure, { passive: true });
+        measure();
+        return () => {
+          if (typeof host.removeEventListener === 'function') host.removeEventListener('scroll', measure);
+        };
+      }, [anchorRef, resetKey]);
+
+      function backToTop() {
+        const target = targetRef.current;
+        let reduceMotion = false;
+        try {
+          reduceMotion = typeof window.matchMedia === 'function'
+            && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        } catch (err) {
+          reduceMotion = false;
+        }
+        const behavior = reduceMotion ? 'auto' : 'smooth';
+        try {
+          if (target) {
+            if (typeof target.scrollTo === 'function') target.scrollTo({ top: 0, behavior });
+            else target.scrollTop = 0;
+          } else if (typeof window.scrollTo === 'function') {
+            window.scrollTo({ top: 0, behavior });
+          }
+        } catch (err) {
+          if (target) target.scrollTop = 0;
+        }
+        setShown(false);
+      }
+
+      if (!shown) return null;
+      return h('button', {
+        type: 'button', className: 'tluo-mem-back-top', title: '返回页面顶部', 'aria-label': '返回顶部', onClick: backToTop,
+      }, h('span', { className: 'tluo-mem-back-top-arrow', 'aria-hidden': 'true' }, '↑'), '返回顶部');
+    }
+
+    function MemoriesTab({ data, refresh, flash, initialFilter }) {
       const [items, setItems] = useState([]);
       const [loading, setLoading] = useState(true);
       const [error, setError] = useState('');
+      const [pins, setPins] = useState([]);
+      const [pinsLoading, setPinsLoading] = useState(false);
+      const [pinsError, setPinsError] = useState('');
       const [form, setForm] = useState(null);
       const [busy, setBusy] = useState(false);
+      const [filters, setFilters] = useState(() => ({ ...EMPTY_FILTER, ...(initialFilter || {}) }));
+      const [detail, setDetail] = useState(null);
+      const [page, setPage] = useState(1);
+      const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
       const workspaces = data.workspaces || [];
 
       const load = useCallback(async () => {
         setLoading(true);
         setError('');
         try {
-          setItems(await rpc('manual.list'));
+          setItems(await rpc('memory.list'));
         } catch (err) {
           setError((err && err.message) || String(err));
         } finally {
@@ -411,6 +791,19 @@ window.__ModuleLoader__.load({
         }
       }, []);
       useEffect(() => { load(); }, [load]);
+      const loadPins = useCallback(async () => {
+        setPinsLoading(true);
+        setPinsError('');
+        try {
+          const rows = await rpc('pinned.list');
+          setPins(Array.isArray(rows) ? rows : []);
+        } catch (err) {
+          setPinsError((err && err.message) || String(err));
+        } finally {
+          setPinsLoading(false);
+        }
+      }, []);
+      useEffect(() => { if (filters.pinned) loadPins(); }, [filters.pinned, loadPins]);
 
       const set = (key, value) => setForm((f) => ({ ...f, [key]: value }));
       const openCreate = () => setForm(emptyManualForm(workspaces));
@@ -468,15 +861,150 @@ window.__ModuleLoader__.load({
         }
       }
 
+      function setFilter(key, value) {
+        setFilters((prev) => ({ ...prev, [key]: value }));
+        setPage(1);
+      }
+      function togglePinnedOnly() {
+        const next = !filters.pinned;
+        // 置顶条目没有来源、领域、置信度、状态等记忆字段；切换时只保留适用于两者的关键词与时间。
+        setFilters((prev) => ({
+          ...EMPTY_FILTER, pinned: next,
+          q: prev.q, timeField: prev.timeField, timeRange: prev.timeRange,
+        }));
+        setDetail(null);
+        setPage(1);
+      }
+      const now = Date.now();
+      const forgetIds = new Set((data.forget && data.forget.preview && data.forget.preview.ids) || []);
+      const filtered = filters.pinned ? filterPins(pins, filters, now) : filterMemories(items, filters, forgetIds, now);
+      const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+      const currentPage = Math.min(Math.max(1, page), totalPages);
+      const visible = filtered.slice((currentPage - 1) * pageSize, currentPage * pageSize);
+      const projectKeys = Array.from(new Set(items.map((m) => m.domainKey).filter(Boolean)))
+        .sort((a, b) => String(a).localeCompare(String(b), 'zh-CN'));
+      const filtering = Object.keys(EMPTY_FILTER).some((k) => filters[k] !== EMPTY_FILTER[k]);
+      const option = (value, label) => h('option', { key: value, value }, label);
+      const resetFilters = () => { setFilters({ ...EMPTY_FILTER }); setPage(1); };
+      const changePageSize = (value) => {
+        if (!PAGE_SIZE_OPTIONS.includes(value)) return;
+        setPageSize(value);
+        setPage(1);
+      };
+      const goPage = (next) => setPage(Math.min(Math.max(1, next), totalPages));
+      useEffect(() => {
+        if (page !== currentPage) setPage(currentPage);
+      }, [page, currentPage]);
+      const activeLoading = filters.pinned ? pinsLoading : loading;
+      const activeError = filters.pinned ? pinsError : error;
+      const refreshActive = () => (filters.pinned ? loadPins() : load());
+      const pinRow = (p) => {
+        const scopeTextValue = SCOPE_LABEL[p.scope] || p.scope || '—';
+        const rangeText = p.scope === 'global' ? '所有会话' : (p.scopeKey || '—');
+        return h('tr', { key: p.id, className: 'tluo-mem-query-row tluo-mem-query-row-pinned' },
+          h('td', { className: 'tluo-mem-col-origin' }, h('span', { className: 'tluo-mem-origin-badge tluo-mem-origin-pinned' }, '置顶')),
+          h('td', { className: 'tluo-mem-col-domain' }, h('span', { className: 'tluo-mem-cell-ellipsis', title: scopeTextValue }, scopeTextValue)),
+          h('td', { className: 'tluo-mem-col-project' }, h('span', { className: 'tluo-mem-cell-ellipsis', title: rangeText }, rangeText)),
+          h('td', { className: 'tluo-mem-col-summary' }, h('span', { className: 'tluo-mem-cell-ellipsis tluo-mem-summary-ellipsis', title: p.content || p.id }, p.content || '（空）')),
+          h('td', { className: 'tluo-mem-col-confidence' }, '—'),
+          h('td', { className: 'tluo-mem-col-status' }, h('span', { className: 'tluo-mem-cell-ellipsis', title: '独立于记忆表的常驻提示' }, '常驻')),
+          h('td', { className: 'tluo-mem-col-updated' }, fmtDate(p.updatedAt || p.createdAt)),
+          h('td', { className: 'tluo-mem-col-actions' }, h('div', { className: 'tluo-mem-query-actions' },
+            h(Btn, { size: 'sm', onClick: () => setDetail({ ...p, recordKind: 'pin' }), title: '打开悬浮窗查看这条置顶提示的完整信息' }, '查看详情'))));
+      };
+      const pinTable = h('div', { className: 'tluo-mem-query-table-wrap' },
+        h('table', { className: 'tluo-mem-query-table', 'aria-label': '记忆列表' },
+          h('thead', null, h('tr', null,
+            ['来源', '领域', '项目 / 范围键', '摘要', '置信度', '状态', '更新时间', '操作'].map((col) => h('th', { key: col, scope: 'col', className: col === '摘要' ? 'tluo-mem-col-summary' : (col === '操作' ? 'tluo-mem-col-actions' : '') }, col)))),
+          h('tbody', null, visible.map(pinRow))));
+      const memoryRow = (m) => {
+        const dead = !!(m.mergedInto || m.archivedAt || m.validity === 'invalid' || m.validity === 'stale');
+        const domainText = DOMAIN_LABEL[m.domain] || m.domain || '—';
+        return h('tr', { key: m.id, className: 'tluo-mem-query-row' + (dead ? ' tluo-mem-query-row-inactive' : '') },
+          h('td', { className: 'tluo-mem-col-origin' }, h('span', { className: 'tluo-mem-origin-badge tluo-mem-origin-' + (m.origin === 'owner' ? 'owner' : 'derived') }, m.origin === 'owner' ? 'owner' : '系统')),
+          h('td', { className: 'tluo-mem-col-domain' }, h('span', { className: 'tluo-mem-cell-ellipsis', title: domainText }, domainText)),
+          h('td', { className: 'tluo-mem-col-project' }, h('span', { className: 'tluo-mem-cell-ellipsis', title: m.domainKey || '—' }, m.domainKey || '—')),
+          h('td', { className: 'tluo-mem-col-summary' }, h('span', { className: 'tluo-mem-cell-ellipsis tluo-mem-summary-ellipsis', title: m.summary || m.content || m.id }, m.summary || m.content || '（无摘要）')),
+          h('td', { className: 'tluo-mem-col-confidence' }, fmtPercent(m.confidence)),
+          h('td', { className: 'tluo-mem-col-status' }, h('span', { className: 'tluo-mem-cell-ellipsis', title: memoryStatusText(m) }, memoryStatusText(m))),
+          h('td', { className: 'tluo-mem-col-updated' }, fmtDate(m.updatedAt)),
+          h('td', { className: 'tluo-mem-col-actions' }, h('div', { className: 'tluo-mem-query-actions' },
+            h(Btn, { size: 'sm', onClick: () => setDetail(m), title: '打开悬浮窗查看这条记忆的完整信息' }, '查看详情'),
+            m.origin === 'owner' ? h(Btn, { size: 'sm', onClick: () => openEdit(m), disabled: busy || dead, title: dead ? '已退场的记忆不可再编辑原文；可以永久删除' : '编辑人工记忆原文' }, '编辑') : null,
+            m.origin === 'owner' ? h(Btn, { size: 'sm', tone: 'danger', onClick: () => remove(m), disabled: busy, title: '永久删除这条人工记忆' }, '永久删除') : null)));
+      };
+      const memoryTable = h('div', { className: 'tluo-mem-query-table-wrap' },
+        h('table', { className: 'tluo-mem-query-table', 'aria-label': '记忆列表' },
+          h('thead', null, h('tr', null,
+            ['来源', '领域', '项目 / 范围键', '摘要', '置信度', '状态', '更新时间', '操作'].map((col) => h('th', { key: col, scope: 'col', className: col === '摘要' ? 'tluo-mem-col-summary' : (col === '操作' ? 'tluo-mem-col-actions' : '') }, col)))),
+          h('tbody', null, visible.map(memoryRow))));
+      let listBody = null;
+      if (filters.pinned) {
+        if (pinsLoading && pins.length === 0) listBody = h('div', { className: 'tluo-mem-muted' }, '正在加载置顶提示…');
+        else if (pins.length === 0) listBody = !pinsLoading && !pinsError ? h(Empty, null, '还没有置顶提示。可到「置顶」页新增。') : null;
+        else if (filtered.length === 0) listBody = h(Empty, null, '没有符合当前筛选条件的置顶提示。点击“清除筛选”查看全部。');
+        else listBody = pinTable;
+      } else {
+        if (loading && items.length === 0) listBody = h('div', { className: 'tluo-mem-muted' }, '正在加载记忆…');
+        else if (items.length === 0) listBody = !loading && !error ? h(Empty, null, '还没有任何记忆。系统提炼或人工录入后，会在这里按来源分类展示。') : null;
+        else if (filtered.length === 0) listBody = h(Empty, null, '没有符合当前筛选条件的记忆。点击“清除筛选”查看全部。');
+        else listBody = memoryTable;
+      }
+      const pager = filtered.length > 0 && !activeLoading
+        ? h(MemoryPager, {
+            page: currentPage, pages: totalPages, total: filtered.length, pageSize,
+            onPage: goPage, onPageSize: changePageSize,
+          })
+        : null;
+
       return h('div', { className: 'tluo-mem-stack' },
-        h('div', { className: 'tluo-mem-banner tluo-mem-banner-info' },
-          h('strong', null, '人工记忆受硬保护。'),
-          h('span', null, '这里只列出经人工接口录入、origin = owner 的记忆。整理 agent 和系统流程不能改它们的正文、摘要、关键词、领域或归属，也不能合并或拆分；只能调整分数、档位、置信度或举旗。若整理流程认为人工记忆与系统记忆应合并，会提交到「合并申请」等你审批。')),
+        filters.pinned
+          ? h('div', { className: 'tluo-mem-banner tluo-mem-banner-info' },
+              h('strong', null, '正在查看置顶提示。'),
+              h('span', null, '置顶提示是独立于记忆表的常驻块，按全局、工作区或会话生效；这里只读展示，可按关键词和时间筛选。新增、编辑或移除请到「置顶」页。'))
+          : h('div', { className: 'tluo-mem-banner tluo-mem-banner-info' },
+              h('strong', null, '全部记忆都在这里，按来源分级保护。'),
+              h('span', null, 'owner 是人工录入的记忆，受硬保护：整理角色和系统流程不能改它们的正文、摘要、关键词、领域或归属，也不能合并或拆分；只能调整分数、档位、置信度或举旗。若整理流程认为人工记忆与系统记忆应合并，会提交到「合并申请」等你审批。')),
         h('div', { className: 'tluo-mem-toolbar' },
-          h('div', { className: 'tluo-mem-muted' }, loading ? '加载中…' : '共 ' + items.length + ' 条人工记忆'),
+          h('div', { className: 'tluo-mem-muted' }, activeLoading
+            ? '加载中…'
+            : filters.pinned
+              ? '共 ' + pins.length + ' 条置顶提示 · 当前显示 ' + visible.length + ' 条'
+              : '共 ' + items.length + ' 条记忆 · 当前显示 ' + visible.length + ' 条'),
           h('div', { className: 'tluo-mem-actions' },
-            h(Btn, { onClick: load, disabled: loading }, '刷新'),
-            h(Btn, { tone: 'primary', onClick: openCreate, disabled: busy }, '+ 新建人工记忆'))),
+            h(Btn, { onClick: refreshActive, disabled: activeLoading }, '刷新'),
+            h(Btn, { tone: filters.pinned ? 'primary' : undefined, onClick: togglePinnedOnly, disabled: busy, title: filters.pinned ? '返回查看全部记忆' : '只查看独立于记忆表的置顶提示' }, filters.pinned ? '返回全部记忆' : '只看置顶提示'),
+            !filters.pinned ? h(Btn, { tone: 'primary', onClick: openCreate, disabled: busy }, '+ 新建人工记忆') : null)),
+        h('div', { className: 'tluo-mem-query-panel', role: 'search', 'aria-label': '记忆筛选' },
+          h('div', { className: 'tluo-mem-query-grid' },
+            h(Field, { label: '关键词' },
+              h('input', { className: 'tluo-mem-input', type: 'search', value: filters.q, placeholder: filters.pinned ? '搜索置顶内容、ID、生效范围…' : '搜索摘要、正文、ID、关键词…', 'aria-label': '搜索记忆', onChange: (e) => setFilter('q', e.target.value) })),
+            h(Field, { label: '来源（owner）' },
+              h('select', { className: 'tluo-mem-input', 'aria-label': '来源筛选', value: filters.origin, disabled: filters.pinned, onChange: (e) => setFilter('origin', e.target.value) },
+                [option('all', '全部来源'), option('owner', 'owner · 人工'), option('derived', 'derived · 系统')])),
+            h(Field, { label: '领域' },
+              h('select', { className: 'tluo-mem-input', 'aria-label': '领域筛选', value: filters.domain, disabled: filters.pinned, onChange: (e) => setFilter('domain', e.target.value) },
+                [option('all', '全部领域')].concat(Object.keys(DOMAIN_LABEL).map((d) => option(d, DOMAIN_LABEL[d] + ' · ' + d))))),
+            h(Field, { label: '项目 / 范围键' },
+              h('select', { className: 'tluo-mem-input', 'aria-label': '项目范围键筛选', value: filters.project, disabled: filters.pinned, onChange: (e) => setFilter('project', e.target.value) },
+                [option('all', '全部项目'), option('__no_domain_key__', '无范围键')].concat(projectKeys.map((p) => option(p, p))))),
+            h(Field, { label: '时间依据' },
+              h('select', { className: 'tluo-mem-input', 'aria-label': '时间依据筛选', value: filters.timeField, onChange: (e) => setFilter('timeField', e.target.value) },
+                [option('updated', '按更新时间'), option('created', '按创建时间')])),
+            h(Field, { label: '时间范围' },
+              h('select', { className: 'tluo-mem-input', 'aria-label': '时间范围筛选', value: filters.timeRange, onChange: (e) => setFilter('timeRange', e.target.value) },
+                [option('all', '全部时间'), option('today', '今天'), option('7d', '最近 7 天'), option('30d', '最近 30 天'), option('90d', '最近 90 天')])),
+            h(Field, { label: '置信度' },
+              h('select', { className: 'tluo-mem-input', 'aria-label': '置信度筛选', value: filters.confidence, disabled: filters.pinned, onChange: (e) => setFilter('confidence', e.target.value) },
+                [option('all', '不限'), option('high', '高（≥0.80 · 确认正确）'), option('medium', '中（≥0.60 且 <0.80 · 好像正确）'), option('low', '低（<0.60）')])),
+            h(Field, { label: '状态' },
+              h('select', { className: 'tluo-mem-input', 'aria-label': '状态筛选', value: filters.status, disabled: filters.pinned, onChange: (e) => setFilter('status', e.target.value) },
+                [option('all', '全部状态'), option('active', '当前有效'), option('flagged', '待举旗 / 复核'), option('forget', '可自动清理'), option('archived', '已归档'), option('merged', '已合并'), option('invalid', '已失效'), option('stale', '已过时')])),
+            h('div', { className: 'tluo-mem-query-reset' },
+              h(Btn, { size: 'sm', onClick: resetFilters, disabled: !filtering }, '清除筛选'))),
+          h('div', { className: 'tluo-mem-muted tluo-mem-small' }, filters.pinned
+            ? '置顶提示不是记忆表记录，没有来源、领域、项目、置信度或记忆状态；切到置顶视图后这些条件不适用并已禁用。时间按本机时区计算。'
+            : '筛选条件同时生效；时间按本机时区计算。「可自动清理」取当前遗忘预览，「待举旗 / 复核」仅看仍有效的记忆。')),
         form ? h(Card, { title: form.id ? '编辑人工记忆' : '新建人工记忆', sub: form.id ? '记录 ID：' + form.id : 'origin 将固定为 owner；人工录入后默认不列入 A/B 检索（unlisted），由置顶或显式引用使用。',
           actions: h(Btn, { size: 'sm', tone: 'ghost', onClick: () => setForm(null), disabled: busy }, '取消') },
           h('div', { className: 'tluo-mem-form-grid' },
@@ -502,27 +1030,10 @@ window.__ModuleLoader__.load({
           h('div', { className: 'tluo-mem-actions tluo-mem-actions-end' },
             h(Btn, { onClick: () => setForm(null), disabled: busy }, '取消'),
             h(Btn, { tone: 'primary', onClick: save, disabled: busy }, busy ? '保存中…' : (form.id ? '保存修改' : '创建')))) : null,
-        error ? h(ErrorBox, { message: error, onRetry: load }) : null,
-        loading && items.length === 0 ? h('div', { className: 'tluo-mem-muted' }, '正在加载人工记忆…') : null,
-        items.length === 0 && !loading && !error
-          ? h(Empty, null, '还没有人工记忆。系统提炼的 domain=owner 记忆属于系统，不会出现在这里；只有你或 owner 接口显式录入的 origin=owner 条目才列在这里。')
-          : h('div', { className: 'tluo-mem-list' }, items.map((m) => {
-              const dead = !!(m.mergedInto || m.archivedAt || m.validity === 'invalid' || m.validity === 'stale');
-              return h('div', { className: 'tluo-mem-card tluo-mem-item', key: m.id },
-                h('div', { className: 'tluo-mem-row' },
-                  h('div', { className: 'tluo-mem-item-head' },
-                    h('span', { className: 'tluo-mem-item-title' }, m.summary || (m.content || '').slice(0, 70)),
-                    h(Badges, { items: memoryBadges(m) })),
-                  h('div', { className: 'tluo-mem-actions' },
-                    h(Btn, { size: 'sm', onClick: () => openEdit(m), disabled: busy || dead, title: dead ? '已退场的记忆不可再编辑原文；可以永久删除' : '' }, '编辑'),
-                    h(Btn, { size: 'sm', tone: 'danger', onClick: () => remove(m), disabled: busy }, '永久删除'))),
-                h('div', { className: 'tluo-mem-mono tluo-mem-small tluo-mem-muted' },
-                  m.id + ' · ' + scopeText(m.domain === 'project' ? 'workspace' : (m.domain === 'task' ? 'session' : 'global'), m.domainKey) + ' · 置信度 ' + fmtPercent(m.confidence) + ' · 显著性 ' + fmtPercent(m.salience) + ' · ' + (RECALL_LABEL[m.recall] || m.recall || '未列入索引')),
-                h('div', { className: 'tluo-mem-item-content' }, m.content),
-                m.questioned || m.questionedBy ? h('div', { className: 'tluo-mem-note' }, '被举旗' + (m.questionedBy ? '（' + m.questionedBy + '）' : '') + '：' + (m.questionedNote || '（无说明）')) : null,
-                m.keywords && m.keywords.length ? h('div', { className: 'tluo-mem-chips' }, m.keywords.map((k, i) => h(Chip, { key: i }, k))) : null,
-                h('div', { className: 'tluo-mem-meta-line' }, '创建 ' + fmtDate(m.createdAt) + ' · 更新 ' + fmtDate(m.updatedAt)));
-            })));
+        activeError ? h(ErrorBox, { message: activeError, onRetry: filters.pinned ? loadPins : load }) : null,
+        listBody,
+        pager,
+        detail ? h(MemoryDetailDialog, { memory: detail, onClose: () => setDetail(null) }) : null);
     }
 
     // ------------------------------------------------------------------ 置顶
@@ -779,7 +1290,7 @@ window.__ModuleLoader__.load({
       useEffect(() => { if (data.recentRuns && runs.length === 0) setRuns(data.recentRuns); }, [data.recentRuns]);
       async function start() {
         const pausedNotice = paused
-          ? '记忆模型调用因花费明显高于事前预期而暂停中。\n\n继续本次整理会先接受当前实际花费为新的事前预期基线、解除暂停，然后提交本次整理。\n如果自动触发已开启，解除暂停后自动整理也会恢复；本操作不会改动自动触发开关。\n\n'
+          ? '记忆模型调用因折算用量明显高于事前预期而暂停中。\n\n继续本次整理会先接受当前原始与折算实际用量为新的事前预期基线、解除暂停，然后提交本次整理。\n如果自动触发已开启，解除暂停后自动整理也会恢复；本操作不会改动自动触发开关。\n\n'
           : '';
         if (!window.confirm(pausedNotice + '将立即调用模型执行整理任务，可能产生模型调用费用并持续一段时间。\n\n当前范围：' + (scope === 'workspace' ? '工作区 · ' + cwd : scope === 'session' ? '会话 · ' + sessionId : '全库（可能较久）') + '\n\n确定提交？')) return;
         setBusy(true); setError('');
@@ -801,14 +1312,14 @@ window.__ModuleLoader__.load({
       return h('div', { className: 'tluo-mem-stack' },
         h('div', { className: 'tluo-mem-banner ' + (s2.autoTriggers ? 'tluo-mem-banner-info' : 'tluo-mem-banner-warn') },
           h('strong', null, s2.enabled ? ('S2 主流程整理 · 自动触发' + (s2.autoTriggers ? '已开启' : '未开启')) : 'S2 主流程整理已关闭'),
-          h('span', null, '自动触发开启后，空闲会话、积压工作区和每 ' + fmtInterval(data.config.s2FullScanIntervalMs) + ' 一次的巡检会真正调用模型。请确认本插件已配置可用的辅助模型与额度，且在你不用的时段也预期会发生调用。')),
+          h('span', null, '自动触发开启后，会话整理按会话节奏运行、工作区整理在候选积压达到阈值时运行，全库整理每 ' + fmtInterval(data.config.s2FullScanIntervalMs) + ' 执行一次；它们都会真正调用模型。请确认本插件已配置可用的辅助模型与额度，且在你不用的时段也预期会发生调用。')),
         h('div', { className: 'tluo-mem-grid' },
           h(Stat, { label: '运行中', value: running ? '有' : '无', hint: running ? '详情见下方快照' : '当前没有整理占用', tone: running ? 'warn' : 'good' }),
-          h(Stat, { label: '上次全库巡检', value: fmtAgo(state.lastFullScanAt), hint: fmtDate(state.lastFullScanAt) }),
-          h(Stat, { label: '上次积压检查', value: fmtAgo(state.lastBacklogScanAt), hint: fmtDate(state.lastBacklogScanAt) }),
-          h(Stat, { label: '上次空闲检查', value: fmtAgo(state.lastIdleScanAt), hint: fmtDate(state.lastIdleScanAt) })),
+          h(Stat, { label: '上次全库检查', value: fmtAgo(state.lastFullScanAt), hint: fmtDate(state.lastFullScanAt) }),
+          h(Stat, { label: '上次工作区检查', value: fmtAgo(state.lastBacklogScanAt), hint: fmtDate(state.lastBacklogScanAt) }),
+          h(Stat, { label: '上次会话检查', value: fmtAgo(state.lastIdleScanAt), hint: fmtDate(state.lastIdleScanAt) })),
         state.lastCollectError ? h('div', { className: 'tluo-mem-errorbox' }, '最近一次采集错误：' + state.lastCollectError) : null,
-        h(Card, { title: '当前运行快照', sub: running ? '每次刷新从宿主实时拉取；运行中的 agent 可能持续数分钟。' : '每次刷新从宿主实时拉取；当前没有运行中的整理任务，下面仍显示各角色槽位的空闲/排队明细。' },
+        h(Card, { title: '当前运行快照', sub: running ? '每次刷新从宿主实时拉取；运行中的 agent 可能持续数分钟。' : '每次刷新从宿主实时拉取；当前没有运行中的整理任务，下面仍显示各整理任务槽位的空闲/排队明细。' },
           snapshot
             ? h('pre', { className: 'tluo-mem-pre' }, JSON.stringify(snapshot, null, 2))
             : h('div', { className: 'tluo-mem-muted' }, '当前进程没有运行快照。')),
@@ -818,13 +1329,13 @@ window.__ModuleLoader__.load({
             : h('div', { className: 'tluo-mem-stack-sm' },
                 paused ? h('div', { className: 'tluo-mem-banner tluo-mem-banner-warn', role: 'status' },
                   h('strong', null, '花费异常暂停中，仍可从本页手动继续'),
-                  h('span', null, '点击下方按钮并确认，会把当前实际花费接受为新基线并解除暂停，然后提交本次整理。若自动触发已开启，它也会恢复；本操作不会改动自动触发开关。')) : null,
+                  h('span', null, '点击下方按钮并确认，会把当前实际用量接受为新基线并解除暂停，然后提交本次整理。若自动触发已开启，它也会恢复；本操作不会改动自动触发开关。')) : null,
                 h('div', { className: 'tluo-mem-form-grid' },
                   h(Field, { label: '范围' },
                     h('select', { className: 'tluo-mem-input', value: scope, onChange: (e) => { setScope(e.target.value); }, disabled: busy },
-                      h('option', { value: 'workspace' }, '指定工作区（backlog 角色看该工作区）'),
-                      h('option', { value: 'session' }, '指定会话（idle 角色只观察该会话）'),
-                      h('option', { value: 'all' }, '全库（timer 角色：巡检、合并建议、关键词整理与归档）'))),
+                      h('option', { value: 'workspace' }, '指定工作区（工作区整理只处理该工作区）'),
+                      h('option', { value: 'session' }, '指定会话（会话整理只处理该会话）'),
+                      h('option', { value: 'all' }, '全库（全库整理：跨会话整理、合并建议、关键词整理与归档）'))),
                   scope === 'workspace'
                     ? h(Field, { label: '工作区路径（精确匹配）', hint: '仅列出当前打开的工作区；可手动修改。' },
                         h('input', { className: 'tluo-mem-input', list: 'tluo-mem-runs-workspaces', value: cwd, onChange: (e) => setCwd(e.target.value), disabled: busy }),
@@ -1006,7 +1517,7 @@ window.__ModuleLoader__.load({
           patch[f.key] = parsed.value;
         }
         const risks = [];
-        if (patch.s2AutoTriggers === true && cfg.s2AutoTriggers !== true) risks.push('打开自动整理总闸后，idle / 积压 / 定时会真实调用 LLM 并产生费用。');
+        if (patch.s2AutoTriggers === true && cfg.s2AutoTriggers !== true) risks.push('打开自动整理总闸后，会话整理、工作区整理和全库整理会真实调用 LLM 并产生费用。');
         if (patch.s2AllowRevert === true && cfg.s2AllowRevert !== true) risks.push('允许撤销迁移仅用于调测，会改动用户数据的归属。');
         if (patch.s2Enabled === false && cfg.s2Enabled !== false) risks.push('关闭 S2 会让整理工具、自动触发与收尾流程停止；正在进行的整理会被中断。');
         const count = Object.keys(patch).length;
@@ -1062,7 +1573,7 @@ window.__ModuleLoader__.load({
         },
         g.id === 'models' ? h('div', { className: 'tluo-mem-model-note' },
           h('div', { className: 'tluo-mem-row' },
-            h('span', { className: 'tluo-mem-small' }, '模型目录来自 DSH 当前已注册的 Provider；只为 idle / backlog / timer 三个常驻角色分别选择，S1 与 merge 跟随 idle，scan 与 tidy 跟随 timer，留空跟随默认。' + ((catalog && catalog.embedding && catalog.embedding.reason) || 'DSH llm 目录只提供对话模型；本插件当前不使用向量模型或向量检索。')),
+            h('span', { className: 'tluo-mem-small' }, '模型目录来自 DSH 当前已注册的 Provider；只为会话整理、工作区整理、全库整理分别选择，S1 与 merge 跟随会话整理，scan 与 tidy 跟随全库整理，留空跟随默认。' + ((catalog && catalog.embedding && catalog.embedding.reason) || 'DSH llm 目录只提供对话模型；本插件当前不使用向量模型或向量检索。')),
             h(Btn, { size: 'sm', onClick: () => setCatalogTick((n) => n + 1), disabled: catalogLoading }, catalogLoading ? '读取中…' : '刷新模型目录')),
           catalogStatus ? h('div', { className: 'tluo-mem-meta-line' }, catalogStatus) : null) : null,
         h('div', { className: 'tluo-mem-config-list' }, g.fields.map((f) => {
@@ -1187,7 +1698,7 @@ window.__ModuleLoader__.load({
         editable
           ? h('div', { className: 'tluo-mem-banner tluo-mem-banner-info' },
             h('strong', null, '运行配置（可编辑）· 共 ' + visibleFields.length + ' 项，' + ((data.configGroups && data.configGroups.length) || 8) + ' 组统一管理'),
-            h('span', null, '这里覆盖三档模式（经济 / 默认 / 增强）、模型路由（三个常驻角色可选择 DSH 模型目录里的 Provider 与 Model；S1 与 merge 跟随 idle，scan 与 tidy 跟随 timer，留空跟随默认）、S1 审核与复核、S2 自动整理节奏与角色预算、召回常驻层与任务线预算、维护与每日遗忘、面板入口等全部配置。本插件目前不使用向量模型或向量检索。保存通过宿主 configEditor 写入并重启插件；面板先按元数据校验边界，宿主还会按真实 schema 再校验一次，失败时保留旧值并显示原因。'))
+            h('span', null, '这里覆盖三档模式（经济 / 默认 / 增强）、模型路由（会话整理、工作区整理、全库整理可选择 DSH 模型目录里的 Provider 与 Model；S1 与 merge 跟随会话整理，scan 与 tidy 跟随全库整理，留空跟随默认）、S1 审核与复核、S2 自动整理节奏与任务预算、召回常驻层与任务线预算、维护与每日遗忘、面板入口等全部配置。本插件目前不使用向量模型或向量检索。保存通过宿主 configEditor 写入并重启插件；面板先按元数据校验边界，宿主还会按真实 schema 再校验一次，失败时保留旧值并显示原因。'))
           : h('div', { className: 'tluo-mem-banner tluo-mem-banner-warn' },
             h('strong', null, '运行配置（当前只读）'),
             h('span', null, data.configEditReason || '宿主未提供可用的配置编辑能力；请通过 DSH 插件配置或 profile 修改。')),
@@ -1198,6 +1709,7 @@ window.__ModuleLoader__.load({
     // ------------------------------------------------------------------ 面板骨架
     function MemoryPanel() {
       const [tab, setTab] = useState('overview');
+      const [memoryFilter, setMemoryFilter] = useState({});
       const [data, setData] = useState(null);
       const [loading, setLoading] = useState(true);
       const [error, setError] = useState('');
@@ -1205,6 +1717,13 @@ window.__ModuleLoader__.load({
       const [acking, setAcking] = useState(false);
       const noticeTimer = useRef(null);
       const requestSeq = useRef(0);
+      const rootRef = useRef(null);
+
+      const openTab = useCallback((next, params) => {
+        const target = next === 'manual' ? 'memories' : next;
+        setMemoryFilter(target === 'memories' && params && typeof params === 'object' ? { ...params } : {});
+        setTab(target);
+      }, []);
 
       const load = useCallback(async () => {
         const seq = ++requestSeq.current;
@@ -1262,9 +1781,9 @@ window.__ModuleLoader__.load({
       const guardBanner = usageGuard && usageGuard.paused
         ? h('div', { className: 'tluo-mem-banner tluo-mem-banner-warn', role: 'alert' },
             h('strong', null, '记忆模型调用因花费异常已暂停'),
-            h('div', null, usageGuard.reason || '实际花费明显高于事前预期。'),
+            h('div', null, usageGuard.reason || '折算用量明显高于事前预期。'),
             h('div', { className: 'tluo-mem-muted tluo-mem-small' },
-              '自动整理与对话旁挂调用保持暂停；你仍可点此按钮确认，或到「整理运行」页手动继续本次整理。这个确认会接受当前实际花费为新基线并解除全局暂停；若自动触发已开启，它也会恢复。不会中断正在生成的主对话。' +
+              '自动整理与对话旁挂调用保持暂停；你仍可点此按钮确认，或到「整理运行」页手动继续本次整理。这个确认会接受当前实际用量为新基线并解除全局暂停；若自动触发已开启，它也会恢复。不会中断正在生成的主对话。' +
               (usageGuard.at ? '触发时间：' + fmtDate(usageGuard.at) + '。' : '')),
             h('span', { className: 'tluo-mem-muted tluo-mem-small' },
               '请先核对用量或模型账单；确认接受本次花费后，再恢复记忆调用。'),
@@ -1273,20 +1792,20 @@ window.__ModuleLoader__.load({
         : null;
       const tabs = TABS.map((t) => {
         const badge = t.id === 'proposals' && counts.pending ? String(counts.pending) : '';
-        return h('button', { key: t.id, type: 'button', className: 'tluo-mem-tab' + (tab === t.id ? ' tluo-mem-tab-active' : ''), onClick: () => setTab(t.id), 'aria-current': tab === t.id ? 'page' : undefined },
+        return h('button', { key: t.id, type: 'button', className: 'tluo-mem-tab' + (tab === t.id ? ' tluo-mem-tab-active' : ''), onClick: () => openTab(t.id), 'aria-current': tab === t.id ? 'page' : undefined },
           t.label, badge ? h('span', { className: 'tluo-mem-tab-badge' }, badge) : null);
       });
-      const props = { data, refresh, flash, openTab: setTab };
+      const props = { data, refresh, flash, openTab };
       let body = null;
       if (tab === 'overview') body = h(OverviewTab, props);
-      else if (tab === 'manual') body = h(ManualTab, props);
+      else if (tab === 'memories') body = h(MemoriesTab, { data, refresh, flash, openTab, initialFilter: memoryFilter });
       else if (tab === 'pins') body = h(PinsTab, props);
       else if (tab === 'proposals') body = h(ProposalsTab, props);
       else if (tab === 'feedback') body = h(FeedbackTab, props);
       else if (tab === 'runs') body = h(RunsTab, props);
       else if (tab === 'forget') body = h(ForgetTab, props);
       else if (tab === 'config') body = h(ConfigTab, props);
-      return h('div', { className: 'tluo-mem' },
+      return h('div', { className: 'tluo-mem', ref: rootRef },
         h('div', { className: 'tluo-mem-panel-head' },
           h('div', null,
             h('h3', { className: 'tluo-mem-title' }, '长期记忆 · 人工与整理'),
@@ -1300,7 +1819,8 @@ window.__ModuleLoader__.load({
           h('span', null, notice.message),
           h('button', { type: 'button', className: 'tluo-mem-toast-close', onClick: () => setNotice(null), 'aria-label': '关闭提示' }, '×')) : null,
         h('div', { className: 'tluo-mem-tabs', role: 'tablist' }, tabs),
-        h('div', { className: 'tluo-mem-body', role: 'tabpanel' }, body));
+        h('div', { className: 'tluo-mem-body', role: 'tabpanel' }, body),
+        h(BackToTop, { anchorRef: rootRef, resetKey: tab }));
     }
 
     function MemorySummary() {
@@ -1467,6 +1987,120 @@ window.__ModuleLoader__.load({
 .tluo-mem-switch input { width: 16px; height: 16px; margin: 0; accent-color: var(--tm-accent); cursor: pointer; }
 .tluo-mem-switch-disabled { opacity: .6; cursor: not-allowed; }
 @media (max-width: 760px) { .tluo-mem-config-field { grid-template-columns: 1fr; gap: 6px; } .tluo-mem-config-row { grid-template-columns: 1fr 1fr; } .tluo-mem-config-desc { grid-column: 1 / -1; } .tluo-mem-card { padding: 12px; } }
+.tluo-mem-status-strip { position: sticky; top: 0; z-index: 4; display: flex; align-items: center; flex-wrap: wrap; gap: 6px 16px; padding: 9px 14px; border: 1px solid var(--tm-border); border-radius: 16px; background: var(--tm-layer); box-shadow: 0 2px 10px rgba(0,0,0,.05); font-size: 12px; }
+.tluo-mem-status-strip-title { font-weight: 650; color: var(--tm-fg); }
+.tluo-mem-status-role { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 5px 6px; min-width: 0; }
+.tluo-mem-status-role-name { color: var(--tm-fg2); font-weight: 600; }
+.tluo-mem-status-state { display: inline-flex; align-items: center; gap: 5px; padding: 1px 8px; border-radius: 999px; background: var(--tm-layer2); color: var(--tm-fg2); font-size: 11.5px; font-weight: 600; line-height: 1.55; }
+.tluo-mem-status-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: 0 0 auto; }
+.tluo-mem-status-busy { color: #047857; background: color-mix(in srgb, #10b981 13%, transparent); }
+.tluo-mem-status-busy .tluo-mem-status-dot { animation: tluo-mem-status-pulse 1.5s ease-in-out infinite; }
+.tluo-mem-status-queued { color: #b45309; background: color-mix(in srgb, #f59e0b 14%, transparent); }
+.tluo-mem-status-bad { color: var(--tm-bad); background: color-mix(in srgb, var(--tm-bad) 9%, transparent); }
+.tluo-mem-status-idle { color: var(--tm-fg2); }
+.tluo-mem-status-idle .tluo-mem-status-dot { background: #94a3b8; }
+.tluo-mem-status-unknown .tluo-mem-status-dot { background: var(--tm-fg3); }
+.tluo-mem-status-last { color: var(--tm-fg3); font-size: 11.5px; }
+@keyframes tluo-mem-status-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .tluo-mem-status-busy .tluo-mem-status-dot { animation: none; } }
+.tluo-mem-memory-bubbles { display: flex; flex-direction: column; gap: 9px; padding: 12px 14px 14px; border: 1px solid var(--tm-border); border-radius: 20px; background: var(--tm-layer2); }
+.tluo-mem-memory-bubbles-title { font-size: 13px; font-weight: 650; color: var(--tm-fg2); }
+.tluo-mem-memory-bubbles .tluo-mem-stat { border-radius: 16px; padding: 10px 13px; background: var(--tm-layer); box-shadow: 0 1px 2px rgba(0,0,0,.035); }
+.tluo-mem-usage-chart { display: flex; flex-direction: column; gap: 8px; padding-top: 10px; border-top: 1px solid var(--tm-border); min-width: 0; }
+.tluo-mem-usage-chart-head { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.tluo-mem-usage-chart-title { margin: 0; font-size: 13px; font-weight: 650; line-height: 1.4; color: var(--tm-fg); }
+.tluo-mem-usage-kinds { display: flex; flex-direction: column; gap: 8px; padding-top: 10px; border-top: 1px solid var(--tm-border); min-width: 0; }
+.tluo-mem-chart { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; align-items: end; padding: 4px 0 0; min-height: 184px; }
+.tluo-mem-chart-day { display: flex; flex-direction: column; align-items: center; gap: 6px; min-width: 0; padding: 4px 2px 6px; border-radius: 10px; outline: none; }
+.tluo-mem-chart-day:hover, .tluo-mem-chart-today { background: var(--tm-layer2); }
+.tluo-mem-chart-day:focus-visible { outline: 2px solid var(--tm-accent); outline-offset: 1px; }
+.tluo-mem-chart-total { min-height: 17px; font-size: 11px; font-weight: 550; color: var(--tm-fg2); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.tluo-mem-chart-today .tluo-mem-chart-total { color: var(--tm-fg); font-weight: 650; }
+.tluo-mem-chart-track { display: flex; align-items: flex-end; justify-content: center; width: 100%; height: 120px; border-radius: 8px 8px 5px 5px; background: color-mix(in srgb, var(--tm-fg3) 8%, transparent); }
+.tluo-mem-chart-bar { display: flex; flex-direction: column-reverse; width: 70%; max-width: 36px; min-width: 13px; border-radius: 6px 6px 3px 3px; overflow: hidden; box-shadow: inset 0 0 0 1px rgba(0,0,0,.04); }
+.tluo-mem-chart-seg { display: block; flex: 0 0 auto; width: 100%; }
+.tluo-mem-chart-date { font-size: 11.5px; color: var(--tm-fg2); font-variant-numeric: tabular-nums; }
+.tluo-mem-chart-today .tluo-mem-chart-date { color: var(--tm-fg); font-weight: 650; }
+.tluo-mem-chart-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 14px; font-size: 11.5px; color: var(--tm-fg2); }
+.tluo-mem-chart-legend-item { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.tluo-mem-chart-swatch { width: 9px; height: 9px; border-radius: 3px; flex: 0 0 auto; }
+.tluo-mem-duty-s1 { background: #3b82f6; }
+.tluo-mem-duty-idle { background: #10b981; }
+.tluo-mem-duty-backlog { background: #f59e0b; }
+.tluo-mem-duty-timer { background: #8b5cf6; }
+.tluo-mem-duty-other { background: #94a3b8; }
+.tluo-mem-query-panel { display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; border: 1px solid var(--tm-border); border-radius: 12px; background: var(--tm-layer); min-width: 0; }
+.tluo-mem-query-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(148px, 1fr)); gap: 10px; align-items: end; min-width: 0; }
+.tluo-mem-query-grid .tluo-mem-field { flex: none; min-width: 0; }
+.tluo-mem-query-reset { display: flex; align-items: flex-end; padding-bottom: 1px; }
+.tluo-mem-query-table-wrap { width: 100%; overflow-x: auto; border: 1px solid var(--tm-border); border-radius: 12px; background: var(--tm-layer); -webkit-overflow-scrolling: touch; }
+.tluo-mem-query-table { width: 100%; min-width: 1040px; border-collapse: separate; border-spacing: 0; table-layout: fixed; }
+.tluo-mem-query-table th { padding: 9px 8px; background: var(--tm-layer2); border-bottom: 1px solid var(--tm-border); color: var(--tm-fg2); font-size: 11.5px; font-weight: 600; text-align: left; white-space: nowrap; }
+.tluo-mem-query-table td { padding: 10px 8px; border-bottom: 1px solid var(--tm-border); font-size: 12.5px; line-height: 1.5; vertical-align: middle; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tluo-mem-query-table th:first-child, .tluo-mem-query-table td:first-child { padding-left: 12px; }
+.tluo-mem-query-table th:last-child, .tluo-mem-query-table td:last-child { padding-right: 12px; }
+.tluo-mem-query-table tbody tr:last-child td { border-bottom: none; }
+.tluo-mem-pager { display: flex; align-items: center; justify-content: space-between; gap: 10px 16px; flex-wrap: wrap; padding: 9px 12px; border: 1px solid var(--tm-border); border-radius: 12px; background: var(--tm-layer); }
+.tluo-mem-pager-info { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; min-width: 0; font-size: 12px; line-height: 1.6; color: var(--tm-fg2); font-variant-numeric: tabular-nums; }
+.tluo-mem-pager-count { color: var(--tm-fg); font-weight: 600; }
+.tluo-mem-pager-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.tluo-mem-pager-size { display: inline-flex; align-items: center; gap: 5px; color: var(--tm-fg2); font-size: 12px; white-space: nowrap; }
+.tluo-mem-pager-select { width: auto; min-width: 58px; height: 28px; padding: 3px 8px; font-size: 12px; }
+.tluo-mem-pager-page { display: inline-flex; align-items: center; justify-content: center; min-width: 30px; height: 28px; padding: 0 8px; border-radius: 8px; background: var(--tm-layer2); color: var(--tm-fg); font-size: 12px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.tluo-mem-query-row:hover td { background: var(--tm-layer2); }
+.tluo-mem-query-row-inactive td { color: var(--tm-fg2); }
+.tluo-mem-query-row-inactive .tluo-mem-col-summary .tluo-mem-cell-ellipsis { opacity: .72; }
+.tluo-mem-col-origin { width: 68px; }
+.tluo-mem-col-domain { width: 84px; }
+.tluo-mem-col-project { width: 140px; }
+.tluo-mem-col-confidence { width: 72px; font-variant-numeric: tabular-nums; }
+.tluo-mem-col-status { width: 138px; }
+.tluo-mem-col-updated { width: 126px; color: var(--tm-fg2); font-variant-numeric: tabular-nums; }
+.tluo-mem-col-actions { width: 214px; }
+.tluo-mem-col-summary { width: auto; }
+.tluo-mem-cell-ellipsis { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tluo-mem-summary-ellipsis { color: var(--tm-fg); font-weight: 550; }
+.tluo-mem-origin-badge { display: inline-flex; align-items: center; justify-content: center; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--tm-border); font-size: 11px; line-height: 1.6; white-space: nowrap; }
+.tluo-mem-origin-owner { color: var(--tm-accent); border-color: color-mix(in srgb, var(--tm-accent) 32%, var(--tm-border)); background: color-mix(in srgb, var(--tm-accent) 9%, transparent); font-weight: 600; }
+.tluo-mem-origin-derived { color: var(--tm-fg2); background: var(--tm-layer2); }
+.tluo-mem-origin-pinned { color: #6d28d9; border-color: color-mix(in srgb, #8b5cf6 36%, var(--tm-border)); background: color-mix(in srgb, #8b5cf6 11%, transparent); font-weight: 600; }
+.tluo-mem-query-actions { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; }
+.tluo-mem-modal-backdrop { position: fixed; inset: 0; z-index: 100000; display: flex; align-items: center; justify-content: center; padding: 24px; background: rgba(15, 23, 42, .46); -webkit-backdrop-filter: blur(2px); backdrop-filter: blur(2px); }
+.tluo-mem-modal { display: flex; flex-direction: column; width: min(760px, 100%); max-height: calc(100vh - 48px); overflow: hidden; border: 1px solid var(--tm-border3); border-radius: 14px; background: var(--tm-layer); color: var(--tm-fg); box-shadow: 0 24px 64px rgba(0, 0, 0, .3); }
+.tluo-mem-modal-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 18px 20px 14px; border-bottom: 1px solid var(--tm-border); flex: 0 0 auto; }
+.tluo-mem-modal-title-wrap { min-width: 0; flex: 1 1 auto; }
+.tluo-mem-modal-title { margin: 2px 0 4px; font-size: 16px; font-weight: 650; line-height: 1.5; overflow-wrap: anywhere; }
+.tluo-mem-modal-close { flex: 0 0 auto; width: 30px; height: 30px; padding: 0; border: 1px solid var(--tm-border); border-radius: 8px; background: transparent; color: var(--tm-fg2); font-size: 19px; line-height: 1; cursor: pointer; }
+.tluo-mem-modal-close:hover { background: var(--tm-layer2); color: var(--tm-fg); }
+.tluo-mem-modal-close:focus-visible { outline: 2px solid var(--tm-accent); outline-offset: 2px; }
+.tluo-mem-modal-body { display: flex; flex-direction: column; gap: 14px; padding: 16px 20px 20px; overflow-y: auto; min-height: 0; }
+.tluo-mem-detail-heading { margin: 0 0 6px; font-size: 12.5px; font-weight: 650; color: var(--tm-fg2); }
+.tluo-mem-detail-content { padding: 12px 14px; border: 1px solid var(--tm-border); border-radius: 10px; background: var(--tm-layer2); font-size: 13px; line-height: 1.75; white-space: pre-wrap; overflow-wrap: anywhere; }
+.tluo-mem-detail-grid { margin: 0; display: flex; flex-direction: column; border-top: 1px solid var(--tm-border); }
+.tluo-mem-detail-row { display: grid; grid-template-columns: 132px minmax(0, 1fr); gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--tm-border); font-size: 12.5px; line-height: 1.6; }
+.tluo-mem-detail-row dt { color: var(--tm-fg2); }
+.tluo-mem-detail-row dd { margin: 0; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.tluo-mem-back-top { position: fixed; right: 24px; bottom: 24px; z-index: 95000; display: inline-flex; align-items: center; gap: 6px; height: 36px; padding: 0 14px 0 11px; border: 1px solid var(--tm-border3); border-radius: 999px; background: var(--tm-layer); color: var(--tm-fg); font: inherit; font-size: 12.5px; font-weight: 650; line-height: 1.4; box-shadow: 0 6px 20px rgba(15, 23, 42, .18); cursor: pointer; transition: background .15s ease, box-shadow .15s ease, transform .15s ease; }
+.tluo-mem-back-top:hover { background: var(--tm-layer2); box-shadow: 0 8px 24px rgba(15, 23, 42, .24); transform: translateY(-1px); }
+.tluo-mem-back-top:focus-visible { outline: 2px solid var(--tm-accent); outline-offset: 2px; }
+.tluo-mem-back-top-arrow { color: var(--tm-accent); font-size: 15px; line-height: 1; font-weight: 700; }
+@media (prefers-reduced-motion: reduce) { .tluo-mem-back-top { transition: none; } .tluo-mem-back-top:hover { transform: none; } }
+@media (max-width: 760px) {
+  .tluo-mem-status-strip { position: static; gap: 5px 10px; padding: 8px 10px; border-radius: 12px; }
+  .tluo-mem-memory-bubbles { padding: 10px; border-radius: 16px; }
+  .tluo-mem-chart { gap: 2px; min-height: 160px; }
+  .tluo-mem-chart-track { height: 100px; }
+  .tluo-mem-chart-total { font-size: 10px; }
+  .tluo-mem-chart-legend-item { white-space: normal; }
+  .tluo-mem-query-grid { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); }
+  .tluo-mem-modal-backdrop { padding: 12px; }
+  .tluo-mem-modal { max-height: calc(100vh - 24px); }
+  .tluo-mem-modal-head { padding: 14px 14px 10px; }
+  .tluo-mem-modal-body { padding: 12px 14px 16px; }
+  .tluo-mem-detail-row { grid-template-columns: 1fr; gap: 2px; }
+  .tluo-mem-back-top { right: 12px; bottom: 12px; }
+  .tluo-mem-pager { padding: 9px 10px; }
+}
 `;
 
     const inject = ['slots'];

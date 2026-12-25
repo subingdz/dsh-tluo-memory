@@ -337,6 +337,9 @@ await ta('dashboard：按环节显示当日/当月用量，运行记录保留每
   assert.equal(dash.s2.usage.monthByKind['tool:memory_get+memory_search'].tokens, 80)
   assert.equal(dash.s2.usage.byKind.agent, undefined, 'forecast is not mixed into actual stage usage')
   assert.equal(dash.s2.usage.planned.day.tokens, 10000)
+  assert.equal(dash.s2.usage.planned.day.units, 10000, 'an old forecast without units falls back to raw tokens')
+  assert.equal(dash.s2.usage.equivalent.day, 523, 'the guard sees weighted inputs, cache reads/writes and outputs')
+  assert.equal(dash.s2.usage.ratio.day, 0.05)
 })
 
 // ===========================================================================
@@ -644,16 +647,98 @@ await ta('usage.ack 桥接与面板：暂停告警可确认恢复；无活动护
 })
 
 await ta('client.js：按环节用量卡与运行记录显示实际 token 与调用次数，不把预期当已花费', () => {
-  assert.match(CLIENT_SOURCE, /title: '模型用量（按环节）'/)
+  assert.match(CLIENT_SOURCE, /title: '模型用量'/)
+  assert.match(CLIENT_SOURCE, /\.tluo-mem-usage-chart-title/)
+  assert.doesNotMatch(CLIENT_SOURCE, /最近一次整理|每日 Token 消耗/)
   assert.match(CLIENT_SOURCE, /今日用量/)
   assert.match(CLIENT_SOURCE, /本月用量/)
   assert.match(CLIENT_SOURCE, /h\(UsageKinds, \{ daily: usage\.byKind, monthly: usage\.monthByKind \}\)/)
+  assert.match(CLIENT_SOURCE, /折算用量 \/ 预期/)
+  assert.match(CLIENT_SOURCE, /等效输入 token/)
+  assert.match(CLIENT_SOURCE, /未缓存输入×1、缓存读×0\.25、缓存写×1\.25、输出×5/)
+  assert.match(CLIENT_SOURCE, /不等同模型服务商实际账单/)
   assert.match(CLIENT_SOURCE, /工具 · /)
   assert.match(CLIENT_SOURCE, /if \(n >= 1000000\) return \(Math\.round\(n \/ 10000\) \/ 100\) \+ 'M'/)
   assert.match(CLIENT_SOURCE, /return k >= 1000 \? .* : k \+ 'k'/)
   assert.match(CLIENT_SOURCE, /tokens \/ ' \+ fmtCount\(u\?\.calls\) \+ ' 次/)
-  assert.match(CLIENT_SOURCE, /本次用量：' \+ usageLine\(lastRun\.usage\)/)
   assert.match(CLIENT_SOURCE, /r\.usage\.byKind && Object\.keys\(r\.usage\.byKind\)\.length/)
+})
+
+await ta('memory.list：全量只读视图按更新时间倒序，补齐详情元数据且不泄露指纹/向量等内部字段', async () => {
+  const rows = [
+    {
+      id: 'm-archived', origin: 'owner', domain: 'project', domainKey: 'D:\\p', content: '旧草稿', summary: '归档项',
+      keywords: ['旧'], confidence: 0.5, validity: 'stale', needsReview: true, questioned: true,
+      questionedBy: 'review-agent', questionedNote: '证据不足', questionedAt: 111,
+      salience: 0.2, salienceNote: '已过时', archivedAt: 222, archivedReason: '超过保留期',
+      mergedInto: 'm-owner', duplicateOf: 'm-owner', version: 4, recall: 'passive',
+      createdAt: 10, updatedAt: 100, fingerprint: 'fp-archived', embedding: [0.5, 0.5],
+      provenance: { sessionId: 's-old', seqStart: 1, seqEnd: 2, rawEvent: 'SECRET-EVENT' },
+      migratedFrom: 'v2', migratedAt: 33, sessionId: 'SECRET-SESSION', rawPayload: 'SECRET-RAW',
+    },
+    {
+      id: 'm-other', origin: 'unknown-origin', domain: 'owner', domainKey: '', content: '普通正文', summary: '普通项',
+      keywords: 'not-an-array', confidence: 0.7, validity: undefined, needsReview: 0, questioned: 0,
+      version: 0, createdAt: 20, updatedAt: 200, fingerprint: 'fp-other', embedding: { secret: true },
+      provenance: null, rawPayload: 'SECRET-OTHER',
+    },
+    {
+      id: 'm-owner', origin: 'owner', domain: 'project', domainKey: 'D:\\p', content: '人工原文', summary: '人工项',
+      keywords: ['发布', '灰度'], confidence: 0.9, validity: 'valid', needsReview: false, questioned: false,
+      salience: 0.95, salienceNote: '核心约定', recall: 'active', version: 2, createdAt: 30, updatedAt: 300,
+      fingerprint: 'fp-owner', embedding: [1, 0, 0], provenance: { sessionId: 's-owner', seqStart: 3, seqEnd: 5 },
+      rawPayload: 'SECRET-OWNER', internalNotes: 'SECRET-NOTE',
+    },
+  ]
+  const fakeStore = { allMemories: () => rows }
+  const bridge = createUiBridge({ store: fakeStore, config: configSnapshot({}) })
+  const got = await bridge.handlers['memory.list']()
+  assert.deepEqual(got.map((m) => m.id), ['m-owner', 'm-other', 'm-archived'], '全部来源与退休记录都必须保留，仅排序')
+  assert.deepEqual(rows.map((m) => m.id), ['m-archived', 'm-other', 'm-owner'], 'store 返回顺序不被修改')
+  const expectedKeys = [
+    'id', 'domain', 'domainKey', 'content', 'summary', 'keywords', 'confidence', 'validity', 'needsReview',
+    'questioned', 'questionedBy', 'questionedNote', 'origin', 'recall', 'salience', 'version', 'createdAt',
+    'updatedAt', 'archivedAt', 'mergedInto', 'salienceNote', 'questionedAt', 'duplicateOf', 'archivedReason',
+    'provenance', 'migratedFrom', 'migratedAt',
+  ].sort()
+  for (const item of got) {
+    assert.deepEqual(Object.keys(item).sort(), expectedKeys, item.id + ' 只输出展示白名单字段')
+    for (const secret of ['fingerprint', 'embedding', 'rawPayload', 'raw', 'sessionId', 'internalNotes']) {
+      assert.equal(Object.hasOwn(item, secret), false, item.id + ' must not expose ' + secret)
+    }
+    assert.doesNotMatch(JSON.stringify(item), /SECRET-/, item.id + ' 不泄露未声明的内部内容')
+  }
+  const owner = got[0]
+  assert.equal(owner.origin, 'owner')
+  assert.deepEqual(owner.keywords, ['发布', '灰度'])
+  assert.equal(owner.salienceNote, '核心约定')
+  assert.equal(owner.archivedReason, null)
+  assert.equal(owner.duplicateOf, null)
+  assert.equal(owner.questionedAt, null)
+  assert.deepEqual(owner.provenance, { sessionId: 's-owner', seqStart: 3, seqEnd: 5 }, 'provenance 同样只投影三个展示字段')
+  const other = got[1]
+  assert.equal(other.origin, 'derived', '未知 origin 必须归一化为 derived')
+  assert.equal(other.domainKey, '')
+  assert.equal(other.validity, 'valid')
+  assert.equal(other.needsReview, false)
+  assert.equal(other.archivedAt, null)
+  assert.equal(other.mergedInto, null)
+  assert.deepEqual(other.keywords, [])
+  assert.equal(other.provenance, null)
+  assert.equal(other.version, 1)
+  assert.equal(other.salience, 0.5)
+  const archived = got[2]
+  assert.equal(archived.validity, 'stale')
+  assert.equal(archived.archivedReason, '超过保留期')
+  assert.equal(archived.mergedInto, 'm-owner')
+  assert.equal(archived.duplicateOf, 'm-owner')
+  assert.equal(archived.migratedFrom, 'v2')
+  assert.equal(archived.migratedAt, 33)
+  assert.equal(archived.questionedBy, 'review-agent')
+  assert.equal(archived.questionedAt, 111)
+  assert.deepEqual(archived.provenance, { sessionId: 's-old', seqStart: 1, seqEnd: 2 })
+  const emptyBridge = createUiBridge({ store: {}, config: configSnapshot({}) })
+  assert.deepEqual(await emptyBridge.handlers['memory.list'](), [], '缺少 allMemories 能力的宿主返回空列表而非抛错')
 })
 
 // ===========================================================================

@@ -35,7 +35,7 @@ Tluo Memory 会从日常对话里提炼候选记忆，复核后才收下；之�
 
 2. 启用后打开「长期记忆」面板。它默认出现在左侧栏；也可以从 **插件管理 → 已安装 → dsh-tluo-memory → 包含的组件 → tluo-memory** 进入（这个兜底入口始终保留）。
 
-面板里有 8 个页签：总览、人工记忆、置顶、合并申请、反馈观察、整理运行、遗忘清理、运行配置。你可以在「人工记忆」里写下希望它一直记住的事，在「运行配置」里为全局辅助调用和三个整理角色选择 DSH 已配置的模型。
+面板里有 8 个页签：总览、记忆、置顶、合并申请、反馈观察、整理运行、遗忘清理、运行配置。在「记忆」里可以查询全部记忆：按关键词、来源（owner / derived）、领域、项目范围键、时间、置信度、状态筛选，或用「只看置顶提示」切换到独立的置顶表（只读，管理仍在「置顶」页）；每条记忆单行省略展示，点「查看详情」打开悬浮窗看全文和元数据。也可以新建、编辑或永久删除人工记忆。查询表和只读置顶表共用分页，可选每页 5 / 10 / 20 条（默认 10），页脚显示页码、总条数和本页范围；更改筛选、切到置顶或改每页条数会回到第 1 页，刷新后条数减少会自动收拢到有效页。在「总览」点击记忆总览的数据框会跳到对应的记忆筛选或专页。面板各页签向下滚动超过约 240 像素后，右下角出现「返回顶部」按钮，点击回到面板顶部。在「运行配置」里为会话整理、工作区整理、全库整理选择 DSH 已配置的模型。
 
 > 自动整理默认关闭，不会在空闲时自行调用模型。手动整理和自动整理都会真实调用模型，开启前请留意用量与费用。
 
@@ -72,17 +72,17 @@ This project authorizes [DSH Plugin](https://dsh-plugin.org/) to list this repos
 - 设置面板有三个入口：左侧栏「长期记忆」（`uiSidebarEntry`，默认开）、DSH 设置页「长期记忆」（`uiSettingsEntry`，默认关）、插件详情页行配置入口（始终保留的兜底）。入口状态由宿主桥 `ui.entryState` 提供，客户端约每 4 秒同步一次；页面隐藏时暂停轮询，桥失败时保留上次状态。
 - 保存配置由宿主校验并重启本插件；浏览器侧入口显隐会自动同步，无需刷新。如果手动修改了 `client.js`，需要确认客户端热重载/刷新；Host 侧 schema 变化必须重启 DSH 才完全生效。
 
-### 配置模型路由（57 键 / 8 组）
+### 配置模型路由（61 键 / 8 组）
 
-- 配置元数据在 `src/config-meta.js`，实际 schema 在 `src/config.js`。当前共 57 个键、8 个分组，其中 53 个在面板可见、4 个是模型 Model 隐藏键（由同一选择器成对写入）。分组计数：`general` 3、`models` 8、`s1` 9、`s2-trigger` 9、`s2-agent` 12、`recall` 8、`governance` 6、`ui` 2。
-- 面板的「模型路由（DSH 模型目录）」组有 4 个选择器：1 个全局兜底（`llmProvider`/`llmModel`）加 3 个常驻整理角色。每个位置存为扁平的两个字符串键 `<prefix>Provider` / `<prefix>Model`，所以配置可手工编辑，也保持宿主 schema 兼容。S1 与辅助子步骤不单独暴露配置，而是通过 `MODEL_ROUTE_ALIASES` 跟随所属角色，避免用户要为十来个调用点逐一选模型。
+- 配置元数据在 `src/config-meta.js`，实际 schema 在 `src/config.js`。当前共 61 个键、8 个分组，其中 57 个在面板可见、4 个是模型 Model 隐藏键（由同一选择器成对写入）。分组计数：`general` 3、`models` 8、`s1` 9、`s2-trigger` 9、`s2-agent` 16、`recall` 8、`governance` 6、`ui` 2。
+- 面板的「模型路由（DSH 模型目录）」组有 4 个选择器：1 个全局兜底（`llmProvider`/`llmModel`）加会话整理、工作区整理、全库整理。每个位置存为扁平的两个字符串键 `<prefix>Provider` / `<prefix>Model`，所以配置可手工编辑，也保持宿主 schema 兼容。S1 与辅助子步骤不单独暴露配置，而是通过 `MODEL_ROUTE_ALIASES` 跟随对应任务，避免用户要为十来个调用点逐一选模型。
 
 | 配置位置 | Provider / Model 键 | 覆盖的辅助调用 |
 |---|---|---|
 | 全局辅助模型（默认兜底） | `llmProvider` / `llmModel` | 所有未配置角色覆盖的 S1/S2 辅助调用；留空时走该调用的默认路由 |
-| S2 常驻角色 idle | `s2IdleProvider` / `s2IdleModel` | idle 会话整理；S1 的 detect/audit/verify 与预留的 merge 也跟随这一组 |
-| S2 常驻角色 backlog | `s2BacklogProvider` / `s2BacklogModel` | backlog 工作区治理角色自身 |
-| S2 常驻角色 timer | `s2TimerProvider` / `s2TimerModel` | timer 全库治理角色；其 scan 存量审查与 tidy 元数据整理跟随这一组 |
+| 会话整理 | `s2IdleProvider` / `s2IdleModel` | 会话整理；S1 的 detect/audit/verify 与预留的 merge 也跟随这一组 |
+| 工作区整理 | `s2BacklogProvider` / `s2BacklogModel` | 工作区整理自身 |
+| 全库整理 | `s2TimerProvider` / `s2TimerModel` | 全库整理；其 scan 存量审查与 tidy 元数据整理跟随这一组 |
 
 - 目录来源：宿主桥 `models.list` 调用 `ctx.llm.listProviders()` 与 `ctx.llm.listModels(provider)`，只展示当前 DSH 已注册 provider 实际返回的模型；不硬编码厂商或模型名。单个 provider 拉取失败时只标记该 provider，不影响其他 provider；全部失败或宿主桥不可用时，面板提示读取失败并自动切换为手动输入，恢复后可点「刷新模型目录」。
 - 选择与写入：面板把 Provider 与 Model 作为一个下拉选择器提交，同时成对写入两个键；选择「跟随默认」会同时清空两键。目录里没有的自定义值仍显示当前值，可切到手动输入并填写任意 Provider/Model；手动模式要求两者同时填写或同时留空，否则拦截保存。目录中的 provider 按宿主顺序分组展示。
@@ -97,9 +97,9 @@ This project authorizes [DSH Plugin](https://dsh-plugin.org/) to list this repos
 | 总开关与模式 | 3 | `enabled`（面板只读，需从插件管理关闭）、`mode`（eco/default/enhance）、`preferLowestReasoning`（辅助调用压到最低推理档） |
 | 模型路由 | 4 | 上述 4 个选择器（另有 4 个隐藏 Model 键） |
 | S1 | 9 | 提取、审核、复核的开关与调用预算 |
-| S2 自动触发 | 9 | `s2Enabled`、`s2AutoTriggers`、idle/backlog/timer 节奏；自动触发默认关 |
-| S2 常驻角色与预算 | 17 | idle/backlog/timer 角色的输出、超时、材料、批次上限，以及 S2 执行通道（`dsh`/`worker`）、worker API 地址与密钥环境变量和最大轮数 |
-| 召回与常驻层预算 | 8 | A 常驻块、B 任务线索引的预算、条数与重发间隔，以及 idle 提名条目的数量与停留回合 |
+| S2 自动触发 | 9 | `s2Enabled`、`s2AutoTriggers`、会话整理/工作区整理/全库整理的节奏；自动触发默认关 |
+| S2 自动整理任务与预算 | 16 | 会话整理/工作区整理/全库整理的输出、超时、材料、批次上限，以及 S2 执行通道（`dsh`/`worker`）、worker API 地址与密钥环境变量和最大轮数 |
+| 召回与常驻层预算 | 8 | A 常驻块、B 任务线索引的预算、条数与重发间隔，以及会话整理提名条目的数量与停留回合 |
 | 维护、反馈与遗忘 | 6 | 打分写入限额、迁移撤销、反馈保留期、每日自动遗忘巡检（纯程序） |
 | 面板入口 | 2 | `uiSidebarEntry`、`uiSettingsEntry` |
 
@@ -117,30 +117,30 @@ This project authorizes [DSH Plugin](https://dsh-plugin.org/) to list this repos
 - **反馈、强化与遗忘**：反馈记录曝光/读取/采用与 idle 判定；按反馈调整 salience，低质量自动举旗；到期自动遗忘由独立每日巡检执行（`s2ForgetSweepEnabled`，默认开，纯程序不调用模型），只清理满足条件的非人工派生记忆，墓碑不含正文、摘要、关键词。
 - **人工保护**：`origin='owner'` 的原文、摘要、关键词与归属不可被 agent 改写、合并、归档或删除；人工与系统的合并必须由 owner 在面板批准。
 - **按窗口的请求预算**：每次模型调用，插件都按该次路由的模型 `contextWindow` 计算能装多少内容，不假设窗口固定为 32K。S2 请求预留最多 45% 给系统提示/常驻材料/工具定义、协议与封装余量约 10%、输出最多 20%，余下留给任务提示；实现上用字符数保守估算，是留有余量的边界，不是精确 tokenizer。S2 输出不得超过窗口 20%；其他辅助 JSON 调用的输出也按窗口 20% 封顶（显式配置只会更低）。缺少模型窗口元数据时按 32768 保守回退；S2 每任务仍新建一次会话，不沿用历史上下文。
-- **按预期对照的累计花费护栏**：不设固定单任务、每日或每月 token 额度，也不新增配置项。每次发请求前，插件按本次提示规模、输出上限与预计调用轮数登记“事前预期”；收到真实 usage 后累计到本地自然日与自然月两本账。实际花费超过事前预期约 3 倍且超出额至少 10 万 tokens 时，自动暂停记忆模型调用，不再继续发自动、手动或旁挂请求（不会中断正在生成的主对话）；面板顶部持续告警，用户核对模型账单并点「已核对，恢复调用」后，以当前用量重新建立预期基线再恢复。跨日/跨月时实际计数换新周期、预期清零重算；重启不丢暂停状态。自动 idle/backlog/timer 连续失败时内部按 5 分钟起、最多 6 小时退避，连续 3 次打开 6 小时熔断，失败不推进扫描水位；手动入口不被自动退避拦住，但同样遵守花费暂停。worker 路径同样逐次检查护栏：若任务中途护栏被外部暂停，下一轮请求前即报错停止，已返回的模型调用按真实 usage 入账；单轮模型输出无 usage 时保守记账并停止，避免无凭证继续消耗。模型服务商账单与上游配额为准，插件账本只是收到 usage 后的本地记账。
+- **缓存感知的按预期对照护栏**：不设固定单任务、每日或每月 token 额度，也不新增配置项。每次发请求前按提示规模、输出上限与预计调用轮数登记“事前预期”，收到真实 usage 后把原始输入、输出、缓存读、缓存写与调用次数累计到本地自然日/自然月账本。护栏不直接拿原始 token 总数比较，而是把实际与预期按同一组保守权重折算为**等效输入 token**：未缓存输入 ×1、缓存读 ×0.25、缓存写 ×1.25、输出 ×5；拆分项之外无法归类的 `totalTokens` 余量按未缓存输入计，只有总数、没有拆分的旧账也按 ×1，不擅自给折扣。这组权重是识别异常的通用估计，不是任何服务商的报价，也不等同于实际账单；多轮任务反复命中缓存前缀不会因廉价缓存读取被按全价误判，输出与缓存写的单位成本则被纳入。折算后的实际超过折算预期约 3 倍且超出额至少 10 万等效 token 时，告警保留原始与折算两种数值、说明权重和估算边界，自动暂停记忆模型调用，不再继续发自动、手动或旁挂请求（不会中断正在生成的主对话）。面板顶部持续告警，用户核对后点「已核对，恢复调用」，原始预期与折算预期基线都抬到当前实际用量再恢复。跨日/跨月时实际计数换新周期、预期清零重算；重启不丢暂停状态。自动 idle/backlog/timer 连续失败时内部按 5 分钟起、最多 6 小时退避，连续 3 次打开 6 小时熔断，失败不推进扫描水位；手动入口不被自动退避拦住，但同样遵守花费暂停。worker 路径同样逐次检查护栏：若任务中途护栏被外部暂停，下一轮请求前即报错停止，已返回的模型调用按真实 usage 入账；单轮模型输出无 usage 时保守记账并停止，避免无凭证继续消耗。模型服务商账单与上游配额为准，插件账本只是收到 usage 后的本地记账。
 
 ### 数据与隐私
 
 - 存储使用 DSH 本地 storage domain `tluo_memory`，当前 schema version 8，共 13 张表：`memories`、`candidates`、`progress`、`findings`、`runs`、`s2state`、`bplans`、`pins`、`feedback`、`feedbackstats`、`reinforce`、`forgetlog`、`mergeproposals`。不另起数据库或外部服务。
 - 插件只读取会话日志，不向会话日志追加事件；记忆与会话分离。会话日志解析依赖 DSH 的会话格式，升级 DSH 后需回归。
 - 自动触发默认关闭，避免空闲时产生模型调用；手动 S2 与自动整理会真实调用模型，面板在保存高风险/产生费用的配置前会要求确认。每日遗忘巡检是纯程序，不调用 LLM，与 S2 开关独立。
-- `s2state.usage` 分别保存本日/本月实际累计用量（优先上游 totalTokens，缺失时含缓存读写）、事前预期，以及当日 `byKind`、当月 `monthByKind` 按环节拆账（日切只重置日维度，月累计继续），`s2state.usageGuard` 保存暂停原因与确认时间；`runs.usage` 保存单次运行的实际用量、缓存读写与 `byKind`，`runs.ledger` 保存运行台账。面板总览的「模型用量（按环节）」展示今日/本月实际与各环节 token、调用次数，token 以 k/M 为单位（不足 1k 显示原数），不把预期当已花费；运行页与最近运行保留各自明细。旧账本没有 `byKind` 时仍按日/月合计展示。检测到异常或护栏处于暂停状态后，旁挂调用与 S2（含手动）停止再发请求，直到在面板确认恢复；owner 仍可在暂停卡片核对花费并手动继续（不改自动触发开关）。当前轮询清理/自动遗忘仍是纯程序，不会调用模型。
+- `s2state.usage` 分别保存本日/本月实际累计用量（优先上游 totalTokens，缺失时含缓存读写）、事前预期（`forecast` 的日/月项各自保存原始 tokens 与折算 units、调用次数）、当日 `byDuty` 与 `byKind`、当月 `monthByKind`，以及跨日归档的 `history`（每天保留总量、职责桶和按环节明细；日切只重置日维度，月累计继续）。`s2state.usageGuard` 保存暂停原因、实际/预期原始 token 与折算 units、确认时间；`runs.usage` 保存单次运行的实际用量、缓存读写与 `byKind`，`runs.ledger` 保存运行台账。面板的「模型用量」卡展示今日/本月实际与各环节 token、调用次数及折算用量相对预期的提醒；卡内「token用量」以最近 7 天的堆叠柱状图区分 S1 主对话旁挂、会话整理、工作区整理、全库整理和其他调用，悬停整柱或单独色段可看对应合计、token 与调用次数。柱图按原始已入账 token 绘制，不把折算权重混入真实用量；token 用 k/M 表示（不足 1k 显示原数），不把预期当已花费；运行页保留每次运行的明细。旧账本没有日历史时不补造过去日期，旧 forecast 无 units 时护栏退回当时的原始预期数。检测到异常或护栏处于暂停状态后，旁挂调用与 S2（含手动）停止再发请求，直到在面板确认恢复；owner 仍可在暂停卡片核对用量并手动继续（不改自动触发开关）。当前轮询清理/自动遗忘仍是纯程序，不会调用模型。
 - 模型调用只把插件构造的材料（系统提示、会话片段、记忆/候选摘要、工具定义与工具回执等）发给所选模型通道：默认 `dsh` 通道由 DSH provider 决定数据流向；显式启用 `worker` 时由插件自身的纯 Node 子进程直接向 `s2WorkerBaseUrl` 发 HTTPS/HTTP 请求，密钥从配置的宿主环境变量读取，不写入模型消息。`localStorage`、运行台账与日志都不保存密钥；未启用 worker 时父进程不直接发模型 HTTP 请求。
 
 ### 开发与测试
 
 ```bash
 node test/unit.mjs       # 纯逻辑单测（当前 131 项断言；含按任务触发 DSH 内置压缩、窗口无关策略、运行台账与 worker 子进程/循环）
-node test/ui-client.mjs  # 面板客户端交互测试（7 组，无需浏览器）
+node test/ui-client.mjs  # 面板客户端交互测试（11 组，无需浏览器）
 node test/audit-core.mjs     # 审计回归：确认原子性、合并锁内派生、遗忘持久意图与恢复、反馈凭据（31 项断言）
-node test/audit-lifecycle.mjs # 审计回归：扫描/归档/超时/游标/动态窗口预算、用量护栏、按环节用量（48 项断言）
-node test/audit-ui.mjs       # 审计回归：常驻标签、预算 0、整理运行状态、申请单、按环节用量与暂停确认（17 组）
+node test/audit-lifecycle.mjs # 审计回归：扫描/归档/超时/游标/动态窗口预算、缓存感知用量护栏、按环节用量与持久日历史（54 项断言）
+node test/audit-ui.mjs       # 审计回归：常驻标签、预算 0、整理运行状态、申请单、按环节用量与暂停确认（18 组）
 node test/e2e.mjs        # S1 离线端到端冒烟（需 Node >= 24 的 zstd；Node 22 可用下方 Electron 运行时执行）
 ```
 
 - Electron 插件冒烟、S2 集成与压缩引擎契约测试需要本机已安装 DSH，并使用其 Electron 运行时（`ELECTRON_RUN_AS_NODE=1`，Node.js >= 24）。命令形态：`ELECTRON_RUN_AS_NODE=1 "<DSH 可执行文件>" --import ./test/asar-loader.mjs test/plugin-smoke.mjs`（`test/s2-run.mjs`、`test/compaction-engine.mjs` 同理）。`test/asar-loader.mjs` 中的 asar 根路径是安装位置相关的，其他机器运行前需按本机 DSH 安装位置调整。
 - 在 Windows 上直接用 `& "<DSH 可执行文件>" ...` 可能因 GUI 子系统没有捕获到输出；用 `Start-Process -Wait -RedirectStandardOutput/-RedirectStandardError` 并设置环境变量 `ELECTRON_RUN_AS_NODE=1` 可拿到退出码和输出。需要宿主包（`@deepseek-ai/*`）的运行时测试要带 `--import ./test/asar-loader.mjs`，否则从仓库根直接运行会报找不到 `@deepseek-ai/dsh-tools` 等包。测试脚本内的 `test abort`/`s2 agent never called memory_report` 警告是集成测试刻意覆盖的中止/无报告路径，最终看 `S2 RUN OK` 与退出码 0；`test/s2-run.mjs` 还在真实 DSH 的 Cordis/ToolsService 上验证后注册的 `cua_run_code` 不被 `restrict` 遮蔽，但 guard 使执行器拒绝分发且工具体调用次数为 0。
-- 当前改动验证记录（2026-12-24）：unit 131 断言、ui-client 7 组、audit-core 31 项、audit-lifecycle 48 项、audit-ui 17 组全部通过；在 DSH 的 Electron 运行时（Node 24.22.3，带 zstd）下 `e2e` `SMOKE OK`、`PLUGIN SMOKE OK`、`S2 RUN OK`、`COMPACTION ENGINE OK`（退出码均为 0）。`test/compaction-engine.mjs` 用真实已安装的 `BasicCompactionEngine` 验证默认 65536 headroom 的 32K 失败可复现、同一模型无关策略在 32K/64K/128K/1M 窗口均通过预算计算，并验证真实 Cordis 可选注入只在 S2 会话触发。本机 PATH 默认 Node 22.13.1 不带 zstd，直接运行 `node test/e2e.mjs` 会因读不了会话日志而报 `no suitable session found`，不是业务失败。`test/probe-meta.mjs` 是维护者本地探测脚本，不纳入提交与发布包。
+- 当前改动验证记录（2026-12-25）：unit 131 断言、ui-client 11 组、audit-core 31 项、audit-lifecycle 54 项、audit-ui 18 组全部通过；在 DSH 的 Electron 运行时（Node 24.22.3，带 zstd）下重跑 `e2e` `SMOKE OK`、`PLUGIN SMOKE OK`、`S2 RUN OK`、`COMPACTION ENGINE OK`（退出码均为 0）。离线测试覆盖 A5 总览布局/称呼/卡内 token 用量图与逐色段悬停、职责分桶及按日持久化历史、重启后的上次运行时间补齐，两项 C2 缺陷修复，「记忆」页全量只读列表中的来源/领域/项目/时间/置信度/状态筛选、单行省略、详情悬浮窗、置顶只读筛选和总览数据框跳转，A7 查询分页（每页条数、筛选/置顶切换回第一页、刷新后页码钳制）和面板滚动超过阈值显示的返回顶部按钮（含无面板滚动容器时回退窗口），以及 B1 缓存感知折算护栏：原账与折算账同时持久化、权重精确断言、多轮缓存读不误报、输出偏重时触发暂停、原始/折算双基线随 owner 确认抬升、旧预期无折算值时按原始回退、面板提醒与估算边界。折算权重仅为本项目通用的本地保守估计，未用真实模型或真实服务商账单校准。面板视觉、响应式与真实交互尚未在 Electron GUI 中验收。`test/compaction-engine.mjs` 用真实已安装的 `BasicCompactionEngine` 验证默认 65536 headroom 的 32K 失败可复现、同一模型无关策略在 32K/64K/128K/1M 窗口均通过预算计算，并验证真实 Cordis 可选注入只在 S2 会话触发。本机 PATH 默认 Node 22.13.1 不带 zstd，直接运行 `node test/e2e.mjs` 会因读不了会话日志而报 `no suitable session found`，不是业务失败。`test/probe-meta.mjs` 是维护者本地探测脚本，不纳入提交与发布包。
 - **真实模型隔离自测记录（2026-12-24）**：使用 `D:\agent\memory\.selftest\dsh-home` 作为独立 `DSH_HOME`、独立 `selftest` profile 和合成记忆数据；未修改 live profile/存储，未启用自动触发。默认 `s2Executor=dsh` 通过真实 DSH headless CLI 和后端模型 `magpie/group/free` 跑通：隔离 `runs` 中的 idle 运行 `run-my1nb167-sa7q5l` 以 3 次真实模型请求完成（`memory_get`、`memory_b_plan`、`memory_report`，共 25549 tokens），停止后无额外请求，`runs.ledger.phase=reported`、`taskSessionId` 非空，报告内容与持久回执一致；自动候选链在该隔离库另生成了 3 条已审计候选和对应记忆，S2 正确识别无需重复写入。`s2Executor=worker` 由脚本 `D:\agent\memory\.selftest\real-worker-idle.mjs` 用合成候选调用真实后端模型、真实纯 Node 子进程与真实工具/台账：运行 `run-my1mt8x6-221v14` 经 6 次请求完成并计费 40327 tokens（`memory_search+memory_source`、`memory_save`、`memory_update`、`memory_close_candidate`、`memory_b_plan`、`memory_report` 各一次），写入一条置信度 0.9 的合成记忆，关闭 C1/audited 与 C2/rejected 两条候选并建立一条 B 计划；`runs.ledger` 有 4 个写/计划成功回执、2 条已关候选、1 条已读原文、最后为 `reported`，无持久化错误，真实响应报告后未再请求。自测发现并修复了默认 DSH 路径的四个问题：待处理候选在上游审计后未自动触发 idle（现自动入队）；新台账 `taskSessionId` 默认空串覆盖运行会话（现补正并保留既有非空值）；默认 DSH 工具覆盖层暴露的候选短编号/序号与底层事件指针口径不同（现统一规范化）；长原文第一页的 `nextCursor` 初版仅在工具程序返回值里、没进入模型可见的工具结果，导致模型无法续读且重复首读会再次灌整段（现 `render` 附加续读提示，重复未完成读取只回报已读进度与下一页游标）。针对最后一项，另用隔离 `dsh-home-p2` 写入合成长规范原文并预置一条 `pending` 合成候选（只测 S2 分页，不代表自动识别该文），经真实 headless DSH CLI 与真实 `magpie/group/free` 复跑：`run-my1qefny-6pfk53` 在 6 次请求、111416 tokens 内完成，两次 `memory_source` 分别读第 1、2 页，随后 `memory_save`、`memory_update`、`memory_b_plan`、`memory_close_candidate`、`memory_report` 各实际执行；落盘原文记忆 2315 字、候选转 `audited`、台账 `phase=reported`、报告后 hook 中止任务且运行保持 `completed`。详细结果保存在 `D:\agent\memory\.selftest\real-worker-idle-result.json` 与 `D:\agent\memory\.selftest\dsh-real-3.log`；隔离 p2 记录见 `D:\agent\memory\.selftest\dsh-page-run4.out`；隔离自测未验证自动定时触发、GUI 面板操作或线上配置切换。
 - 目录：`src/` 宿主实现（config、config-meta、llm、hooks、store、ui-bridge、s2/、recall/、tools/ 等）；`client.js` 浏览器面板与样式；`cordis.patch.yml` 插件包声明；`test/` 测试。无构建产物，修改后直接跑测试。
 

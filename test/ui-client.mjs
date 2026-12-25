@@ -50,6 +50,10 @@ function createHarness(fetchImpl) {
   let generation = 0;
   let loaded = null;
   const styleElements = [];
+  const scrollRequests = [];
+  const windowListeners = new Map();
+  const scrollHosts = new Set();
+  let windowScrollTop = 0;
 
   function equalDeps(a, b) {
     return !!a && !!b && a.length === b.length && a.every((v, i) => Object.is(v, b[i]));
@@ -106,13 +110,13 @@ function createHarness(fetchImpl) {
     if (changed) pendingEffects.push({ hook, fn });
   }
 
-  function expand(vnode, pathKey, gen) {
+  function expand(vnode, pathKey, gen, parentElement = null) {
     if (vnode === null || vnode === undefined || vnode === true || vnode === false) return null;
     if (typeof vnode === 'string' || typeof vnode === 'number') return String(vnode);
     if (Array.isArray(vnode)) {
       const out = [];
       vnode.forEach((v, i) => {
-        const c = expand(v, pathKey + '/' + i, gen);
+        const c = expand(v, pathKey + '/' + i, gen, parentElement);
         if (Array.isArray(c)) out.push(...c);
         else if (c !== null) out.push(c);
       });
@@ -137,10 +141,36 @@ function createHarness(fetchImpl) {
       } finally {
         currentInst = prev;
       }
-      return expand(rendered, pathKey + '.r', gen);
+      return expand(rendered, pathKey + '.r', gen, parentElement);
     }
     if (typeof type === 'string') {
-      const children = [];
+      const clean = { ...props };
+      delete clean.children;
+      const listeners = new Map();
+      const node = { type, props: clean, children: [] };
+      Object.defineProperty(node, 'parentElement', { value: parentElement, writable: true, configurable: true });
+      node.addEventListener = (event, fn) => {
+        const list = listeners.get(event) || [];
+        list.push(fn);
+        listeners.set(event, list);
+        if (event === 'scroll') scrollHosts.add(node);
+      };
+      node.removeEventListener = (event, fn) => {
+        const list = listeners.get(event) || [];
+        const i = list.indexOf(fn);
+        if (i >= 0) list.splice(i, 1);
+        if (event === 'scroll' && list.length === 0) scrollHosts.delete(node);
+      };
+      node.dispatch = (event, payload) => {
+        for (const fn of [...(listeners.get(event) || [])]) fn(payload);
+      };
+      node.scrollTo = (options) => {
+        const top = options && typeof options === 'object' ? Number(options.top) || 0 : Number(options) || 0;
+        scrollRequests.push({ target: node, top, behavior: options && options.behavior });
+        node.scrollTop = top;
+      };
+      node.scrollTop = 0;
+      const children = node.children;
       // React keeps positional slots stable when a conditional child becomes null.
       // Flattened arrays that lost their null placeholders would renumber later
       // siblings, remounting stateful components (e.g. ConfigTab) whenever a
@@ -153,7 +183,7 @@ function createHarness(fetchImpl) {
           return;
         }
         const k = v && typeof v === 'object' && v.props && v.props.key !== undefined ? ':' + v.props.key : ':' + fallbackIndex;
-        const out = expand(v, basePath + '/' + fallbackIndex + k, gen);
+        const out = expand(v, basePath + '/' + fallbackIndex + k, gen, node);
         if (Array.isArray(out)) children.push(...out);
         else if (out !== null) children.push(out);
       };
@@ -165,9 +195,10 @@ function createHarness(fetchImpl) {
       } else {
         addChild(props.children, pathKey, 0);
       }
-      const clean = { ...props };
-      delete clean.children;
-      return { type, props: clean, children };
+      const ref = props.ref;
+      if (typeof ref === 'function') ref(node);
+      else if (ref && typeof ref === 'object') ref.current = node;
+      return node;
     }
     return null;
   }
@@ -269,6 +300,31 @@ function createHarness(fetchImpl) {
     },
   };
 
+  const windowStub = {
+    __ModuleLoader__: { load(def) { loaded = def; } },
+    confirm(message) { confirmations.push(message); return confirmAnswer; },
+    get scrollY() { return windowScrollTop; },
+    get pageYOffset() { return windowScrollTop; },
+    addEventListener(type, fn) {
+      const list = windowListeners.get(type) || [];
+      list.push(fn);
+      windowListeners.set(type, list);
+    },
+    removeEventListener(type, fn) {
+      const list = windowListeners.get(type) || [];
+      const i = list.indexOf(fn);
+      if (i >= 0) list.splice(i, 1);
+    },
+    getComputedStyle(el) {
+      const classes = String((el && el.props && el.props.className) || '').split(/\s+/);
+      return { overflowY: classes.includes('tluo-mem-page') ? 'auto' : 'visible' };
+    },
+    scrollTo(options) {
+      const top = options && typeof options === 'object' ? Number(options.top) || 0 : Number(options) || 0;
+      scrollRequests.push({ target: null, top, behavior: options && options.behavior });
+      windowScrollTop = top;
+    },
+  };
   const sandbox = {
     console,
     document: documentStub,
@@ -285,10 +341,7 @@ function createHarness(fetchImpl) {
       return timerSeq;
     },
     clearInterval(id) { timers.delete(id); },
-    window: {
-      __ModuleLoader__: { load(def) { loaded = def; } },
-      confirm(message) { confirmations.push(message); return confirmAnswer; },
-    },
+    window: windowStub,
   };
   vm.createContext(sandbox);
   new vm.Script(clientSource, { filename: 'client.js' }).runInContext(sandbox);
@@ -353,8 +406,20 @@ function createHarness(fetchImpl) {
     }
   }
 
+  function simulateWindowScroll(top) {
+    windowScrollTop = top;
+    for (const fn of [...(windowListeners.get('scroll') || [])]) fn({ type: 'scroll', target: windowStub });
+  }
+  function simulateNodeScroll(node, top) {
+    assert.ok(node && typeof node.dispatch === 'function', 'expected a rendered host node');
+    node.scrollTop = top;
+    node.dispatch('scroll', { type: 'scroll', target: node });
+  }
+
   return {
     exports: clientExports, loaded, registered, slotCalls, styleElements, requests, confirmations, timers, document: documentStub,
+    scrollRequests, simulateWindowScroll, simulateNodeScroll,
+    scrollTargets: () => [...scrollHosts],
     getTree: () => tree,
     mount,
     mountView(view) {
@@ -469,6 +534,7 @@ function makeDashboard(configOverrides, counts = {}) {
       enabled: cfg.s2Enabled, autoTriggers: cfg.s2AutoTriggers,
       state: { lastFullScanAt: NOW - 10000, lastBacklogScanAt: null, lastIdleScanAt: null, lastCollectError: null },
       running: counts.running ?? null, snapshot: counts.snapshot ?? null, lastRun: null,
+      ...(counts.usage !== undefined ? { usage: counts.usage } : {}),
     },
     config: cfg,
     configFields: CONFIG_FIELDS,
@@ -539,6 +605,7 @@ function createBackendHarness() {
       preview: state.preview, logCount: state.logCount, runs: state.runs,
       configEditable: state.configEditable, configEditReason: state.configEditReason,
       running: state.s2Running, snapshot: state.s2Snapshot,
+      ...(state.s2Usage !== undefined ? { usage: state.s2Usage } : {}),
     });
   }
   const handlers = {
@@ -563,6 +630,7 @@ function createBackendHarness() {
       embedding: { available: false, reason: 'DSH llm 目录只提供对话模型；本插件当前不使用向量模型或向量检索。' },
     }),
     'manual.list': () => state.manualItems.map((m) => ({ ...m })),
+    'memory.list': () => (state.memoryItems || state.manualItems).map((m) => ({ ...m, keywords: [...(m.keywords || [])] })),
     'manual.save': (p) => {
       calls.manualSave.push(p);
       if (p.id) {
@@ -811,7 +879,7 @@ await ta('面板入口开关：兜底常驻、侧栏默认开/设置默认关，
   iconHarness.dispose();
 });
 
-await ta('设置面板全链路：总览、人工记忆 CRUD、置顶、合并审批、反馈、整理运行、遗忘清理', async () => {
+await ta('设置面板全链路：总览、记忆总表与人工记忆 CRUD、置顶、合并审批、反馈、整理运行、遗忘清理', async () => {
   const { harness, state, calls } = createBackendHarness();
 
   // First page load shows a loading state, then loads the dashboard via same-origin POST RPC.
@@ -829,7 +897,7 @@ await ta('设置面板全链路：总览、人工记忆 CRUD、置顶、合并�
   let tree = harness.getTree();
   assert.match(nodeText(tree), /已同步 · 8 秒自动刷新/);
   const tabs = findAll(tree, (n) => hasClass(n, 'tluo-mem-tab'));
-  assert.deepEqual(tabs.map((t) => nodeText(t).replace(/\d+$/, '')), ['总览', '人工记忆', '置顶', '合并申请', '反馈观察', '整理运行', '遗忘清理', '运行配置']);
+  assert.deepEqual(tabs.map((t) => nodeText(t).replace(/\d+$/, '')), ['总览', '记忆', '置顶', '合并申请', '反馈观察', '整理运行', '遗忘清理', '运行配置']);
   assert.match(nodeText(tree), /有 1 条合并申请等待你审批/);
   assert.match(nodeText(tree), /查看合并申请/);
   assert.match(nodeText(tree), /自动遗忘定时器/);
@@ -838,16 +906,16 @@ await ta('设置面板全链路：总览、人工记忆 CRUD、置顶、合并�
   assert.match(nodeText(tree), /仍可处理的举旗/);
   assert.match(nodeText(tree), /当前没有仍可处理的待复核\/被举旗记忆/);
 
-  // ---- Manual memories: list, create with empty summary, edit with cleared summary, validation, delete confirm.
-  openTab(harness, '人工记忆');
+  // ---- Memory tab: full catalog list with single-line rows; owner CRUD stays available for origin=owner.
+  openTab(harness, '记忆');
   await harness.flush();
   tree = harness.getTree();
-  assert.equal(requestsOf(harness, 'manual.list').length, 1);
-  assert.match(nodeText(tree), /人工记忆受硬保护/);
-  assert.match(nodeText(tree), /共 1 条人工记忆/);
-  assert.match(nodeText(tree), /用户原话：发布前必须亲自确认。/);
+  assert.equal(requestsOf(harness, 'memory.list').length, 1);
+  assert.match(nodeText(tree), /全部记忆都在这里，按来源分级保护/);
+  assert.match(nodeText(tree), /共 1 条记忆 · 当前显示 1 条/);
+  assert.match(nodeText(tree), /发布前人工确认/);
   assert.match(nodeText(tree), /人工录入/);
-  assert.match(nodeText(tree), /未列入索引/);
+  assert.match(nodeText(tree), /owner/);
 
   clickButton(harness, '+ 新建人工记忆', { exact: true });
   tree = harness.getTree();
@@ -870,7 +938,7 @@ await ta('设置面板全链路：总览、人工记忆 CRUD、置顶、合并�
   assert.equal(Object.prototype.hasOwnProperty.call(calls.manualSave[0], 'summary'), false, 'blank summary must be omitted');
   assert.equal(Object.prototype.hasOwnProperty.call(calls.manualSave[0], 'id'), false, 'new manual memory must not send id');
   assert.match(toastText(harness), /人工记忆已创建/);
-  assert.match(nodeText(harness.getTree()), /共 2 条人工记忆/);
+  assert.match(nodeText(harness.getTree()), /共 2 条记忆 · 当前显示 2 条/);
 
   // Edit the original owner memory and clear its summary -> omit summary so the host re-derives it.
   const editButtons = findAll(harness.getTree(), (n) => n.type === 'button' && nodeText(n) === '编辑');
@@ -914,7 +982,7 @@ await ta('设置面板全链路：总览、人工记忆 CRUD、置顶、合并�
   assert.equal(calls.manualDelete.length, 1);
   assert.deepEqual(calls.manualDelete[0], { id: 'm-owner-1', confirm: true });
   assert.match(toastText(harness), /人工记忆已永久删除/);
-  assert.match(nodeText(harness.getTree()), /共 1 条人工记忆/);
+  assert.match(nodeText(harness.getTree()), /共 1 条记忆 · 当前显示 1 条/);
 
   // ---- Pins: list, create, client-side length guard, no network on invalid.
   const dashboardCallsBeforePins = requestsOf(harness, 'dashboard').length;
@@ -1403,7 +1471,7 @@ await ta('设置面板风险确认与只读降级：打开自动整理/回退提
   clickButton(backend.harness, '保存并重启插件', { exact: true });
   assert.equal(backend.calls.configSave.length, 0);
   const msg = backend.harness.confirmations.at(-1);
-  assert.match(msg, /打开自动整理总闸后，idle \/ 积压 \/ 定时会真实调用 LLM 并产生费用/);
+  assert.match(msg, /打开自动整理总闸后，会话整理、工作区整理和全库整理会真实调用 LLM 并产生费用/);
   assert.match(msg, /允许撤销迁移仅用于调测，会改动用户数据的归属/);
   assert.match(msg, /需要额外确认/);
 
@@ -1472,6 +1540,656 @@ await ta('设置面板错误与空态：dashboard 失败可重试，保存失败
   assert.deepEqual(backend.calls.configSave[0], { patch: { s2IdleDelayMs: 310000 } });
   assert.match(toastText(backend.harness), /已保存 1 项配置/);
   assert.match(nodeText(backend.harness.getTree()), /已保存；等待宿主重启插件并重新连接/);
+});
+
+await ta('总览：三角色状态常驻顶部、记忆气泡分组、每日用量按职责堆叠并保留历史', async () => {
+  const backend = createBackendHarness();
+  const now = Date.now();
+  backend.state.s2Snapshot = {
+    idle: { busy: true, queued: 2, runs: 1, taskCount: 0, lastRun: { startedAt: now - 90000, endedAt: now - 60000 }, lastError: null },
+    backlog: { busy: false, queued: 0, runs: 1, taskCount: 0, lastRun: { startedAt: now - 120000, endedAt: now - 110000 }, lastError: '模型请求超时' },
+    timer: { busy: false, queued: 0, runs: 1, taskCount: 0, lastRun: null, lastError: null },
+  };
+  backend.state.s2Usage = {
+    day: '2026-12-25', month: '2026-12', calls: 4, tokens: 12000000,
+    byDuty: {
+      s1: { calls: 2, tokens: 9000000 }, idle: { calls: 1, tokens: 1500000 },
+      backlog: { calls: 1, tokens: 1000000 }, timer: { calls: 0, tokens: 500000 }, other: { calls: 0, tokens: 0 },
+    },
+    history: {
+      '2026-12-24': {
+        total: { calls: 2, tokens: 2000000 },
+        byDuty: { s1: { calls: 1, tokens: 500000 }, idle: { calls: 1, tokens: 1500000 } },
+        byKind: { 's1.audit': { calls: 1, tokens: 500000 }, scan: { calls: 1, tokens: 1500000 } },
+      },
+      '2026-12-20': {
+        total: { calls: 4, tokens: 4000000 },
+        byDuty: { timer: { calls: 4, tokens: 4000000 } }, byKind: { scan: { calls: 4, tokens: 4000000 } },
+      },
+      // 今天永远以活账为准，忽略历史里同名的陈旧副本。
+      '2026-12-25': { total: { calls: 99, tokens: 99000000 }, byDuty: { other: { calls: 99, tokens: 99000000 } }, byKind: {} },
+    },
+  };
+  backend.harness.mountView('page');
+  await backend.harness.flush();
+  const tree = backend.harness.getTree();
+
+  const strips = findAll(tree, (n) => hasClass(n, 'tluo-mem-status-strip'));
+  assert.equal(strips.length, 1);
+  const roles = findAll(strips[0], (n) => hasClass(n, 'tluo-mem-status-role'));
+  assert.equal(roles.length, 3, 'idle, backlog and timer resident roles are all visible');
+  assert.match(nodeText(roles[0]), /会话整理.*运行中 · 排队 2.*上次运行/);
+  assert.doesNotMatch(nodeText(roles[0]), /从未/);
+  assert.match(nodeText(roles[1]), /工作区整理.*上次异常.*上次运行/);
+  assert.match(nodeText(roles[2]), /全库整理.*空闲.*上次运行/);
+  assert.doesNotMatch(nodeText(roles[2]), /从未/, 'persisted recentRuns fill last-run time when this process has no slot.lastRun yet');
+  assert.match(roles[2].props.title, /上次运行 \d{4}\/\d{2}\/\d{2}/);
+  assert.match(roles[1].props.title, /模型请求超时/);
+  assert.match(roles[0].props.title, /上次运行/);
+  assert.equal(findAll(strips[0], (n) => hasClass(n, 'tluo-mem-status-busy')).length, 1);
+  assert.equal(findAll(strips[0], (n) => hasClass(n, 'tluo-mem-status-bad')).length, 1);
+  assert.equal(findAll(strips[0], (n) => hasClass(n, 'tluo-mem-status-idle')).length, 1);
+
+  const bubbles = findAll(tree, (n) => hasClass(n, 'tluo-mem-memory-bubbles'));
+  assert.equal(bubbles.length, 1, 'the memory summary metrics are wrapped together in a bubble group');
+  assert.equal(findAll(bubbles[0], (n) => hasClass(n, 'tluo-mem-stat')).length, 8);
+  for (const label of ['记忆总数', '候选总数', '待审候选', '人工记忆', '置顶提示', '待审批合并', '可自动清理', '待处理举旗/复核']) {
+    assert.ok(nodeText(bubbles[0]).includes(label), 'memory bubble missing: ' + label);
+  }
+
+  const cards = findAll(tree, (n) => hasClass(n, 'tluo-mem-card'));
+  const usageIdx = cards.findIndex((n) => nodeText(n).includes('模型用量'));
+  assert.ok(usageIdx >= 0, 'model usage card exists');
+  assert.doesNotMatch(nodeText(tree), /最近一次整理|模型用量（按环节）|每日 Token 消耗/, 'overview uses the concise headings and no longer repeats the latest run');
+  assert.equal(cards.filter((n) => nodeText(n).includes('模型用量')).length, 1);
+  const chartCards = findAll(tree, (n) => hasClass(n, 'tluo-mem-chart'));
+  assert.equal(chartCards.length, 1);
+  const chartCard = cards[usageIdx];
+  const chart = findAll(chartCard, (n) => hasClass(n, 'tluo-mem-usage-chart'));
+  assert.equal(chart.length, 1, 'daily chart is embedded in the model usage card as a second row');
+  assert.equal(findAll(tree, (n) => hasClass(n, 'tluo-mem-usage-chart')).length, 1);
+  assert.ok(nodeText(chartCard).indexOf('token用量') < nodeText(chartCard).indexOf('各环节用量'), 'chart sits above the by-stage usage list');
+  assert.match(nodeText(chart[0]), /最近 7 天按整理任务堆叠，只统计记忆插件的模型调用；主对话自己的模型调用不在其中/);
+  const rows = findAll(chartCard, (n) => hasClass(n, 'tluo-mem-chart-day'));
+  assert.equal(rows.length, 7, 'seven calendar days ending at today');
+  assert.deepEqual(rows.map((r) => nodeText(r)), ['012-19', '4M12-20', '012-21', '012-22', '012-23', '2M12-24', '12M今天']);
+  assert.equal(findAll(chartCard, (n) => hasClass(n, 'tluo-mem-chart-today')).length, 1);
+  assert.equal(nodeText(findAll(chartCard, (n) => hasClass(n, 'tluo-mem-chart-today'))[0]), '12M今天');
+  assert.deepEqual(rows.map((r) => findAll(r, (n) => hasClass(n, 'tluo-mem-chart-seg')).length), [0, 1, 0, 0, 0, 2, 4]);
+
+  const todaySegs = findAll(rows[6], (n) => hasClass(n, 'tluo-mem-chart-seg'));
+  assert.deepEqual(todaySegs.map((n) => n.props.className.match(/tluo-mem-duty-(\w+)/)[1]), ['s1', 'idle', 'backlog', 'timer']);
+  const heights = todaySegs.map((n) => parseFloat(n.props.style.height));
+  assert.ok(Math.abs(heights[0] - 75) < 1e-9 && Math.abs(heights[1] - 12.5) < 1e-9 && Math.abs(heights[2] - 8.333333333333332) < 1e-9);
+  assert.ok(Math.abs(heights.reduce((a, b) => a + b, 0) - 100) < 1e-9, 'today stack is 100% of the bar');
+  assert.doesNotMatch(rows[6].props.title, /其他（未归类）/);
+  assert.match(rows[6].props.title, /2026-12-25：12M tokens，4 次模型调用/);
+  assert.match(rows[6].props.title, /S1 主对话旁挂 9M tokens（2 次）/);
+  assert.match(rows[6].props.title, /会话整理 1.5M tokens（1 次）/);
+  assert.match(rows[6].props.title, /工作区整理 1M tokens（1 次）/);
+  assert.match(rows[6].props.title, /全库整理 500k tokens（0 次）/);
+  assert.equal(todaySegs[0].props.title, '2026-12-25 · S1 主对话旁挂：9M tokens（2 次）');
+  assert.equal(todaySegs[1].props.title, '2026-12-25 · 会话整理：1.5M tokens（1 次）');
+  assert.equal(todaySegs[1].props['aria-label'], '2026-12-25 · 会话整理：1.5M tokens（1 次）');
+  assert.equal(todaySegs[2].props.title, '2026-12-25 · 工作区整理：1M tokens（1 次）');
+  assert.equal(todaySegs[3].props.title, '2026-12-25 · 全库整理：500k tokens（0 次）');
+
+  const yesterdaySegs = findAll(rows[5], (n) => hasClass(n, 'tluo-mem-chart-seg'));
+  assert.deepEqual(yesterdaySegs.map((n) => n.props.className.match(/tluo-mem-duty-(\w+)/)[1]), ['s1', 'idle']);
+  assert.deepEqual(yesterdaySegs.map((n) => parseFloat(n.props.style.height)), [25, 75], 'history uses its own persisted duty mix, not today\'s');
+  const legend = findAll(chartCard, (n) => hasClass(n, 'tluo-mem-chart-legend-item'));
+  assert.deepEqual(legend.map(nodeText), ['S1 主对话旁挂（检测/审计/核验）', 'S2 · 会话整理', 'S2 · 工作区整理', 'S2 · 全库整理']);
+
+  // Empty ledger still renders the chart shell and a clear empty state.
+  const empty = createBackendHarness();
+  empty.state.s2Snapshot = undefined;
+  empty.harness.mountView('page');
+  await empty.harness.flush();
+  const emptyTree = empty.harness.getTree();
+  assert.match(nodeText(emptyTree), /最近 7 天尚无记忆模型调用/);
+  assert.equal(findAll(emptyTree, (n) => hasClass(n, 'tluo-mem-chart-seg')).length, 0);
+  assert.equal(findAll(emptyTree, (n) => hasClass(n, 'tluo-mem-status-unknown')).length, 3, 'a missing role snapshot reads as unknown, not busy');
+  assert.match(nodeText(findAll(emptyTree, (n) => hasClass(n, 'tluo-mem-status-role'))[2]), /全库整理.*未知.*上次运行/);
+  assert.match(findAll(emptyTree, (n) => hasClass(n, 'tluo-mem-status-role'))[2].props.title, /当前进程未提供该任务状态/);
+});
+
+await ta('记忆总表：全量记忆按来源/领域/项目/时间/置信度/状态筛选、单行摘要、详情悬浮窗与总览跳转', async () => {
+  const now = Date.now();
+  const hour = 3600000;
+  const day = 24 * hour;
+  const memoryRows = [
+    {
+      id: 'm-owner-1', origin: 'owner', domain: 'project', domainKey: 'D:\\projA',
+      content: '用户原话：owner-projA-content-body，发布前必须由我本人确认。', summary: 'Owner 项目A 发布前确认',
+      keywords: ['发布', 'owner'], confidence: 0.9, validity: 'valid', needsReview: false, questioned: false,
+      salience: 0.9, salienceNote: '人工置顶前的核心约定', recall: 'unlisted', version: 3,
+      provenance: { sessionId: 'session-owner', seqStart: 3, seqEnd: 5 },
+      createdAt: now - 100 * day, updatedAt: now - hour,
+    },
+    {
+      id: 'm-system-owner', origin: 'derived', domain: 'owner', domainKey: '',
+      content: '系统提炼：用户希望每次先给结论。', summary: '用户偏好：回答先给结论',
+      keywords: ['偏好'], confidence: 0.72, validity: 'valid', needsReview: true, questioned: false,
+      salience: 0.6, recall: 'active', createdAt: now - 2 * day, updatedAt: now - 2 * day,
+    },
+    {
+      id: 'm-projA-build', origin: 'derived', domain: 'project', domainKey: 'D:\\projA',
+      content: '旧的构建命令已经不再使用。', summary: '项目A 旧构建命令已过时',
+      keywords: ['构建'], confidence: 0.55, validity: 'stale', needsReview: false, questioned: false,
+      salience: 0.2, recall: 'unlisted', archivedAt: now - day, archivedReason: '超过保留期',
+      createdAt: now - 20 * day, updatedAt: now - 20 * day,
+    },
+    {
+      id: 'm-projB-rule', origin: 'derived', domain: 'project', domainKey: 'D:\\projB',
+      content: '项目B 的部署必须走灰度发布。', summary: '项目B 的部署约定',
+      keywords: ['部署'], confidence: 0.85, validity: 'valid', needsReview: false,
+      questioned: true, questionedBy: 'review-agent', questionedAt: now - 30 * day, questionedNote: '证据不足，需要复核',
+      salience: 0.7, recall: 'active', createdAt: now - day, updatedAt: now - 40 * day,
+    },
+    {
+      id: 'm-task-1', origin: 'derived', domain: 'task', domainKey: 'session-1',
+      content: '会话里说过，后来已经并入人工记忆。', summary: '会话内已被合并的约定',
+      keywords: ['会话'], confidence: 0.65, validity: 'valid', needsReview: false, questioned: false,
+      salience: 0.4, recall: 'passive', mergedInto: 'm-owner-1',
+      createdAt: now - 4 * day, updatedAt: now - 4 * day,
+    },
+    {
+      id: 'm-forget', origin: 'derived', domain: 'project', domainKey: 'D:\\projA',
+      content: '这条过期草稿已经满足自动清理条件。', summary: '可自动清理的过期草稿',
+      keywords: ['草稿'], confidence: 0.5, validity: 'valid', needsReview: false, questioned: false,
+      salience: 0.1, recall: 'unlisted', archivedAt: now - 60 * day, archivedReason: '保留期届满',
+      createdAt: now - 100 * day, updatedAt: now - 100 * day,
+    },
+    {
+      id: 'm-projB-test', origin: 'derived', domain: 'project', domainKey: 'D:\\projB',
+      content: '项目B 测试命令：先跑回归。', summary: '项目B 测试约定',
+      keywords: ['测试'], confidence: 0.6, validity: 'valid', needsReview: false, questioned: false,
+      salience: 0.5, recall: 'active', createdAt: now - 3 * day, updatedAt: now - 3 * day,
+    },
+  ];
+
+  const harness = createBackendHarness();
+  harness.state.memoryItems = memoryRows;
+  harness.state.preview = { count: 1, ids: ['m-forget'], retentionDays: 30 };
+  harness.harness.mountView('page');
+  await harness.harness.flush();
+  const tree = () => harness.harness.getTree();
+  const rows = () => findAll(tree(), (n) => hasClass(n, 'tluo-mem-query-row'));
+  const summaries = () => findAll(tree(), (n) => hasClass(n, 'tluo-mem-summary-ellipsis')).map(nodeText);
+  const control = (label) => {
+    const found = findAll(tree(), (n) => (n.type === 'input' || n.type === 'select') && n.props['aria-label'] === label);
+    assert.equal(found.length, 1, 'expected one filter control: ' + label);
+    return found[0];
+  };
+  const setFilter = (label, value) => setValue(control(label), value);
+  const resetFilters = () => {
+    const clear = findAll(tree(), (n) => n.type === 'button' && nodeText(n) === '清除筛选');
+    assert.equal(clear.length, 1);
+    if (clear[0].props.disabled !== true) clear[0].props.onClick();
+  };
+
+  // The tab is titled just 记忆; the rows are single-line ellipsized summaries, while the
+  // full original content is reserved for the detail dialog (no derived row is editable).
+  assert.deepEqual(findAll(tree(), (n) => hasClass(n, 'tluo-mem-tab')).map((n) => nodeText(n).replace(/\d+$/, '')), ['总览', '记忆', '置顶', '合并申请', '反馈观察', '整理运行', '遗忘清理', '运行配置']);
+  openTab(harness.harness, '记忆');
+  await harness.harness.flush();
+  assert.equal(requestsOf(harness.harness, 'memory.list').length, 1);
+  assert.deepEqual(summaries(), memoryRows.map((m) => m.summary));
+  assert.equal(rows().length, 7, 'the 记忆 tab shows both owner and derived memories, including retired rows');
+  assert.match(nodeText(tree()), /共 7 条记忆 · 当前显示 7 条/);
+  assert.equal(findAll(tree(), (n) => n.type === 'button' && nodeText(n) === '编辑').length, 1, 'only the owner row is editable');
+  assert.equal(findAll(tree(), (n) => n.type === 'button' && nodeText(n) === '永久删除').length, 1, 'only the owner row can be deleted');
+  assert.equal(findAll(tree(), (n) => n.type === 'button' && nodeText(n) === '查看详情').length, 7);
+  const ownerSummaryCell = findAll(rows()[0], (n) => hasClass(n, 'tluo-mem-summary-ellipsis'))[0];
+  assert.ok(ownerSummaryCell, 'summary is rendered in its own single-line cell');
+  assert.equal(ownerSummaryCell.props.title, 'Owner 项目A 发布前确认');
+  assert.match(clientSource, /\.tluo-mem-cell-ellipsis \{ display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; \}/);
+  assert.match(clientSource, /\.tluo-mem-query-table td \{[^}]*white-space: nowrap; overflow: hidden; text-overflow: ellipsis;/);
+  assert.doesNotMatch(nodeText(rows()[0]), /owner-projA-content-body/, 'full content is not expanded in the table row');
+  assert.match(nodeText(rows()[0]), /owner/);
+  assert.match(nodeText(rows()[0]), /项目（project）/);
+  assert.match(nodeText(rows()[0]), /D:\\projA/);
+  assert.match(nodeText(rows()[3]), /有效 · 被举旗/);
+  assert.match(nodeText(rows()[4]), /已合并/);
+
+  // Detail dialog shows the complete body and read-only metadata, then closes.
+  findAll(rows()[0], (n) => n.type === 'button' && nodeText(n) === '查看详情')[0].props.onClick();
+  let dialogs = findAll(tree(), (n) => n.type === 'div' && n.props.role === 'dialog');
+  assert.equal(dialogs.length, 1);
+  const dialogText = nodeText(dialogs[0]);
+  assert.match(dialogText, /记忆详情/);
+  assert.match(dialogText, /Owner 项目A 发布前确认/);
+  assert.match(dialogText, /m-owner-1/);
+  assert.match(dialogText, /owner-projA-content-body，发布前必须由我本人确认/);
+  assert.match(dialogText, /owner · 人工录入/);
+  assert.match(dialogText, /项目（project）/);
+  assert.match(dialogText, /D:\\projA/);
+  assert.match(dialogText, /90% · 确认正确/);
+  assert.match(dialogText, /人工置顶前的核心约定/);
+  assert.match(dialogText, /来源会话与序号/);
+  assert.match(dialogText, /session-owner · seq 3–5/);
+  assert.equal(findAll(dialogs[0], (n) => n.type === 'button' && nodeText(n) === '编辑').length, 0, 'the dialog is read-only');
+  const closeDetail = findAll(dialogs[0], (n) => n.type === 'button' && n.props['aria-label'] === '关闭记忆详情');
+  assert.equal(closeDetail.length, 1);
+  closeDetail[0].props.onClick();
+  assert.equal(findAll(tree(), (n) => n.props && n.props.role === 'dialog').length, 0);
+
+  // Local keyword search covers summary, body, IDs and keywords, case-insensitively.
+  setFilter('搜索记忆', 'projA-CONTENT-body');
+  assert.deepEqual(summaries(), ['Owner 项目A 发布前确认']);
+  resetFilters();
+  assert.equal(control('搜索记忆').props.value, '');
+  assert.equal(rows().length, 7);
+
+  // Source, domain, project/scope key and confidence are independent selectors.
+  setFilter('来源筛选', 'owner');
+  assert.deepEqual(summaries(), ['Owner 项目A 发布前确认']);
+  setFilter('来源筛选', 'derived');
+  assert.equal(rows().length, 6);
+  resetFilters();
+  setFilter('领域筛选', 'owner');
+  assert.deepEqual(summaries(), ['用户偏好：回答先给结论']);
+  resetFilters();
+  setFilter('项目范围键筛选', 'D:\\projA');
+  assert.deepEqual(summaries(), ['Owner 项目A 发布前确认', '项目A 旧构建命令已过时', '可自动清理的过期草稿']);
+  setFilter('项目范围键筛选', 'D:\\projB');
+  assert.deepEqual(summaries(), ['项目B 的部署约定', '项目B 测试约定']);
+  setFilter('项目范围键筛选', '__no_domain_key__');
+  assert.deepEqual(summaries(), ['用户偏好：回答先给结论']);
+  resetFilters();
+  setFilter('置信度筛选', 'high');
+  assert.deepEqual(summaries(), ['Owner 项目A 发布前确认', '项目B 的部署约定']);
+  setFilter('置信度筛选', 'medium');
+  assert.deepEqual(summaries(), ['用户偏好：回答先给结论', '会话内已被合并的约定', '项目B 测试约定']);
+  setFilter('置信度筛选', 'low');
+  assert.deepEqual(summaries(), ['项目A 旧构建命令已过时', '可自动清理的过期草稿']);
+  resetFilters();
+
+  // Time filters use the chosen timestamp; "today"/windows are relative to local now.
+  setFilter('时间范围筛选', '7d');
+  assert.deepEqual(summaries(), ['Owner 项目A 发布前确认', '用户偏好：回答先给结论', '会话内已被合并的约定', '项目B 测试约定']);
+  setFilter('时间依据筛选', 'created');
+  assert.deepEqual(summaries(), ['用户偏好：回答先给结论', '项目B 的部署约定', '会话内已被合并的约定', '项目B 测试约定']);
+  setFilter('时间范围筛选', '30d');
+  assert.deepEqual(summaries(), ['用户偏好：回答先给结论', '项目A 旧构建命令已过时', '项目B 的部署约定', '会话内已被合并的约定', '项目B 测试约定']);
+  setFilter('时间范围筛选', 'today');
+  assert.deepEqual(summaries(), []);
+  assert.match(nodeText(tree()), /没有符合当前筛选条件的记忆/);
+  resetFilters();
+
+  // Lifecycle/status filters, including the special recall-preview set and flagged rows.
+  setFilter('状态筛选', 'active');
+  assert.deepEqual(summaries(), ['Owner 项目A 发布前确认', '用户偏好：回答先给结论', '项目B 的部署约定', '项目B 测试约定']);
+  setFilter('状态筛选', 'flagged');
+  assert.deepEqual(summaries(), ['用户偏好：回答先给结论', '项目B 的部署约定']);
+  setFilter('状态筛选', 'forget');
+  assert.deepEqual(summaries(), ['可自动清理的过期草稿']);
+  setFilter('状态筛选', 'archived');
+  assert.deepEqual(summaries(), ['项目A 旧构建命令已过时', '可自动清理的过期草稿']);
+  setFilter('状态筛选', 'merged');
+  assert.deepEqual(summaries(), ['会话内已被合并的约定']);
+  setFilter('状态筛选', 'stale');
+  assert.deepEqual(summaries(), ['项目A 旧构建命令已过时']);
+  setFilter('状态筛选', 'invalid');
+  assert.equal(rows().length, 0);
+  assert.match(nodeText(tree()), /没有符合当前筛选条件的记忆/);
+  resetFilters();
+
+  // Conditions combine (AND). A flagged item also exposes the question metadata in the dialog.
+  setFilter('来源筛选', 'derived');
+  setFilter('状态筛选', 'flagged');
+  setFilter('置信度筛选', 'medium');
+  assert.deepEqual(summaries(), ['用户偏好：回答先给结论']);
+  resetFilters();
+  setFilter('状态筛选', 'flagged');
+  const flaggedButtons = findAll(rows()[1], (n) => n.type === 'button' && nodeText(n) === '查看详情');
+  flaggedButtons[0].props.onClick();
+  dialogs = findAll(tree(), (n) => n.props && n.props.role === 'dialog');
+  assert.equal(dialogs.length, 1);
+  const flaggedText = nodeText(dialogs[0]);
+  assert.match(flaggedText, /证据不足，需要复核/);
+  assert.match(flaggedText, /review-agent/);
+  assert.match(flaggedText, /被举旗是 · 来源：review-agent/);
+  assert.match(flaggedText, /85% · 确认正确/);
+  findAll(dialogs[0], (n) => n.type === 'button' && n.props['aria-label'] === '关闭记忆详情')[0].props.onClick();
+  resetFilters();
+
+  // 置顶筛选：pinned entries stay a separate store but are readable in the same table.
+  harness.state.pins = [
+    { id: 'pin-global', scope: 'global', scopeKey: '', content: '回答先给结论，不要铺垫。', createdAt: now - 20 * day, updatedAt: now - hour },
+    { id: 'pin-projA', scope: 'workspace', scopeKey: 'D:\\projA', content: '项目A 发布前先跑全量回归。', createdAt: now - 2 * day, updatedAt: now - 2 * day },
+    { id: 'pin-session', scope: 'session', scopeKey: 'session-9', content: '本会话用表格对比方案。', createdAt: now - 50 * day, updatedAt: now - 50 * day },
+  ];
+  const togglePin = () => findAll(tree(), (n) => n.type === 'button' && nodeText(n) === '只看置顶提示')[0].props.onClick();
+  togglePin();
+  await harness.harness.flush();
+  assert.equal(requestsOf(harness.harness, 'pinned.list').length, 1, 'pinned entries are fetched lazily only when the pinned filter is used');
+  assert.match(nodeText(tree()), /正在查看置顶提示/);
+  assert.match(nodeText(tree()), /共 3 条置顶提示 · 当前显示 3 条/);
+  assert.deepEqual(summaries(), ['回答先给结论，不要铺垫。', '项目A 发布前先跑全量回归。', '本会话用表格对比方案。']);
+  assert.equal(rows().length, 3);
+  assert.ok(rows().every((r) => hasClass(r, 'tluo-mem-query-row-pinned')));
+  assert.ok(rows().every((r) => nodeText(findAll(r, (n) => hasClass(n, 'tluo-mem-origin-pinned'))[0]) === '置顶'));
+  assert.match(nodeText(rows()[0]), /全局.*所有会话.*—.*常驻/);
+  assert.match(nodeText(rows()[1]), /工作区.*D:\\projA.*—.*常驻/);
+  assert.match(nodeText(rows()[2]), /会话.*session-9/);
+  assert.equal(findAll(tree(), (n) => n.type === 'button' && (nodeText(n) === '编辑' || nodeText(n) === '永久删除')).length, 0, 'pinned rows are read-only here; management remains on the 置顶 tab');
+  assert.equal(findAll(tree(), (n) => n.type === 'button' && nodeText(n) === '新建人工记忆').length, 0);
+  for (const label of ['来源筛选', '领域筛选', '项目范围键筛选', '置信度筛选', '状态筛选']) {
+    assert.equal(control(label).props.disabled, true, label + ' does not apply to pinned entries');
+  }
+  assert.match(nodeText(tree()), /置顶提示不是记忆表记录/);
+  // Keyword and time filters work on pinned entries too.
+  setFilter('搜索记忆', '全量回归');
+  assert.deepEqual(summaries(), ['项目A 发布前先跑全量回归。']);
+  setFilter('搜索记忆', '');
+  setFilter('时间范围筛选', '7d');
+  assert.deepEqual(summaries(), ['回答先给结论，不要铺垫。', '项目A 发布前先跑全量回归。']);
+  setFilter('时间依据筛选', 'created');
+  assert.deepEqual(summaries(), ['项目A 发布前先跑全量回归。']);
+  setFilter('时间依据筛选', 'updated');
+  setFilter('时间范围筛选', 'all');
+  setFilter('搜索记忆', '不存在的内容');
+  assert.equal(rows().length, 0);
+  assert.match(nodeText(tree()), /没有符合当前筛选条件的置顶提示/);
+  setFilter('搜索记忆', '');
+
+  // The same detail dialog shows a complete pinned record and nothing from the memory-only fields.
+  findAll(rows()[1], (n) => n.type === 'button' && nodeText(n) === '查看详情')[0].props.onClick();
+  let pinDialogs = findAll(tree(), (n) => n.props && n.props.role === 'dialog');
+  assert.equal(pinDialogs.length, 1);
+  const pinDialogText = nodeText(pinDialogs[0]);
+  assert.match(pinDialogText, /置顶详情/);
+  assert.match(pinDialogText, /项目A 发布前先跑全量回归。/);
+  assert.match(pinDialogText, /pin-projA/);
+  assert.match(pinDialogText, /置顶提示.*工作区/);
+  assert.match(pinDialogText, /独立于记忆表的常驻指令/);
+  assert.match(pinDialogText, /项目 \/ 范围键/);
+  assert.match(pinDialogText, /D:\\projA/);
+  assert.doesNotMatch(pinDialogText, /置信度|显著性|召回档位/);
+  const closePin = findAll(pinDialogs[0], (n) => n.type === 'button' && n.props['aria-label'] === '关闭置顶详情');
+  assert.equal(closePin.length, 1);
+  closePin[0].props.onClick();
+  assert.equal(findAll(tree(), (n) => n.props && n.props.role === 'dialog').length, 0);
+
+  // Returning to all memories resets inapplicable filters and does not fetch pins again.
+  findAll(tree(), (n) => n.type === 'button' && nodeText(n) === '返回全部记忆')[0].props.onClick();
+  await harness.harness.flush();
+  assert.equal(summaries().length, 7);
+  assert.match(nodeText(tree()), /共 7 条记忆 · 当前显示 7 条/);
+  assert.notEqual(control('来源筛选').props.disabled, true);
+  assert.equal(requestsOf(harness.harness, 'pinned.list').length, 1);
+
+  // Overview memory bubbles are keyboard-focusable buttons. The four pure memory counters
+  // land on 记忆 with their filter; counters about other stores open those dedicated pages.
+  const jump = createBackendHarness();
+  jump.state.memoryItems = memoryRows;
+  jump.state.preview = { count: 1, ids: ['m-forget'], retentionDays: 30 };
+  jump.harness.mountView('page');
+  await jump.harness.flush();
+  const bubble = () => findAll(jump.harness.getTree(), (n) => hasClass(n, 'tluo-mem-memory-bubbles'))[0];
+  const statButton = (label) => {
+    const found = findAll(bubble(), (n) => n.type === 'button' && hasClass(n, 'tluo-mem-stat')
+      && findAll(n, (c) => hasClass(c, 'tluo-mem-stat-label') && nodeText(c) === label).length === 1);
+    assert.equal(found.length, 1, 'memory metric should be a clickable button: ' + label);
+    return found[0];
+  };
+  const activeTab = () => findAll(jump.harness.getTree(), (n) => hasClass(n, 'tluo-mem-tab-active')).map(nodeText).join('');
+  const statButtons = findAll(bubble(), (n) => n.type === 'button' && hasClass(n, 'tluo-mem-stat'));
+  assert.equal(statButtons.length, 8, 'all eight memory overview bubbles are clickable');
+  assert.equal(findAll(bubble(), (n) => hasClass(n, 'tluo-mem-stat-clickable')).length, 8);
+  assert.ok(statButtons.every((n) => nodeText(n).includes('→')));
+  const jumpSummaries = () => findAll(jump.harness.getTree(), (n) => hasClass(n, 'tluo-mem-summary-ellipsis')).map(nodeText);
+  const jumpControl = (label) => findAll(jump.harness.getTree(), (n) => n.type === 'select' && n.props['aria-label'] === label)[0];
+  const backToOverview = async () => { openTab(jump.harness, '总览'); await jump.harness.flush(); };
+
+  statButton('记忆总数').props.onClick();
+  await jump.harness.flush();
+  assert.equal(activeTab(), '记忆');
+  assert.equal(jumpSummaries().length, 7);
+  assert.equal(jumpControl('来源筛选').props.value, 'all');
+  await backToOverview();
+
+  statButton('人工记忆').props.onClick();
+  await jump.harness.flush();
+  assert.equal(activeTab(), '记忆');
+  assert.equal(jumpControl('来源筛选').props.value, 'owner');
+  assert.equal(jumpControl('状态筛选').props.value, 'active');
+  assert.deepEqual(jumpSummaries(), ['Owner 项目A 发布前确认']);
+  await backToOverview();
+
+  statButton('可自动清理').props.onClick();
+  await jump.harness.flush();
+  assert.equal(activeTab(), '记忆');
+  assert.equal(jumpControl('状态筛选').props.value, 'forget');
+  assert.deepEqual(jumpSummaries(), ['可自动清理的过期草稿']);
+  await backToOverview();
+
+  statButton('待处理举旗/复核').props.onClick();
+  await jump.harness.flush();
+  assert.equal(activeTab(), '记忆');
+  assert.equal(jumpControl('状态筛选').props.value, 'flagged');
+  assert.deepEqual(jumpSummaries(), ['用户偏好：回答先给结论', '项目B 的部署约定']);
+  assert.equal(requestsOf(jump.harness, 'memory.list').length, 4);
+  await backToOverview();
+
+  statButton('置顶提示').props.onClick();
+  await jump.harness.flush();
+  assert.equal(activeTab(), '记忆');
+  assert.deepEqual(jumpSummaries(), ['回答先给结论。']);
+  assert.ok(findAll(jump.harness.getTree(), (n) => hasClass(n, 'tluo-mem-query-row-pinned')).length === 1);
+  assert.equal(findAll(jump.harness.getTree(), (n) => n.type === 'button' && nodeText(n) === '返回全部记忆').length, 1);
+  assert.equal(requestsOf(jump.harness, 'pinned.list').length, 1);
+  await backToOverview();
+
+  for (const [label, expectedTab] of [['候选总数', '整理运行'], ['待审候选', '整理运行'], ['待审批合并', '合并申请']]) {
+    statButton(label).props.onClick();
+    await jump.harness.flush();
+    assert.ok(activeTab().includes(expectedTab), label + ' should open ' + expectedTab + ', got ' + activeTab());
+    await backToOverview();
+  }
+});
+
+await ta('记忆查询分页：每页 5/10/20 条、页脚页码与总数、筛选回首页、置顶只读分页', async () => {
+  const h = createBackendHarness();
+  const memoryRows = Array.from({ length: 23 }, (_, i) => ({
+    id: 'page-memory-' + String(i + 1).padStart(2, '0'),
+    origin: i % 3 === 0 ? 'owner' : 'derived', domain: 'project',
+    domainKey: i % 2 === 0 ? 'D:\\projA' : 'D:\\projB',
+    content: '分页正文 ' + (i + 1), summary: '分页记忆 ' + String(i + 1).padStart(2, '0'),
+    keywords: ['分页'], confidence: i % 3 === 0 ? 0.9 : 0.5,
+    validity: 'valid', needsReview: false, questioned: false, salience: 0.5, recall: 'active',
+    createdAt: NOW - i * 1000, updatedAt: NOW - i * 1000,
+  }));
+  h.state.memoryItems = memoryRows;
+  h.harness.mountView('page');
+  await h.harness.flush();
+  openTab(h.harness, '记忆');
+  await h.harness.flush();
+  const tree = () => h.harness.getTree();
+  const pageRows = () => findAll(tree(), (n) => hasClass(n, 'tluo-mem-query-row'));
+  const summaries = () => findAll(tree(), (n) => hasClass(n, 'tluo-mem-summary-ellipsis')).map(nodeText);
+  const pager = () => {
+    const found = findAll(tree(), (n) => hasClass(n, 'tluo-mem-pager'));
+    assert.equal(found.length, 1, 'expected one pagination footer');
+    return found[0];
+  };
+  const pagerButton = (label) => {
+    const found = findAll(pager(), (n) => n.type === 'button' && nodeText(n) === label);
+    assert.equal(found.length, 1, 'expected pager button ' + label);
+    return found[0];
+  };
+  const pageSizeControl = () => {
+    const found = findAll(pager(), (n) => n.type === 'select' && n.props['aria-label'] === '每页条数');
+    assert.equal(found.length, 1);
+    return found[0];
+  };
+  const displayedPage = () => nodeText(findAll(pager(), (n) => hasClass(n, 'tluo-mem-pager-page'))[0]);
+  const shownSummaries = (from, to) => memoryRows.slice(from, to).map((m) => m.summary);
+  const filterControl = (label) => findAll(tree(), (n) => n.type === 'select' && n.props['aria-label'] === label)[0];
+
+  assert.deepEqual(findAll(pager(), (n) => n.type === 'option').map(nodeText), ['5', '10', '20']);
+  assert.equal(pageSizeControl().props.value, '10');
+  assert.equal(pageRows().length, 10);
+  assert.deepEqual(summaries(), shownSummaries(0, 10));
+  assert.match(nodeText(tree()), /共 23 条记忆 · 当前显示 10 条/);
+  assert.match(nodeText(pager()), /第 1 \/ 3 页 · 共 23 条/);
+  assert.match(nodeText(pager()), /当前显示第 1–10 条/);
+  assert.equal(displayedPage(), '1');
+  assert.equal(pagerButton('上一页').props.disabled, true);
+  assert.notEqual(pagerButton('下一页').props.disabled, true);
+
+  pagerButton('下一页').props.onClick();
+  assert.equal(pageRows().length, 10);
+  assert.deepEqual(summaries(), shownSummaries(10, 20));
+  assert.equal(displayedPage(), '2');
+  assert.match(nodeText(pager()), /第 2 \/ 3 页 · 共 23 条/);
+  assert.match(nodeText(pager()), /当前显示第 11–20 条/);
+  pagerButton('下一页').props.onClick();
+  assert.equal(pageRows().length, 3);
+  assert.deepEqual(summaries(), shownSummaries(20, 23));
+  assert.equal(displayedPage(), '3');
+  assert.match(nodeText(pager()), /第 3 \/ 3 页 · 共 23 条/);
+  assert.match(nodeText(pager()), /当前显示第 21–23 条/);
+  assert.equal(pagerButton('下一页').props.disabled, true);
+  assert.notEqual(pagerButton('上一页').props.disabled, true);
+
+  setValue(pageSizeControl(), '5');
+  assert.equal(pageSizeControl().props.value, '5');
+  assert.equal(pageRows().length, 5);
+  assert.deepEqual(summaries(), shownSummaries(0, 5));
+  assert.match(nodeText(pager()), /第 1 \/ 5 页 · 共 23 条/);
+  assert.match(nodeText(pager()), /当前显示第 1–5 条/);
+  pagerButton('下一页').props.onClick();
+  assert.deepEqual(summaries(), shownSummaries(5, 10));
+  assert.match(nodeText(pager()), /第 2 \/ 5 页 · 共 23 条/);
+
+  setValue(pageSizeControl(), '20');
+  assert.equal(pageRows().length, 20);
+  assert.deepEqual(summaries(), shownSummaries(0, 20));
+  assert.match(nodeText(pager()), /第 1 \/ 2 页 · 共 23 条/);
+  pagerButton('下一页').props.onClick();
+  assert.equal(pageRows().length, 3);
+  assert.match(nodeText(pager()), /第 2 \/ 2 页 · 共 23 条/);
+
+  // Any changed filter returns to page one; clearing also restores page one.
+  setValue(pageSizeControl(), '10');
+  pagerButton('下一页').props.onClick();
+  assert.equal(displayedPage(), '2');
+  setValue(filterControl('来源筛选'), 'owner');
+  assert.equal(displayedPage(), '1');
+  assert.equal(pageRows().length, 8);
+  assert.equal(pageRows().length, summaries().length);
+  assert.match(nodeText(pager()), /第 1 \/ 1 页 · 共 8 条/);
+  assert.match(nodeText(pager()), /当前显示第 1–8 条/);
+  assert.equal(pagerButton('下一页').props.disabled, true);
+  findAll(tree(), (n) => n.type === 'button' && nodeText(n) === '清除筛选')[0].props.onClick();
+  assert.equal(displayedPage(), '1');
+  assert.equal(pageRows().length, 10);
+  assert.match(nodeText(pager()), /第 1 \/ 3 页 · 共 23 条/);
+
+  // If refresh removes rows while the current page is now out of range, it clamps
+  // to the last valid page instead of showing a falsely empty table.
+  setValue(pageSizeControl(), '20');
+  pagerButton('下一页').props.onClick();
+  assert.equal(displayedPage(), '2');
+  h.state.memoryItems = memoryRows.slice(0, 7);
+  const toolbar = findAll(tree(), (n) => hasClass(n, 'tluo-mem-toolbar'))[0];
+  findAll(toolbar, (n) => n.type === 'button' && nodeText(n) === '刷新')[0].props.onClick();
+  await h.harness.flush();
+  assert.equal(pageRows().length, 7);
+  assert.match(nodeText(pager()), /第 1 \/ 1 页 · 共 7 条/);
+  assert.match(nodeText(pager()), /当前显示第 1–7 条/);
+
+  // The pinned read-only view shares the same pager, page sizes and total count.
+  h.state.pins = Array.from({ length: 12 }, (_, i) => ({
+    id: 'page-pin-' + i, scope: 'global', scopeKey: '', content: '置顶分页 ' + (i + 1),
+    createdAt: NOW - i * 1000, updatedAt: NOW - i * 1000,
+  }));
+  findAll(tree(), (n) => n.type === 'button' && nodeText(n) === '只看置顶提示')[0].props.onClick();
+  await h.harness.flush();
+  assert.equal(pageRows().length, 12, 'page size 20 from the previous view is preserved');
+  assert.match(nodeText(pager()), /第 1 \/ 1 页 · 共 12 条/);
+  setValue(pageSizeControl(), '5');
+  assert.equal(pageRows().length, 5);
+  assert.match(nodeText(pager()), /第 1 \/ 3 页 · 共 12 条/);
+  assert.match(nodeText(pager()), /当前显示第 1–5 条/);
+  pagerButton('下一页').props.onClick();
+  assert.equal(pageRows().length, 5);
+  assert.match(nodeText(pager()), /第 2 \/ 3 页 · 共 12 条/);
+  pagerButton('下一页').props.onClick();
+  assert.equal(pageRows().length, 2);
+  assert.match(nodeText(pager()), /第 3 \/ 3 页 · 共 12 条/);
+  assert.match(nodeText(pager()), /当前显示第 11–12 条/);
+  assert.equal(pagerButton('下一页').props.disabled, true);
+  assert.ok(pageRows().every((r) => hasClass(r, 'tluo-mem-query-row-pinned')));
+});
+
+await ta('返回顶部：所有页签共用滚动入口，下滚显示、回顶平滑滚动并隐藏', async () => {
+  const h = createBackendHarness();
+  h.harness.mountView('page');
+  await h.harness.flush();
+  const tree = () => h.harness.getTree();
+  const topButtons = () => findAll(tree(), (n) => n.type === 'button' && hasClass(n, 'tluo-mem-back-top'));
+  assert.equal(topButtons().length, 0, 'top button stays hidden at the top');
+  h.harness.simulateWindowScroll(120);
+  assert.equal(topButtons().length, 0, 'a small scroll does not show the button');
+  h.harness.simulateWindowScroll(241);
+  assert.equal(topButtons().length, 1);
+  assert.equal(topButtons()[0].props['aria-label'], '返回顶部');
+  assert.equal(topButtons()[0].props.title, '返回页面顶部');
+  assert.match(nodeText(topButtons()[0]), /返回顶部/);
+  topButtons()[0].props.onClick();
+  assert.deepEqual(h.harness.scrollRequests.at(-1), { target: null, top: 0, behavior: 'smooth' });
+  assert.equal(topButtons().length, 0, 'scrolling to the top hides the button');
+  h.harness.simulateWindowScroll(300);
+  assert.equal(topButtons().length, 1);
+  h.harness.simulateWindowScroll(0);
+  assert.equal(topButtons().length, 0);
+  assert.match(clientSource, /\.tluo-mem-back-top \{ position: fixed; right: 24px; bottom: 24px; z-index: 95000;/);
+  assert.match(clientSource, /@media \(prefers-reduced-motion: reduce\) \{ \.tluo-mem-back-top \{ transition: none;/);
+
+  // The real entry page scrolls in its own `.tluo-mem-page`, not the window.
+  const sidebar = createBackendHarness();
+  const main = sidebar.harness.registered.find((e) => e.meta.name === 'main');
+  assert.ok(main, 'sidebar main slot is registered');
+  sidebar.harness.mount(sidebar.harness.h(main.renderer));
+  await sidebar.harness.flush();
+  const sidebarTree = () => sidebar.harness.getTree();
+  const findPageNode = () => findAll(sidebarTree(), (n) => hasClass(n, 'tluo-mem-page'))[0];
+  const findTopButton = () => findAll(sidebarTree(), (n) => n.type === 'button' && hasClass(n, 'tluo-mem-back-top'))[0];
+  const activePageNode = () => sidebar.harness.scrollTargets().find((n) => hasClass(n, 'tluo-mem-page'));
+  const pageNode = activePageNode();
+  const rootNode = findAll(sidebarTree(), (n) => hasClass(n, 'tluo-mem'))[0];
+  assert.ok(pageNode && rootNode);
+  assert.ok(findPageNode(), 'sidebar entry uses its page wrapper as the scroll container');
+  const latestRoot = findAll(sidebarTree(), (n) => hasClass(n, 'tluo-mem'))[0];
+  assert.equal(latestRoot.parentElement, findPageNode(), 'panel root is inside the scrollable page wrapper');
+  sidebar.harness.simulateNodeScroll(pageNode, 241);
+  assert.ok(findTopButton(), 'button appears when the panel page itself scrolls down');
+  findTopButton().props.onClick();
+  const firstScroll = sidebar.harness.scrollRequests.at(-1);
+  assert.equal(firstScroll.target, pageNode);
+  assert.equal(firstScroll.top, 0);
+  assert.equal(firstScroll.behavior, 'smooth');
+  assert.equal(findTopButton(), undefined);
+
+  // Switching tabs re-attaches the scroll listener to the current page node;
+  // every tab shares this control through MemoryPanel.
+  sidebar.harness.simulateNodeScroll(pageNode, 320);
+  assert.ok(findTopButton());
+  openTab(sidebar.harness, '运行配置');
+  await sidebar.harness.flush();
+  assert.equal(findTopButton(), undefined, 'the button re-measures when switching to another tab');
+  const nextPageNode = activePageNode();
+  assert.notEqual(nextPageNode, pageNode, 'the new tab re-attaches to the current page wrapper');
+  sidebar.harness.simulateNodeScroll(nextPageNode, 360);
+  assert.ok(findTopButton(), 'the button also appears on a long configuration page');
+  findTopButton().props.onClick();
+  const secondScroll = sidebar.harness.scrollRequests.at(-1);
+  assert.equal(secondScroll.target, nextPageNode);
+  assert.equal(secondScroll.top, 0);
+  assert.equal(findTopButton(), undefined);
 });
 
 if (failures.length > 0) {
