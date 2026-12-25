@@ -3942,7 +3942,7 @@ await ta('配置补丁校验：拒绝未知键/只读总开关/类型越界，�
   for (const bad of [
     [{ llmProvider: 'p' }, /全局辅助模型（默认兜底）：Provider 与 Model 必须同时选择/],
     [{ llmModel: 'm' }, /全局辅助模型（默认兜底）：Provider 与 Model 必须同时选择/],
-    [{ s2TimerModel: 'm' }, /timer · 全库治理：Provider 与 Model 必须同时选择/],
+    [{ s2TimerModel: 'm' }, /全库整理：Provider 与 Model 必须同时选择/],
     [{ llmProvider: '   ', llmModel: 'm' }, /Provider 与 Model 必须同时选择/],
   ]) {
     r = validateConfigPatch(bad[0], current)

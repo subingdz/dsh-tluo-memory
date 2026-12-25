@@ -11,6 +11,8 @@
  * 否则按 inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens 求和。
  */
 
+import { dutyBucketsFor, emptyDutyBuckets } from '../usage-duty.js'
+
 const CONTEXT = new WeakMap()
 const DEFAULT_WINDOW = 32768
 const MIN_OUTPUT = 256
@@ -77,6 +79,13 @@ function planOf(v) {
   return { calls: num(v?.calls), tokens: num(v?.tokens) }
 }
 
+function counterMapOf(v) {
+  const out = {}
+  if (!v || typeof v !== 'object') return out
+  for (const [key, raw] of Object.entries(v)) out[key] = counterOf(raw)
+  return out
+}
+
 export function addCounter(base, usage) {
   const c = counterOf(base)
   const u = normalizeUsage(usage)
@@ -105,6 +114,25 @@ export function usageSummary(state = {}, _config = {}, now = Date.now()) {
   const planMonth = sameMonth ? planOf(u.forecast?.month) : emptyPlan()
   const guard = state?.usageGuard || null
   const ratio = (actual, plan) => (plan.tokens > 0 ? Math.round((actual.tokens / plan.tokens) * 100) / 100 : 0)
+  // 每日用量只在跨日时归档；今天是活账。旧版账本没有历史或 byDuty 时也能读：
+  // 从旧 byRole/byKind 还原职责，过去的天若从未归档则不补造。
+  const history = {}
+  if (u?.history && typeof u.history === 'object') {
+    for (const [key, entry] of Object.entries(u.history)) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(key) || !entry || typeof entry !== 'object') continue
+      history[key] = {
+        total: counterOf(entry.total),
+        byDuty: dutyBucketsFor(entry),
+        byKind: counterMapOf(entry.byKind),
+      }
+    }
+  }
+  if (u?.day && u.day !== day && /^\d{4}-\d{2}-\d{2}$/.test(u.day)) {
+    const priorTotal = counterOf(u.total)
+    if (priorTotal.calls > 0 || priorTotal.tokens > 0) {
+      history[u.day] = { total: priorTotal, byDuty: dutyBucketsFor(u), byKind: counterMapOf(u.byKind) }
+    }
+  }
   return {
     day,
     month,
@@ -113,6 +141,8 @@ export function usageSummary(state = {}, _config = {}, now = Date.now()) {
     byRole: sameDay && u.byRole ? u.byRole : {},
     byKind: sameDay && u.byKind ? u.byKind : {},
     monthByKind: sameMonth && u.monthByKind ? u.monthByKind : {},
+    byDuty: sameDay ? dutyBucketsFor(u) : emptyDutyBuckets(),
+    history,
     planned: { day: planDay, month: planMonth },
     ratio: { day: ratio(actualDay, planDay), month: ratio(actualMonth, planMonth) },
     guard,

@@ -1180,7 +1180,7 @@ await ta('设置面板配置编辑：57 个可见控件/61 个配置键全部管
   assert.equal(harness.confirmations.length, confirmsBeforeInvalid, 'invalid input must not reach confirm');
   assert.equal(calls.configSave.length, 0);
   assert.match(toastText(harness), /有 1 处输入无效，尚未保存/);
-  assert.match(toastText(harness), /idle 空闲等待/);
+  assert.match(toastText(harness), /会话整理空闲等待/);
 
   // Fix it to a valid changed value. Also test other client validators through real UI events.
   setValue(configControl(harness.getTree(), 's2IdleDelayMs'), '300000');

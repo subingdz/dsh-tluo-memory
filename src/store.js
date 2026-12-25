@@ -3,6 +3,7 @@ import { withKey, upsert } from './util/cas.js'
 import { LIMITS } from './schema.js'
 import { FEEDBACK_LOCK_KEY, creditOfScore, penaltyOfScore, round4 } from './reinforce.js'
 import { emptyForgetCounts, forgetTokens, redactText } from './forget.js'
+import { dutyBucketsFor, emptyDutyBuckets, usageDuty } from './usage-duty.js'
 
 /**
  * Acquire several withKey lock chains at once, in a fixed (sorted) order, and run
@@ -127,10 +128,46 @@ function localDateKey(now) {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
 }
 
+const HISTORY_DAY_RE = /^\d{4}-\d{2}-\d{2}$/
+
+function storedKindCounters(v) {
+  const out = {}
+  if (!v || typeof v !== 'object') return out
+  for (const [kind, raw] of Object.entries(v)) out[kind] = storedCounter(raw)
+  return out
+}
+
+function storedHistory(v) {
+  const out = {}
+  if (!v || typeof v !== 'object') return out
+  for (const [day, entry] of Object.entries(v)) {
+    if (!HISTORY_DAY_RE.test(day) || !entry || typeof entry !== 'object') continue
+    out[day] = {
+      total: storedCounter(entry.total),
+      byDuty: dutyBucketsFor(entry),
+      byKind: storedKindCounters(entry.byKind),
+    }
+  }
+  return out
+}
+
+function hasUsageCounters(c) {
+  return c.calls > 0 || c.tokens > 0 || c.inputTokens > 0 || c.outputTokens > 0 || c.cacheReadTokens > 0 || c.cacheWriteTokens > 0
+}
+
 /** Keep today within today's counters and this month within the month's; old periods roll over. */
 function usageLedgerFor(prior, day, month) {
   const sameDay = !!prior && prior.day === day
   const sameMonth = !!prior && prior.month === month
+  // 日轮转时把上一天完整归档（总量 + 按职责 + 按环节）；过去的天不再被月轮转清掉。
+  const history = storedHistory(prior?.history)
+  if (prior?.day && prior.day !== day && HISTORY_DAY_RE.test(prior.day) && hasUsageCounters(storedCounter(prior.total))) {
+    history[prior.day] = {
+      total: storedCounter(prior.total),
+      byDuty: dutyBucketsFor(prior),
+      byKind: storedKindCounters(prior.byKind),
+    }
+  }
   return {
     day,
     month,
@@ -139,6 +176,8 @@ function usageLedgerFor(prior, day, month) {
     byRole: sameDay && prior.byRole ? { ...prior.byRole } : {},
     byKind: sameDay && prior.byKind ? { ...prior.byKind } : {},
     monthByKind: sameMonth && prior.monthByKind ? { ...prior.monthByKind } : {},
+    byDuty: sameDay ? dutyBucketsFor(prior) : emptyDutyBuckets(),
+    history,
     forecast: {
       day: sameDay ? storedPlan(prior.forecast?.day) : storedPlan(),
       month: sameMonth ? storedPlan(prior.forecast?.month) : storedPlan(),
@@ -1307,6 +1346,8 @@ export class Store {
       const category = String(kind || 'unknown')
       ledger.byKind = { ...ledger.byKind, [category]: add(ledger.byKind[category]) }
       ledger.monthByKind = { ...ledger.monthByKind, [category]: add(ledger.monthByKind[category]) }
+      const duty = usageDuty(role, category)
+      ledger.byDuty[duty] = add(ledger.byDuty[duty])
       const next = { ...base, usage: ledger, updatedAt: now }
       if (cur) await this.s2state.update('global', () => next)
       else await this.s2state.put('global', next)

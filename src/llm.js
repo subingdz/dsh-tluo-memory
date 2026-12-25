@@ -15,9 +15,9 @@ import { planModelUsage, readBudget } from './s2/budget.js'
  * `id` 只在这里和调用点使用，不写进配置文件。
  */
 export const MODEL_ROUTE_SLOTS = [
-  { id: 's2.idle', providerKey: 's2IdleProvider', modelKey: 's2IdleModel', label: 'idle · 会话整理', consumers: 'S1 的 detect/audit/verify 与 merge' },
-  { id: 's2.backlog', providerKey: 's2BacklogProvider', modelKey: 's2BacklogModel', label: 'backlog · 工作区治理', consumers: '仅 backlog 角色自身' },
-  { id: 's2.timer', providerKey: 's2TimerProvider', modelKey: 's2TimerModel', label: 'timer · 全库治理', consumers: 'timer 角色的 scan 与 tidy 辅助调用' },
+  { id: 's2.idle', providerKey: 's2IdleProvider', modelKey: 's2IdleModel', label: '会话整理', consumers: 'S1 的检测/审核/复核与 merge' },
+  { id: 's2.backlog', providerKey: 's2BacklogProvider', modelKey: 's2BacklogModel', label: '工作区整理', consumers: '仅工作区整理自身' },
+  { id: 's2.timer', providerKey: 's2TimerProvider', modelKey: 's2TimerModel', label: '全库整理', consumers: '全库整理的存量扫描与收尾调用' },
 ]
 
 const MODEL_ROUTE_SLOT_BY_ID = new Map(MODEL_ROUTE_SLOTS.map((slot) => [slot.id, slot]))

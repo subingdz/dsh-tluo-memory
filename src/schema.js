@@ -274,6 +274,15 @@ export const runSchema = z.object({
   endedAt: z.number().nullable(),
 })
 
+const usageCounterSchema = z.object({
+  calls: z.number().default(0),
+  tokens: z.number().default(0),
+  inputTokens: z.number().default(0),
+  outputTokens: z.number().default(0),
+  cacheReadTokens: z.number().default(0),
+  cacheWriteTokens: z.number().default(0),
+})
+
 /**
  * 主流程的全局状态（单行，key 恒为 'global'）。
  * cursor 是"定时扫描走到哪了"的断点：N 个工作区 × M 个会话一轮扫不完，
@@ -342,6 +351,14 @@ export const s2StateSchema = z.object({
         outputTokens: z.number().default(0),
         cacheReadTokens: z.number().default(0),
         cacheWriteTokens: z.number().default(0),
+      })).default({}),
+      // 当前日的职责分桶，以及跨日保留的完整日账（供过去 7 天堆叠图读取）。
+      // 旧数据没有这两个字段，缺省为空；today 永远从活账 byDuty/byKind 读取。
+      byDuty: z.record(usageCounterSchema).default({}),
+      history: z.record(z.object({
+        total: usageCounterSchema,
+        byDuty: z.record(usageCounterSchema).default({}),
+        byKind: z.record(usageCounterSchema).default({}),
       })).default({}),
       monthByKind: z.record(z.object({
         calls: z.number().default(0),

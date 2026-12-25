@@ -21,10 +21,10 @@ import { MODEL_ROUTE_SLOTS } from './llm.js'
 
 export const CONFIG_GROUPS = [
   { id: 'general', label: '总开关与模式', hint: '插件总开关与三档整理模式。' },
-  { id: 'models', label: '模型路由（DSH 模型目录）', hint: '只为三个常驻角色（idle / backlog / timer）选择 Provider 与 Model；S1 与 merge 跟随 idle，scan 与 tidy 跟随 timer，不另设开关。留空跟随全局兜底或默认。目录来自当前 DSH 已注册的模型通道；本插件不使用向量模型。' },
+  { id: 'models', label: '模型路由（DSH 模型目录）', hint: '只为会话整理、工作区整理、全库整理选择 Provider 与 Model；S1 与 merge 跟随会话整理，存量扫描与收尾跟随全库整理，不另设开关。留空跟随全局兜底或默认。目录来自当前 DSH 已注册的模型通道；本插件不使用向量模型。' },
   { id: 's1', label: 'S1：实时捕获、审核与复核', hint: '每轮对话的 ② 候选抽取、③ 审核、① 复核。' },
   { id: 's2-trigger', label: 'S2：自动整理与触发节奏', hint: '自动整理的开关、扫描频率与防抖；关闭自动触发不影响手动运行。' },
-  { id: 's2-agent', label: 'S2：常驻角色与本次运行预算', hint: '三个角色（idle / backlog / timer）的单轮输出、超时、阅读材料与批次上限。' },
+  { id: 's2-agent', label: 'S2：自动整理任务与本次运行预算', hint: '会话整理、工作区整理、全库整理的单轮输出、超时、阅读材料与批次上限。' },
   { id: 'recall', label: '召回与常驻层预算', hint: 'A 通道常驻块与 B 通道任务线记忆索引的预算、条数与停留时间。' },
   { id: 'governance', label: '维护、反馈与遗忘', hint: '打分写入限额、迁移撤销、反馈保留期与每日自动遗忘巡检。' },
   { id: 'ui', label: '面板入口', hint: '控制「长期记忆」在 DSH 侧边栏与设置页的入口；插件详情页的行配置入口始终保留作为兜底。' },
@@ -94,32 +94,32 @@ export const CONFIG_FIELDS = [
     description: '关闭后 S2 管理工具、三个自动触发与 S2 收尾流程都不运行；设置面板的观察/人工记忆/置顶/遗忘仍可使用。关闭会重启插件，并中断正在进行的整理。',
   },
   {
-    key: 's2AutoTriggers', group: 's2-trigger', label: '自动整理总闸（idle / 积压 / 定时）', type: 'boolean', default: false, risk: 'cost',
-    description: '打开后三个自动触发才会注册：idle 空闲整理、backlog 候选积压整理、timer 每周全量扫描与维护。每次真实整理都会调用 LLM、耗时数分钟并产生费用；手动触发不受此开关影响。',
+    key: 's2AutoTriggers', group: 's2-trigger', label: '自动整理总闸（会话 / 工作区 / 全库）', type: 'boolean', default: false, risk: 'cost',
+    description: '打开后三个自动触发才会注册：会话整理、工作区整理、全库整理（默认每 7 天全量扫描与维护）。每次真实整理都会调用 LLM、耗时数分钟并产生费用；手动触发不受此开关影响。',
   },
   {
     key: 's2FullScanIntervalMs', group: 's2-trigger', label: '定时全量扫描间隔', type: 'number', default: 604800000, unit: 'ms', min: 60000, max: 2592000000, integer: true,
-    description: 'timer 角色两次全量扫描之间的间隔（毫秒）。默认 7 天；越短越及时，但更频繁地调用模型与遍历全库。',
+    description: '全库整理两次全量扫描之间的间隔（毫秒）。默认 7 天；越短越及时，但更频繁地调用模型与遍历全库。',
   },
   {
     key: 's2BacklogDays', group: 's2-trigger', label: '积压审查阈值', type: 'number', default: 7, unit: 'days', min: 1, max: 3650, integer: true,
     description: '一条记忆被举旗等待复核多少天后，仍挂旗就报成 review-backlog；越小越早暴露遗留问题。',
   },
   {
-    key: 's2BacklogThreshold', group: 's2-trigger', label: '积压触发阈值', type: 'number', default: 20, unit: 'entries', min: 1, max: 10000, integer: true,
-    description: '同一工作区积压多少条未审核候选才触发一次 backlog 整理；越小越积极。',
+    key: 's2BacklogThreshold', group: 's2-trigger', label: '工作区整理触发阈值', type: 'number', default: 20, unit: 'entries', min: 1, max: 10000, integer: true,
+    description: '同一工作区积压多少条未审核候选才触发一次工作区整理；越小越积极。',
   },
   {
-    key: 's2BacklogCooldownMs', group: 's2-trigger', label: '积压触发冷却', type: 'number', default: 3600000, unit: 'ms', min: 10000, max: 604800000, integer: true,
-    description: '两次 backlog 触发之间的最小间隔（毫秒），防止候选连续到来时反复起任务。',
+    key: 's2BacklogCooldownMs', group: 's2-trigger', label: '工作区整理触发冷却', type: 'number', default: 3600000, unit: 'ms', min: 10000, max: 604800000, integer: true,
+    description: '两次工作区整理触发之间的最小间隔（毫秒），防止候选连续到来时反复起任务。',
   },
   {
-    key: 's2IdleDelayMs', group: 's2-trigger', label: 'idle 空闲等待', type: 'number', default: 60000, unit: 'ms', min: 1000, max: 86400000, integer: true,
-    description: '一轮对话结束后等待多久没有新输入才排 idle 整理（毫秒）。留缓冲，避免与 ①② 抢同一轮；试运行配置用 300000（5 分钟）。',
+    key: 's2IdleDelayMs', group: 's2-trigger', label: '会话整理空闲等待', type: 'number', default: 60000, unit: 'ms', min: 1000, max: 86400000, integer: true,
+    description: '一轮对话结束后等待多久没有新输入才排会话整理（毫秒）。留缓冲，避免与 ①② 抢同一轮；试运行配置用 300000（5 分钟）。',
   },
   {
-    key: 's2IdleCooldownMs', group: 's2-trigger', label: 'idle 冷却', type: 'number', default: 1800000, unit: 'ms', min: 60000, max: 604800000, integer: true,
-    description: '同一会话两次 idle 整理之间的最小间隔（毫秒）。没有这道闸时每轮结束都会排队，实测会连续多批 agent 运行；试运行配置用 7200000（2 小时）。',
+    key: 's2IdleCooldownMs', group: 's2-trigger', label: '会话整理冷却', type: 'number', default: 1800000, unit: 'ms', min: 60000, max: 604800000, integer: true,
+    description: '同一会话两次会话整理之间的最小间隔（毫秒）。没有这道闸时每轮结束都会排队，实测会连续多批 agent 运行；试运行配置用 7200000（2 小时）。',
   },
   {
     key: 's2MaxSessionsPerRun', group: 's2-trigger', label: '单次最多处理会话数', type: 'number', default: 8, unit: 'sessions', min: 1, max: 100, integer: true,
@@ -128,8 +128,8 @@ export const CONFIG_FIELDS = [
 
   // ------------------------------------------------------------ S2 常驻角色与预算
   {
-    key: 's2AgentMaxOutputTokens', group: 's2-agent', label: '整理角色：单轮输出上限', type: 'number', default: 32000, unit: 'tokens', min: 1024, max: 256000, integer: true,
-    description: '常驻整理 agent 每一轮最多输出多少 Token。默认 32000 给“读十几条 + 改十几条 + 写报告”留余量；太小会在最后一次工具调用后被截断，走不到 memory_report。',
+    key: 's2AgentMaxOutputTokens', group: 's2-agent', label: '自动整理任务：单轮输出上限', type: 'number', default: 32000, unit: 'tokens', min: 1024, max: 256000, integer: true,
+    description: '每个自动整理任务中模型每一轮最多输出多少 Token。默认 32000 给“读十几条 + 改十几条 + 写报告”留余量；太小会在最后一次工具调用后被截断，走不到 memory_report。',
   },
   {
     key: 's2Executor', group: 's2-agent', label: 'S2 执行通道', type: 'string', default: 'dsh', maxLength: 32,
@@ -173,7 +173,7 @@ export const CONFIG_FIELDS = [
   },
   {
     key: 's2TidyBatchSize', group: 's2-agent', label: 'tidy 补关键词批次上限', type: 'number', default: 40, unit: 'entries', min: 0, max: 1000, integer: true,
-    description: '一次 timer 运行最多给多少条 derived 记忆补关键词；0 = 关闭。只处理未归档有效且无关键词的 derived，owner 人工条不动。',
+    description: '一次全库整理最多给多少条 derived 记忆补关键词；0 = 关闭。只处理未归档有效且无关键词的 derived，owner 人工条不动。',
   },
   {
     key: 's2FullViewEvery', group: 's2-agent', label: '整轮视图抽样周期（enhance）', type: 'number', default: 50, unit: 'count', min: 0, max: 10000, integer: true,
@@ -210,16 +210,16 @@ export const CONFIG_FIELDS = [
     description: '每个会话的 B 清单最多列多少条，是字符预算之外的兜底上限；先到字符预算就停。',
   },
   {
-    key: 's2PlanMaxEntries', group: 'recall', label: 'idle 慢判断：最多提名条数', type: 'number', default: 20, unit: 'entries', min: 0, max: 500, integer: true,
-    description: 'idle 慢判断一次最多向会话级 B 名单提名多少条（整份替换）；0 = 不提名。',
+    key: 's2PlanMaxEntries', group: 'recall', label: '会话整理：最多提名条数', type: 'number', default: 20, unit: 'entries', min: 0, max: 500, integer: true,
+    description: '会话整理一次最多向会话级 B 名单提名多少条（整份替换）；0 = 不提名。',
   },
   {
-    key: 's2PlanTtlTurns', group: 'recall', label: 'idle 提名条目停留回合', type: 'number', default: 10, unit: 'turns', min: 1, max: 1000, integer: true,
-    description: 'idle 写进 B 名单的条目默认维持多少个用户回合（从写入后开始计 turn/start），到期自动退出。',
+    key: 's2PlanTtlTurns', group: 'recall', label: '会话整理提名条目停留回合', type: 'number', default: 10, unit: 'turns', min: 1, max: 1000, integer: true,
+    description: '会话整理写进 B 名单的条目默认维持多少个用户回合（从写入后开始计 turn/start），到期自动退出。',
   },
   {
     key: 's2ModelPickTtlTurns', group: 'recall', label: '模型点名条目停留回合', type: 'number', default: 3, unit: 'turns', min: 1, max: 100, integer: true,
-    description: '主模型用 memory_use 点名的条目默认维持几个用户回合；比 idle 提名短，因为它是临时唤起。',
+    description: '主模型用 memory_use 点名的条目默认维持几个用户回合；比会话整理提名短，因为它是临时唤起。',
   },
   {
     key: 's2PassiveResendTurns', group: 'recall', label: 'B 块无变化时的重发间隔', type: 'number', default: 20, unit: 'turns', min: 0, max: 1000, integer: true,

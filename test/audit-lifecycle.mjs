@@ -13,8 +13,9 @@ import { collectWorkspaces, normalizePath, readOpenWorkspaces, querySessionRows 
 import { completeJson } from '../src/llm.js'
 import { runOnce, makeScheduler } from '../src/s2/scheduler.js'
 import { createManualMemoryApi } from '../src/manual.js'
-import { localDayKey, initUsage, dynamicRequestBudget, normalizeUsage, sampleAgentUsage, beginTask, meterUsage } from '../src/s2/budget.js'
+import { localDayKey, initUsage, dynamicRequestBudget, normalizeUsage, sampleAgentUsage, beginTask, meterUsage, usageSummary } from '../src/s2/budget.js'
 import { createMaintenanceApi } from '../src/maintenance.js'
+import { s2StateSchema } from '../src/schema.js'
 
 let passed = 0
 const failures = []
@@ -1659,5 +1660,96 @@ await t('usage guard: scan spending can pause and abort before the main agent re
   }
 })
 
-console.log('\n' + passed + ' assertions passed' + (failures.length ? ', ' + failures.length + ' FAILED' : ''))
-if (failures.length) process.exitCode = 1
+await t('usage history: duties are recorded by role, persist across day/month rollover, and legacy S1 is recovered from byKind', async () => {
+  const { store } = makeStore()
+  const at = (y, m, d) => new Date(y, m - 1, d, 12).getTime()
+  const t1 = at(2026, 12, 24)
+  const t2 = at(2026, 12, 25)
+  const t3 = at(2027, 1, 1)
+  const d1 = localDayKey(t1)
+  const d2 = localDayKey(t2)
+  const d3 = localDayKey(t3)
+  assert.equal(d1, '2026-12-24')
+  assert.equal(d2, '2026-12-25')
+  assert.equal(d3, '2027-01-01')
+
+  await store.planUsage({ day: d1, month: '2026-12', role: 'idle', kind: 's1.audit', tokens: 900, calls: 1, now: t1 })
+  await store.recordUsage({ day: d1, month: '2026-12', role: 'idle', kind: 's1.audit', usage: { totalTokens: 1200, inputTokens: 900, outputTokens: 300 }, now: t1 })
+  await store.recordUsage({ day: d1, month: '2026-12', role: 'idle', kind: 'scan', usage: { totalTokens: 300, inputTokens: 300 }, now: t1 })
+  await store.recordUsage({ day: d1, month: '2026-12', role: 'mystery', kind: 'probe', usage: { totalTokens: 50 }, now: t1 })
+  assert.equal(store.getS2State().usage.byDuty.s1.tokens, 1200, 'kind s1.* belongs to S1 even when an old caller passes role idle')
+  assert.equal(store.getS2State().usage.byDuty.idle.tokens, 300)
+  assert.equal(store.getS2State().usage.byDuty.other.tokens, 50)
+
+  await store.planUsage({ day: d2, month: '2026-12', role: 'timer', kind: 'tidy', tokens: 1700, calls: 2, now: t2 })
+  await store.recordUsage({ day: d2, month: '2026-12', role: 's1', kind: 's1.verify', usage: { totalTokens: 700, inputTokens: 700 }, now: t2 })
+  await store.recordUsage({ day: d2, month: '2026-12', role: 'backlog', kind: 'scan', usage: { totalTokens: 200, inputTokens: 200 }, now: t2 })
+  const day2 = usageSummary(store.getS2State(), {}, t2)
+  assert.equal(day2.day, d2)
+  assert.equal(day2.byDuty.s1.tokens, 700)
+  assert.equal(day2.byDuty.backlog.tokens, 200)
+  assert.equal(day2.byDuty.idle.tokens, 0)
+  assert.equal(day2.byDuty.timer.tokens, 0)
+  assert.equal(day2.history[d1].total.tokens, 1550)
+  assert.equal(day2.history[d1].total.calls, 3)
+  assert.equal(day2.history[d1].byDuty.s1.tokens, 1200)
+  assert.equal(day2.history[d1].byDuty.idle.tokens, 300)
+  assert.equal(day2.history[d1].byDuty.other.tokens, 50)
+  assert.equal(day2.history[d1].byDuty.timer.tokens, 0)
+  assert.equal(day2.history[d1].byKind.scan.tokens, 300)
+  assert.equal(day2.history[d2], undefined, 'today is live, never duplicated into history')
+
+  // A new month clears the month counters but keeps older days for the chart.
+  await store.recordUsage({ day: d3, month: '2027-01', role: 'timer', kind: 'scan', usage: { totalTokens: 40 }, now: t3 })
+  const day3 = usageSummary(store.getS2State(), {}, t3)
+  assert.equal(day3.tokens, 40)
+  assert.equal(day3.monthTotal.tokens, 40)
+  assert.equal(day3.planned.day.tokens, 0)
+  assert.equal(day3.history[d1].total.tokens, 1550)
+  assert.equal(day3.history[d2].total.tokens, 900)
+  assert.equal(day3.history[d2].byDuty.timer.tokens, 0)
+  assert.equal(day3.history[d2].byDuty.s1.tokens, 700)
+  assert.equal(day3.history[d2].byDuty.backlog.tokens, 200)
+  assert.equal(day3.byDuty.timer.tokens, 40)
+  // The real host validates rows with s2StateSchema; zod strips undeclared keys.
+  const persisted = s2StateSchema.parse(store.getS2State())
+  assert.equal(persisted.usage.byDuty.timer.tokens, 40)
+  assert.equal(persisted.usage.history[d1].total.tokens, 1550)
+  assert.equal(persisted.usage.history[d1].byDuty.s1.tokens, 1200)
+  assert.equal(persisted.usage.history[d2].byDuty.backlog.tokens, 200)
+  const withoutHistory = s2StateSchema.parse({ ...store.getS2State(), usage: { ...store.getS2State().usage, byDuty: undefined, history: undefined } })
+  assert.deepEqual(withoutHistory.usage.byDuty, {})
+  assert.deepEqual(withoutHistory.usage.history, {})
+
+  // Old persisted ledgers had only byRole/byKind and counted S1 under idle.
+  const { store: legacy } = makeStore()
+  await legacy.recordUsage({ day: d2, month: '2026-12', role: 'timer', kind: 'scan', usage: { totalTokens: 100 }, now: t2 })
+  const s = legacy.getS2State()
+  await legacy.setS2State({
+    usage: {
+      day: d2, month: '2026-12',
+      total: { calls: 3, tokens: 900, inputTokens: 900, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      monthTotal: { calls: 3, tokens: 900, inputTokens: 900, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      byRole: { idle: { calls: 3, tokens: 900, inputTokens: 800, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0 } },
+      byKind: {
+        's1.audit': { calls: 1, tokens: 600, inputTokens: 500, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        'scan': { calls: 2, tokens: 300, inputTokens: 300, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      },
+    },
+    forecast: s.forecast,
+  })
+  const legacyToday = usageSummary(legacy.getS2State(), {}, t2)
+  assert.equal(legacyToday.byDuty.s1.tokens, 600, 'legacy idle s1.* is shown as S1')
+  assert.equal(legacyToday.byDuty.idle.tokens, 300, 'and removed from idle by the same counter amount')
+  const parsedLegacy = s2StateSchema.parse(legacy.getS2State())
+  assert.deepEqual(parsedLegacy.usage.byDuty, {}, 'schema fills an empty object for an old row without byDuty')
+  const parsedLegacyToday = usageSummary(parsedLegacy, {}, t2)
+  assert.equal(parsedLegacyToday.byDuty.s1.tokens, 600, 'an empty schema default must still fall back to legacy byKind attribution')
+  assert.equal(parsedLegacyToday.byDuty.idle.tokens, 300)
+  await legacy.recordUsage({ day: d3, month: '2027-01', role: 'backlog', kind: 'scan', usage: { totalTokens: 10 }, now: t3 })
+  const archived = usageSummary(legacy.getS2State(), {}, t3).history[d2]
+  assert.equal(archived.total.tokens, 900)
+  assert.equal(archived.byDuty.s1.tokens, 600)
+  assert.equal(archived.byDuty.idle.tokens, 300)
+  assert.equal(archived.byKind['s1.audit'].tokens, 600)
+})
