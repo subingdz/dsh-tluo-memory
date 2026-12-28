@@ -12,7 +12,7 @@ import { normalizeVerify } from '../src/verify.js'
 import { Store, OWNER_PROTECTED_FIELDS, protectedOwnerFields } from '../src/store.js'
 import { makeSingleton } from '../src/s2/queue.js'
 import { completeJson, describeFailure, resolveAuxRoute, resolveLowestEffort, resolveRoute, resolveSlotRoute, MODEL_ROUTE_SLOTS, MODEL_ROUTE_ALIASES } from '../src/llm.js'
-import { memorySchema, candidateSchema, TABLES, runSchema, LIMITS, DOMAIN_VERSION, DOMAIN_COMPATIBLE, PIN_SCOPES } from '../src/schema.js'
+import { memorySchema, candidateSchema, TABLES, runSchema, LIMITS, DOMAIN_VERSION, DOMAIN_COMPATIBLE, PIN_SCOPES, splitProposalSchema } from '../src/schema.js'
 import { checkTidyPlan, needsTidy, runTidy } from '../src/s2/tidy.js'
 import { domainSpec } from '../src/domain.js'
 import { collectWorkspaces } from '../src/s2/sources.js'
@@ -269,6 +269,28 @@ t('memorySchema 接受合法记录', () => {
 t('candidateSchema 拒绝缺字段', () => {
   assert.throws(() => candidateSchema.parse({ id: 'c', sessionId: 's' }))
 })
+t('splitProposalSchema 补齐 WAL 默认字段并拒绝未知状态', () => {
+  const rec = splitProposalSchema.parse({
+    id: 'sprop-1',
+    sourceId: 'mem-1',
+    sourceVersion: 2,
+    sourceFingerprint: 'fp',
+    sourceContent: '人工原文',
+    parts: [
+      { content: '部分一', domain: 'owner', domainKey: 'owner' },
+      { content: '部分二', domain: 'owner', domainKey: 'owner', summary: '二' },
+    ],
+    status: 'pending',
+    createdAt: 1,
+  })
+  assert.equal(rec.parts.length, 2)
+  assert.equal(rec.parts[0].summary, '')
+  assert.equal(rec.plannedPartIds, null)
+  assert.equal(rec.resultPartIds, null)
+  assert.equal(rec.decidedBy, null)
+  assert.throws(() => splitProposalSchema.parse({ ...rec, status: 'applied' }))
+  assert.ok(TABLES.splitproposals, 'v9 新增 splitproposals 表')
+})
 t('domainSpec 必须把 compatibleVersions 传给宿主', () => {
   // 曾经漏传：schema.js 定义了 DOMAIN_COMPATIBLE=[1]，domain.js 却没写进 spec，
   // 于是宿主 storage-json 读到 v1 文件直接抛 version-mismatch，整个插件装不上。
@@ -278,7 +300,7 @@ t('domainSpec 必须把 compatibleVersions 传给宿主', () => {
 })
 t('domainSpec 声明的表与 TABLES 一致', () => {
   assert.deepEqual(Object.keys(domainSpec.tables).sort(), Object.keys(TABLES).sort())
-  assert.equal(Object.keys(domainSpec.tables).length, 13)
+  assert.equal(Object.keys(domainSpec.tables).length, 14)
 })
 
 console.log('[inject / sources]')
@@ -1497,6 +1519,7 @@ async function v3store() {
     reinforce: new FakeTable(),
     forgetlog: new FakeTable(),
     mergeproposals: new FakeTable(),
+    splitproposals: new FakeTable(),
   })
 }
 async function v3mem(store, over = {}) {
@@ -2849,9 +2872,34 @@ await ta('审计修复：owner 人工条不能合并/拆分，拒绝时不改任
   assert.ok(asked.proposalId, '涉及人工记忆的合并只能留下待 owner 批准的申请')
   assert.equal(store.getMemory(derived.id).mergedInto, null)
   assert.equal(store.getMemory(owner.id).content, '人工主条')
-  await assert.rejects(() => split.execute({ memoryId: owner.id, parts: [{ content: '工具拆分' }] }), /owner manual memory cannot be merged or split/)
+  // A4：人工记忆野生拆分只会留下待 owner 审批的申请；非法 parts（只有 1 条）连申请都不生成。
+  await assert.rejects(() => split.execute({ memoryId: owner.id, parts: [{ content: '工具拆分' }] }), /at least 2 parts/)
   assert.equal(store.getMemory(derived.id).mergedInto, null)
   assert.equal(store.memories.size, beforeCount)
+  const splitAsked = await split.execute({ memoryId: owner.id, parts: [{ content: '工具拆出一' }, { content: '工具拆出二' }], reason: '两件事' })
+  assert.equal(splitAsked.status, 'owner-approval-required')
+  assert.ok(splitAsked.proposalId, '涉及人工记忆的拆分只能留下待 owner 批准的申请')
+  assert.deepEqual(splitAsked.created, [])
+  const pendingSplit = store.getSplitProposal(splitAsked.proposalId)
+  assert.equal(pendingSplit.status, 'pending')
+  assert.equal(pendingSplit.sourceId, owner.id)
+  assert.equal(pendingSplit.sourceVersion, 1)
+  assert.equal(pendingSplit.reason, '两件事')
+  assert.equal(pendingSplit.parts.length, 2)
+  assert.equal(store.getMemory(owner.id).content, '人工主条')
+  assert.equal(store.getMemory(owner.id).mergedInto, null)
+  assert.equal(store.memories.size, beforeCount, '待审批的拆分申请不能新建任何记忆')
+  // 重复提交相同的 parts 复用同一条 pending，不堆积重复申请。
+  const splitAgain = await split.execute({ memoryId: owner.id, parts: [{ content: '工具拆出一' }, { content: '工具拆出二' }] })
+  assert.equal(splitAgain.proposalId, splitAsked.proposalId)
+  assert.equal(store.listSplitProposals().length, 1)
+  // 派生记忆的直接拆分行为不变，也不会生成申请。
+  const derivedSplit = await split.execute({ memoryId: derived.id, parts: [{ content: '系统拆出一' }, { content: '系统拆出二' }] })
+  assert.equal(derivedSplit.status, 'split')
+  assert.equal(derivedSplit.created.length, 2)
+  assert.equal(store.getMemory(derived.id).mergedInto, derivedSplit.created[0])
+  for (const id of derivedSplit.created) assert.equal(store.getMemory(id).origin, 'derived')
+  assert.equal(store.listSplitProposals().length, 1, '派生直接拆分不产生拆分申请')
 
   const r = await store.splitMemory({ sourceId: owner.id, parts: [{ content: '人工拆出一' }, { content: '人工拆出二' }], sessionId: 'owner:approved', actor: 'owner' })
   assert.equal(r.created.length, 2)
@@ -3863,17 +3911,21 @@ await ta('UI 路由注册：只注入 webServer，随后取 connection；卸载�
   assert.equal(bridgeAuthRejection({}, { admit: () => { throw new Error('x') } }), 503)
 })
 
-await ta('运行配置元数据：61 个键、8 组、类型、默认值与 src/config.js 逐项对齐', async () => {
+await ta('运行配置元数据：62 个键、8 组、类型、默认值与 src/config.js 逐项对齐', async () => {
   const src = readFileSync(new URL('../src/config.js', import.meta.url), 'utf8')
   const declared = [...src.matchAll(/^\s{2}([a-zA-Z]\w*): Schema\.(boolean|number|string)\(\)\.default\((.+?)\),\s*$/gm)]
   assert.equal(declared.length, CONFIG_FIELDS.length, '元数据与 schema 的配置项数量必须一致')
-  assert.equal(CONFIG_FIELDS.length, 61)
+  assert.equal(CONFIG_FIELDS.length, 62)
   assert.equal(CONFIG_GROUPS.length, 8)
   assert.ok(CONFIG_GROUPS.some((g) => g.id === 'models'), '应有模型路由分组')
   assert.ok(CONFIG_GROUPS.some((g) => g.id === 'ui'), '应有面板入口分组')
   assert.equal(new Set(CONFIG_FIELDS.map((f) => f.key)).size, CONFIG_FIELDS.length, '键不能重复')
   const groupIds = new Set(CONFIG_GROUPS.map((g) => g.id))
   const byKey = new Map(CONFIG_FIELDS.map((f) => [f.key, f]))
+  assert.equal(byKey.get('uiApprovalNotify')?.default, true, 'DSH 内审批轻提示默认开启')
+  assert.equal(byKey.get('uiApprovalNotify')?.type, 'boolean')
+  assert.equal(configSnapshot({}).uiApprovalNotify, true)
+  assert.equal(configSnapshot({ uiApprovalNotify: false }).uiApprovalNotify, false)
   for (const [, key, schemaType, raw] of declared) {
     const f = byKey.get(key)
     assert.ok(f, `元数据缺少配置项 ${key}`)
@@ -4052,7 +4104,7 @@ await ta('设置面板配置：dashboard 暴露全部字段，config.save 经 co
   let bridge = build()
   const dash = await bridge.handlers.dashboard()
   assert.equal(dash.version, DOMAIN_VERSION)
-  assert.equal(dash.configFields.length, 61)
+  assert.equal(dash.configFields.length, 62)
   assert.deepEqual(dash.configGroups, CONFIG_GROUPS)
   assert.equal(dash.configEditable, true)
   assert.equal(dash.config.mode, 'default')
@@ -4111,7 +4163,7 @@ await ta('设置面板配置：dashboard 暴露全部字段，config.save 经 co
   let d = await bridge.handlers.dashboard()
   assert.equal(d.configEditable, false)
   assert.match(d.configEditReason, /configEditor/)
-  assert.equal(d.configFields.length, 61)
+  assert.equal(d.configFields.length, 62)
   await assert.rejects(() => bridge.handlers['config.save']({ patch: { mode: 'eco' } }), /configEditor/)
   // 没有 entry 或 entry 不在可编辑列表 → 只读 + 明确原因。
   bridge = build({ configEntry: null })

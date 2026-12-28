@@ -52,6 +52,7 @@ function freshStore() {
     reinforce: new FakeTable(),
     forgetlog: new FakeTable(),
     mergeproposals: new FakeTable(),
+    splitproposals: new FakeTable(),
   })
 }
 async function mem(store, over = {}) {
@@ -759,6 +760,7 @@ await ta('删本体后写完成墓碑前崩溃：重启后按 pending 补完，�
     reinforce: store.reinforce,
     forgetlog: store.forgetlog,
     mergeproposals: store.mergeproposals,
+    splitproposals: store.splitproposals,
   })
   assert.equal(restarted._forgettingMemoryIds.has(m.id), true, '重启后未恢复前仍须挡住引用回流')
   assert.equal((await createForgetApi({ store: restarted }).log()).length, 0)

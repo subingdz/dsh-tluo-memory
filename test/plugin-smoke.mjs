@@ -34,12 +34,13 @@ const tables = {
   reinforce: new FakeTable(),
   forgetlog: new FakeTable(),
   mergeproposals: new FakeTable(),
+  splitproposals: new FakeTable(),
 }
 let closed = false
 const facility = {
   async open(spec) {
     assert.equal(spec.name, 'tluo_memory')
-    assert.deepEqual(Object.keys(spec.tables).sort(), ['bplans', 'candidates', 'feedback', 'feedbackstats', 'findings', 'forgetlog', 'memories', 'mergeproposals', 'pins', 'progress', 'reinforce', 'runs', 's2state'])
+    assert.deepEqual(Object.keys(spec.tables).sort(), ['bplans', 'candidates', 'feedback', 'feedbackstats', 'findings', 'forgetlog', 'memories', 'mergeproposals', 'pins', 'progress', 'reinforce', 'runs', 's2state', 'splitproposals'])
     return {
       table: (n) => {
         assert.ok(tables[n], 'unknown table ' + n)

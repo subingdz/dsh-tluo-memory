@@ -10,6 +10,7 @@
 import { DOMAIN_VERSION } from './schema.js'
 import { CONFIG_FIELDS, CONFIG_GROUPS, configSnapshot, validateConfigPatch } from './config-meta.js'
 import { usageSummary } from './s2/budget.js'
+import { ownerRatingOfScore } from './store.js'
 
 export const UI_RPC_PATH = '/api/tluo-memory/rpc'
 const MAX_BODY_BYTES = 128 * 1024
@@ -54,11 +55,23 @@ function publicMemory(m) {
 }
 
 /**
+ * A1：owner 面板两态反馈的白名单投影。只透出 rating 与 updatedAt；
+ * 非法/缺失/旧数据一律为 null（不把内部 feedback 行或对象引用交给调用方）。
+ */
+function publicOwnerFeedback(feedback) {
+  if (!feedback || typeof feedback !== 'object') return null
+  if (feedback.rating !== 'useful' && feedback.rating !== 'unhelpful') return null
+  return { rating: feedback.rating, updatedAt: Number(feedback.updatedAt) || 0 }
+}
+
+/**
  * 记忆查询表与详情弹窗使用的只读视图。
  * 保留 publicMemory 的轻量契约，只补充展示所需的元数据；不暴露
  * fingerprint、embedding 等内部存储字段。
+ * ownerFeedback 是 owner 面板「有用 / 没用」当前态（无记录/旧数据为 null）；
+ * 需由调用方从 store.getOwnerFeedback 读出后传入，避免把反馈表引用混进记忆对象。
  */
-function catalogMemory(m) {
+function catalogMemory(m, ownerFeedback = null) {
   if (!m) return null
   const p = m.provenance && typeof m.provenance === 'object' ? m.provenance : null
   return {
@@ -72,6 +85,7 @@ function catalogMemory(m) {
       : null,
     migratedFrom: m.migratedFrom || null,
     migratedAt: m.migratedAt || null,
+    ownerFeedback: publicOwnerFeedback(ownerFeedback),
   }
 }
 
@@ -96,6 +110,7 @@ export function createUiBridge({
   pinned,
   forget,
   mergeProposals,
+  splitProposals,
   runner = null,
   maintenance = null,
   ctx = null,
@@ -213,11 +228,31 @@ export function createUiBridge({
   function feedbackSummary() {
     const table = store?.feedback
     if (!table || typeof table.entries !== 'function') {
-      return { total: 0, byKind: {}, judgedCount: 0, scoredJudgedCount: 0, scoredJudged: [], recentJudged: [] }
+      return {
+        total: 0,
+        byKind: {},
+        judgedCount: 0,
+        scoredJudgedCount: 0,
+        scoredJudged: [],
+        recentJudged: [],
+        ownerFeedback: { useful: 0, unhelpful: 0, total: 0 },
+      }
     }
     const all = [...table.entries()].map(([, r]) => r)
-    const judged = all.filter((r) => r.kind === 'judged').sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+    // judged counts/detail describe the tidying agent's judgments. Owner self-reports
+    // are a separate observation channel and must not inflate those figures.
+    const judged = all.filter((r) => r.kind === 'judged' && r.source !== 'owner').sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
     const scoredJudged = judged.filter((r) => typeof r.score === 'number' && Number.isFinite(r.score))
+    // A1：owner 面板两态反馈按当前行统计（每条记忆只有一行，不会重复计数）；
+    // 只做展示汇总，不参与任何自动强化/举旗/晋升判断。
+    const ownerFeedback = { useful: 0, unhelpful: 0, total: 0 }
+    for (const r of all) {
+      if (r.kind !== 'judged' || r.source !== 'owner') continue
+      const rating = ownerRatingOfScore(r.score)
+      if (!rating) continue
+      ownerFeedback[rating] += 1
+      ownerFeedback.total += 1
+    }
     return {
       total: all.length,
       byKind: countBy(all, (r) => `${r.kind || 'unknown'}/${r.source || 'unknown'}`),
@@ -232,7 +267,23 @@ export function createUiBridge({
         note: text(r.note, 120),
         createdAt: r.createdAt || 0,
       })),
+      ownerFeedback,
     }
+  }
+
+  /** 读一条记忆当前的 owner 两态反馈；旧 store / 旧数据 / 异常一律按无记录处理。 */
+  function ownerFeedbackOf(id) {
+    if (!id || typeof store?.getOwnerFeedback !== 'function') return null
+    try {
+      return publicOwnerFeedback(store.getOwnerFeedback(id))
+    } catch {
+      return null
+    }
+  }
+
+  /** catalogMemory + ownerFeedback 投影：每次读都返回新对象，不持有 store 引用。 */
+  function catalogWithOwnerFeedback(m) {
+    return catalogMemory(m, ownerFeedbackOf(m?.id))
   }
 
   async function proposalsWithMemories() {
@@ -278,6 +329,67 @@ export function createUiBridge({
       })
   }
 
+  /**
+   * A4：owner 人工记忆拆分申请的白名单投影。每条申请附带：
+   * - source：源记忆的实时白名单快照（publicMemory）；已被遗忘则 { id, missing:true }；
+   * - parts：申请里 agent 原样提议的拆分（owner 只能批准或拒绝，首版不能改）；
+   * - applicable / stale / staleReason：按当前源记忆判断"此刻批准能否应用"。
+   *   pending 且源条版本/正文/指纹变化、退场或 parts 不合法 → applicable:false、stale:true 并说明原因；
+   *   已 approved/rejected 的记录 applicable:false、stale:false、staleReason:null，仅作历史展示。
+   * 不暴露内部 plannedPartIds/fingerprint 等 WAL 字段。
+   */
+  /** Explicit public projection for split requests and every RPC result. */
+  function publicSplitProposal(p) {
+    const status = p?.status || 'pending'
+    return {
+      id: p?.id ?? '',
+      sourceId: p?.sourceId ?? '',
+      sourceVersion: Number(p?.sourceVersion) || 0,
+      sourceContent: p?.sourceContent ?? '',
+      parts: (Array.isArray(p?.parts) ? p.parts : []).map((x) => ({
+        content: x?.content ?? '',
+        summary: x?.summary ?? '',
+        ...(typeof x?.confidence === 'number' ? { confidence: x.confidence } : {}),
+        domain: x?.domain ?? '',
+        domainKey: x?.domainKey ?? '',
+      })),
+      reason: p?.reason ?? '',
+      requestedBy: p?.requestedBy ?? '',
+      status,
+      createdAt: p?.createdAt ?? 0,
+      decidedAt: p?.decidedAt ?? null,
+      decidedBy: p?.decidedBy ?? null,
+      decideNote: p?.decideNote ?? null,
+      decideCode: p?.decideCode ?? null,
+      resultPartIds: Array.isArray(p?.resultPartIds) ? [...p.resultPartIds] : null,
+      systemDecided: status !== 'pending' && p?.decidedBy === 'system',
+    }
+  }
+
+  async function splitProposalsWithSource() {
+    if (!splitProposals) return []
+    const list = (await splitProposals.list()) || []
+    return [...list]
+      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+      .map((p) => {
+        const status = p.status || 'pending'
+        const rawSource = store.getMemory(p.sourceId)
+        const source = publicMemory(rawSource) || { id: p.sourceId, missing: true }
+        const check =
+          typeof splitProposals.applicableOf === 'function'
+            ? splitProposals.applicableOf(p, rawSource)
+            : { applicable: false, stale: status === 'pending', staleReason: 'applicability check unavailable', staleCode: 'check-unavailable' }
+        return {
+          ...publicSplitProposal(p),
+          source,
+          applicable: status === 'pending' && check.applicable === true,
+          stale: status === 'pending' && check.stale === true,
+          staleReason: status === 'pending' ? (check.staleReason ?? null) : null,
+          staleCode: status === 'pending' ? (check.staleCode ?? null) : null,
+        }
+      })
+  }
+
   /** runner 快照：详情单独暴露；running 只在任一角色槽位忙或有排队任务时为 true。 */
   function runningInfo() {
     const snapshot = typeof runner?.snapshot === 'function' ? runner.snapshot() ?? null : null
@@ -311,6 +423,7 @@ export function createUiBridge({
     const ownerActive = ownerAll.filter(activeMemory)
     const pins = pinned ? pinned.list() : []
     const proposals = mergeProposals ? (await mergeProposals.list()) || [] : []
+    const splitProposalsAll = splitProposals ? (await splitProposals.list()) || [] : []
     const forgetLogCount = (() => {
       try {
         return [...(store.forgetlog?.entries?.() || [])].filter(([, rec]) => rec?.state !== 'pending').length
@@ -339,6 +452,11 @@ export function createUiBridge({
         pending: proposals.filter((p) => p.status === 'pending').length,
         approved: proposals.filter((p) => p.status === 'approved').length,
         rejected: proposals.filter((p) => p.status === 'rejected').length,
+      },
+      splitProposals: {
+        pending: splitProposalsAll.filter((p) => p.status === 'pending').length,
+        approved: splitProposalsAll.filter((p) => p.status === 'approved').length,
+        rejected: splitProposalsAll.filter((p) => p.status === 'rejected').length,
       },
       forget: {
         preview: forgetPreview,
@@ -481,7 +599,7 @@ export function createUiBridge({
       const items = typeof store?.allMemories === 'function' ? store.allMemories() : []
       return [...items]
         .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0) || String(a.id || '').localeCompare(String(b.id || '')))
-        .map(catalogMemory)
+        .map(catalogWithOwnerFeedback)
     },
 
     async 'manual.save'(args = {}) {
@@ -521,7 +639,7 @@ export function createUiBridge({
         confidence: args.confidence,
         note: args.note,
       })
-      return catalogMemory(saved)
+      return catalogWithOwnerFeedback(saved)
     },
 
     async 'memory.owner.edit'(args = {}) {
@@ -536,7 +654,26 @@ export function createUiBridge({
         keywords: args.keywords,
         confidence: args.confidence,
       })
-      return catalogMemory(saved)
+      return catalogWithOwnerFeedback(saved)
+    },
+
+    // A1：owner 面板对任意现存记忆（人工或系统提炼）的「有用 / 没用」两态反馈。
+    // 只记录供 owner 查看与改评：不改记忆任何字段、不删除、不举旗，也不进入 ⑦ 自动强化。
+    // 请求 { id, rating:'useful'|'unhelpful' }；返回白名单 { id, rating, ownerFeedback, updated, unchanged }。
+    async 'memory.owner.feedback'(args = {}) {
+      if (!manual || typeof manual.feedback !== 'function') {
+        throw new Error('owner memory feedback service is unavailable')
+      }
+      const res = await manual.feedback({ id: args?.id, rating: args?.rating })
+      const projected = publicOwnerFeedback(res?.ownerFeedback)
+      if (!res || !projected) throw new Error('owner feedback could not be recorded')
+      return {
+        id: String(res.id ?? ''),
+        rating: projected.rating,
+        ownerFeedback: projected,
+        updated: !!res.updated,
+        unchanged: !!res.unchanged,
+      }
     },
 
     async 'memory.owner.delete'(args = {}) {
@@ -606,6 +743,35 @@ export function createUiBridge({
       return mergeProposals.remove(pid)
     },
 
+    async 'splitProposals.list'() {
+      return await splitProposalsWithSource()
+    },
+
+    async 'splitProposals.approve'({ id, note } = {}) {
+      if (!splitProposals) throw new Error('split proposals service is unavailable')
+      const pid = String(id ?? '').trim()
+      if (!pid) throw new Error('split proposal id is required')
+      // 只批准申请里原样的 parts：不接受调用方传入的 content/parts 改写。
+      const r = await splitProposals.approve(pid, { note, decidedBy: 'owner' })
+      return { sourceId: r.sourceId, created: [...(r.created || [])], origin: r.origin, proposal: publicSplitProposal(r.proposal) }
+    },
+
+    async 'splitProposals.reject'({ id, note } = {}) {
+      if (!splitProposals) throw new Error('split proposals service is unavailable')
+      const pid = String(id ?? '').trim()
+      if (!pid) throw new Error('split proposal id is required')
+      return publicSplitProposal(await splitProposals.reject(pid, { note, decidedBy: 'owner' }))
+    },
+
+    async 'splitProposals.delete'({ id } = {}) {
+      if (!splitProposals) throw new Error('split proposals service is unavailable')
+      const pid = String(id ?? '').trim()
+      if (!pid) throw new Error('split proposal id is required')
+      if (typeof splitProposals.remove !== 'function') throw new Error('split proposal removal service is unavailable')
+      // 仅允许删除已决定（approved/rejected）的记录；pending 必须先批准或驳回，由 remove 自己校验。
+      return splitProposals.remove(pid)
+    },
+
     async 'forget.preview'() {
       if (!forget) return { count: 0, ids: [], retentionDays: config.s2ForgetRetentionDays ?? 30 }
       return forget.preview({})
@@ -647,6 +813,29 @@ export function createUiBridge({
 
     async 'feedback.summary'() {
       return feedbackSummary()
+    },
+
+    /**
+     * DSH 内审批轻提示使用的轻量只读快照。
+     * 只返回待审批申请的标识、类型与创建时间，不返回记忆正文、拆分内容或内部指纹。
+     * 已读状态由当前客户端保存；关闭由配置 uiApprovalNotify 控制，默认开启。
+     */
+    async 'approvalNotices.list'() {
+      const pending = []
+      const mergeList = mergeProposals ? (await mergeProposals.list()) || [] : []
+      for (const p of mergeList) {
+        if (p?.status === 'pending' && p.id) {
+          pending.push({ key: `merge:${p.id}`, kind: 'merge', id: String(p.id), createdAt: p.createdAt ?? null })
+        }
+      }
+      const splitList = splitProposals ? (await splitProposals.list()) || [] : []
+      for (const p of splitList) {
+        if (p?.status === 'pending' && p.id) {
+          pending.push({ key: `split:${p.id}`, kind: 'split', id: String(p.id), createdAt: p.createdAt ?? null })
+        }
+      }
+      pending.sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0))
+      return { enabled: config.uiApprovalNotify !== false, total: pending.length, pending }
     },
 
     async 'config.save'({ patch } = {}) {

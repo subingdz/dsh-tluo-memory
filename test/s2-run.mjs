@@ -53,6 +53,7 @@ const tables = {
   runs: new FakeTable(),
   s2state: new FakeTable(),
   mergeproposals: new FakeTable(),
+  splitproposals: new FakeTable(),
 }
 const { Store } = await import('../src/store.js')
 const store = new Store(tables)
@@ -312,6 +313,7 @@ assert.deepEqual(archived, [disposed[0]], 'the task session must be archived, an
     runs: new FakeTable(),
     s2state: new FakeTable(),
     mergeproposals: new FakeTable(),
+    splitproposals: new FakeTable(),
   }
   const stuckStore = new Store(stuckTables)
   const started = Date.now()
@@ -706,6 +708,7 @@ assert.equal(await archiveTaskSession(fakeCtx, liveId, null), false, 'a live age
     runs: new FakeTable(),
     s2state: new FakeTable(),
     mergeproposals: new FakeTable(),
+    splitproposals: new FakeTable(),
   })
 
   // 12a) runScan 把模型报的问题入库；同一件事第二次不再重复入库

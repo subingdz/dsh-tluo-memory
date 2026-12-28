@@ -477,9 +477,12 @@ export const pinSchema = z.object({
  * - exposed：B 索引/常驻层把哪些记忆露给了会话（程序记，按 会话×记忆 聚合 count）。
  * - read：memory_search 命中 / memory_get 取到（程序记，逐次事件）。
  * - picked：主对话 memory_use 点名（程序记，逐次事件）。
- * - judged：「这一次有没有帮上忙」的判定（idle 写 source='idle'；owner 面板预留 source='owner'）。
+ * - judged：「这一次有没有帮上忙」的判定（idle 写 source='idle'；owner 面板写 source='owner'）。
  *   judged 的 score 为 0–1 连续分（1 关键 / 0.7 帮上忙 / 0.5 有些助力 / 0.3 没帮上忙 / 0 反作用）；
  *   score === null 表示「判断不了」，也要记录，但不是 0 分。
+ *   A1 owner 两态反馈（source='owner'、sessionId='owner-panel'、id='fbo:<memoryId>'，每条记忆一行）：
+ *   useful→0.7「帮上忙」、unhelpful→0.3「没帮上忙」；仅记录供 owner 查看/改评，
+ *   不参与 ⑦ 自动强化/自动举旗/晋升，也不被 foldFeedback 折叠（见 store.js/reinforce.js）。
  */
 export const FEEDBACK_KINDS = ['exposed', 'read', 'picked', 'judged']
 export const FEEDBACK_SOURCES = ['program', 'idle', 'owner']
@@ -600,8 +603,50 @@ export const mergeProposalSchema = z.object({
   decidedAt: z.number().nullable().default(null),
   decidedBy: z.string().nullable().default(null),
   decideNote: z.string().nullable().default(null),
+  /** 系统决定原因的稳定代码（如 source-conflict）；owner 自己写的备注没有代码。 */
+  decideCode: z.string().nullable().default(null),
   /** 批准后保留的那条记忆 id（目前恒为 keepId，留作以后调整保留项）。 */
   resultMemoryId: z.string().nullable().default(null),
+})
+
+/**
+ * owner 人工记忆拆分申请（v9，2026-12-26）。整理 agent 不能直接拆分 owner 人工记忆：
+ * 当它认为一条人工记忆装了多件不相干的事时，只能写一条 pending 申请，写明源记忆当时的
+ * 版本/正文与拟拆出的各部分；owner 在设置面板查看后批准或拒绝。批准前不改动任何记忆。
+ * 首版 owner 只能批准或拒绝申请里原样的 parts，不支持在审批时改写 parts。
+ */
+export const SPLIT_PROPOSAL_STATUS = ['pending', 'approved', 'rejected']
+/** 拆分申请的 parts 条数护栏：至少两条才叫拆；上限防止一条申请无限膨胀。 */
+export const SPLIT_PROPOSAL_LIMITS = Object.freeze({ minParts: 2, maxParts: 20 })
+export const splitProposalPartSchema = z.object({
+  /** 该部分正文（已去首尾空白）。 */
+  content: z.string(),
+  summary: z.string().default(''),
+  confidence: z.number().optional(),
+  /** 所属领域/领域键：提交时已规范化为与源记忆相同，批准时仍按源记忆现态核对。 */
+  domain: z.string(),
+  domainKey: z.string().default(''),
+})
+export const splitProposalSchema = z.object({
+  id: z.string(),
+  sourceId: z.string(),
+  /** 提交申请时源记忆的版本、正文与归一化指纹；批准时逐项核对，任一变化都算 parts 过期。 */
+  sourceVersion: z.number(),
+  sourceFingerprint: z.string(),
+  sourceContent: z.string(),
+  /** 申请方拟拆出的各部分（白名单字段，已规范化）。 */
+  parts: z.array(splitProposalPartSchema),
+  reason: z.string().default(''),
+  requestedBy: z.string().default('s2'),
+  status: z.enum(SPLIT_PROPOSAL_STATUS),
+  createdAt: z.number(),
+  decidedAt: z.number().nullable().default(null),
+  decidedBy: z.string().nullable().default(null),
+  decideNote: z.string().nullable().default(null),
+  /** 批准意图里预先分配的拆出条 id（WAL）；pending/rejected 时为 null。 */
+  plannedPartIds: z.array(z.string()).nullable().default(null),
+  /** 批准并完成拆分后新建的各条记忆 id（按 parts 顺序）；null 表示尚未完成，非 null 即完成标记。 */
+  resultPartIds: z.array(z.string()).nullable().default(null),
 })
 
 /** 新表接在原有表之后；domain 版本随之上调（见 DOMAIN_VERSION）。 */
@@ -619,6 +664,7 @@ export const TABLES = {
   reinforce: { valueSchema: reinforceSchema },
   forgetlog: { valueSchema: forgetLogSchema },
   mergeproposals: { valueSchema: mergeProposalSchema },
+  splitproposals: { valueSchema: splitProposalSchema },
 }
 
 export const DOMAIN_NAME = 'tluo_memory'
@@ -644,7 +690,10 @@ export const DOMAIN_NAME = 'tluo_memory'
  * v8：新增 `mergeproposals` 人工/系统合并申请表（2026-12-18）。追加式：读旧文件缺表当空表；
  * 1–7 均可兼容读取。
  *
+ * v9：新增 `splitproposals` 人工记忆拆分申请表（2026-12-26）。追加式：读旧文件（含 v8）
+ * 缺表当空表，新记录字段由 zod default 补齐；1–8 均可兼容读取。
+ *
  * 更早：v3 = `memories` 加 `keywords` + `embedding` 改对象（ARCHITECTURE 8.1.1）。
  */
-export const DOMAIN_VERSION = 8
-export const DOMAIN_COMPATIBLE = [1, 2, 3, 4, 5, 6, 7]
+export const DOMAIN_VERSION = 9
+export const DOMAIN_COMPATIBLE = [1, 2, 3, 4, 5, 6, 7, 8]

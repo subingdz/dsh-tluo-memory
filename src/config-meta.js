@@ -261,6 +261,10 @@ export const CONFIG_FIELDS = [
     key: 'uiSettingsEntry', group: 'ui', label: 'DSH 设置页入口', type: 'boolean', default: false,
     description: '开启后在 DSH 设置导航中增加「长期记忆」页，直接显示同一套记忆面板（不跳转到侧边栏）；默认关闭。无论开关如何，插件详情页的行配置入口始终保留作为兜底。保存后宿主重启本插件，客户端会在数秒内自动同步入口显隐。',
   },
+  {
+    key: 'uiApprovalNotify', group: 'ui', label: '待审批轻提示', type: 'boolean', default: true,
+    description: '在 DSH 窗口右下角提示待审批的合并或拆分申请：小弹框倒计时后收起为状态条，点「全部已读」后消失。只在 DSH 窗口内显示，不调用系统通知、不申请权限；默认开启。保存后由宿主重启插件生效。',
+  },
 ]
 
 /**

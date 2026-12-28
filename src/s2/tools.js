@@ -14,6 +14,7 @@ import { readSessionEvents, normalizePath } from './sources.js'
 import { scoreMemories } from './score.js'
 import { isTaskSessionId } from './mid.js'
 import { createMergeProposalApi } from '../merge-proposals.js'
+import { createSplitProposalApi } from '../split-proposals.js'
 import {
   LEDGER_MUTATIONS,
   cloneReceiptResult,
@@ -761,7 +762,9 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
       name: 'memory_split',
       description:
         '把一条装了几件不相干事情的记忆拆开。拆出的每条必须自身完整可行动。' +
-        '\nowner 人工记忆（origin=owner）不能被整理 agent 拆分；需留给未来设置面板由 owner 编辑或批准。',
+        '\nowner 人工记忆（origin=owner）不能被整理 agent 直接拆分：涉及人工记忆时本工具只提交一条拆分申请' +
+        '（返回 status=owner-approval-required 与 proposalId），由 owner 在设置面板查看原条与拟拆出的各部分后' +
+        '批准或拒绝；批准前人工原文和其他记忆都不变。至少拆成 2 条，且各部分必须与人工记忆同领域、同领域键。',
       parameters: {
         memoryId: { type: 'string', required: true, description: '要拆的记忆 id' },
         parts: {
@@ -784,6 +787,7 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
             },
           },
         },
+        reason: { type: 'string', description: '可选：建议拆分的原因，会附在给 owner 的审批申请里' },
       },
       output: {
         schema: {
@@ -792,23 +796,52 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
           properties: {
             sourceId: { type: 'string' },
             created: { type: 'array', items: { type: 'string' } },
+            status: { type: 'string', enum: ['split', 'owner-approval-required'] },
+            proposalId: { type: 'string' },
           },
         },
-        render: (_a, v) => [{ type: 'text', text: `已拆成 ${v.created.length} 条：${v.created.join(', ')}` }],
+        render: (_a, v) =>
+          v.status === 'owner-approval-required'
+            ? [
+                {
+                  type: 'text',
+                  text: `涉及 owner 人工记忆，未拆分；已提交拆分申请 ${v.proposalId}，等待 owner 在设置面板批准或拒绝`,
+                },
+              ]
+            : [{ type: 'text', text: `已拆成 ${v.created.length} 条：${v.created.join(', ')}` }],
       },
       async execute(args) {
         const sourceId = String(args?.memoryId || '')
         const parts = Array.isArray(args?.parts) ? args.parts : []
         if (!sourceId || parts.length === 0) throw new Error('memoryId and parts[] are required')
         for (const p of parts) if (!p || typeof p.content !== 'string' || !p.content.trim()) throw new Error('each part needs content')
+        const cleanParts = parts.map((p) => ({ ...p, content: p.content.trim() }))
+        const src = store.getMemory(sourceId)
+        if (!src) throw new Error('memory not found: ' + sourceId)
+        if (src.mergedInto || src.archivedAt || src.validity === 'invalid' || src.validity === 'stale') {
+          throw new Error(`memory ${sourceId} is no longer active and cannot be split`)
+        }
+        if (src.origin === 'owner') {
+          // 人工记忆：整理 agent 只能写一条待 owner 审批的拆分申请，批准前不改任何记忆。
+          if (!store.splitproposals) {
+            throw new Error(`owner manual memory cannot be split by agents; split proposals table is unavailable (${sourceId})`)
+          }
+          const proposal = await createSplitProposalApi({ store }).request({
+            sourceId,
+            parts: cleanParts,
+            reason: args?.reason,
+            requestedBy: 's2-split',
+          })
+          return { sourceId, created: [], status: 'owner-approval-required', proposalId: proposal.id }
+        }
         const r = await store.splitMemory({
           sourceId,
-          parts: parts.map((p) => ({ ...p, content: p.content.trim() })),
+          parts: cleanParts,
           sessionId: state.taskSessionId,
         })
         if (!r) throw new Error('memory not found: ' + sourceId)
         await bump([sourceId, ...(r.created || [])])
-        return r
+        return { ...r, status: 'split' }
       },
     },
 

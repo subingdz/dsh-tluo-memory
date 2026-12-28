@@ -1,6 +1,7 @@
 import { LIMITS, PIN_SCOPES } from './schema.js'
 import { normalizeScopeKey } from './pinned.js'
 import { fingerprintOf } from './util/fingerprint.js'
+import { OWNER_FEEDBACK_SCORES, ownerRatingOfScore } from './store.js'
 
 /**
  * ⑥ owner 人工记忆（普通档，2026-12-16 用户纠正后拆出）。
@@ -241,5 +242,33 @@ export function createManualMemoryApi({ store }) {
     return saved
   }
 
-  return { list, get, save, review, edit }
+  /**
+   * A1：owner 面板对任意现存记忆表态「有用 / 没用」（只有两态，必须二选一）。
+   * - 只写 feedback 表：不传 actor、不走 patchMemory，不改记忆任何字段，不删除、不举旗，
+   *   也不把「没用」当成不可信、置信度或有效性下降；
+   * - 已遗忘/不存在的记忆由 store 在锁内判 missing 并拒绝，不留幽灵行；
+   * - 不要求 expectVersion：表态不覆盖记忆内容，与并发改正文互不冲突。
+   * 返回白名单结果：{ id, rating, ownerFeedback:{rating,updatedAt}, updated, unchanged }。
+   * updated=true 表示这次新写/改评了落盘行；unchanged=true 表示重复同评价的幂等 no-op。
+   */
+  async function feedback({ id, rating } = {}) {
+    const mid = cleanId(id)
+    if (typeof rating !== 'string' || !Object.prototype.hasOwnProperty.call(OWNER_FEEDBACK_SCORES, rating)) {
+      throw new Error('rating must be useful or unhelpful')
+    }
+    const res = await store.recordOwnerFeedback?.({ memoryId: mid, rating })
+    if (!res || res.status === 'missing') throw new Error(`memory not found: ${mid}`)
+    if (res.status !== 'recorded' || !res.record) throw new Error('rating must be useful or unhelpful')
+    const current = ownerRatingOfScore(res.record.score)
+    if (!current) throw new Error('owner feedback could not be recorded')
+    return {
+      id: mid,
+      rating: current,
+      ownerFeedback: { rating: current, updatedAt: Number(res.record.updatedAt ?? res.record.createdAt ?? 0) || 0 },
+      updated: Boolean(res.updated),
+      unchanged: Boolean(res.unchanged),
+    }
+  }
+
+  return { list, get, save, review, edit, feedback }
 }

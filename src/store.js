@@ -189,11 +189,42 @@ function usageLedgerFor(prior, day, month) {
 }
 
 /**
+ * owner 面板的「有用 / 没用」两态反馈（A1，2026-12-26）。
+ *
+ * 只复用现有 feedback 表（kind='judged'、source='owner'、sessionId='owner-panel'），
+ * 不新增表、不升级 schema。每条记忆恒只占一行，键为 `fbo:<memoryId>`：
+ *   - useful    → score 0.7，note「owner 标记：有用（帮上忙）」；
+ *   - unhelpful → score 0.3，note「owner 标记：没用（没帮上忙）」。
+ * 两档分数刻意远离 0 / 1：owner 说的是「这一次帮没帮上忙」，不是「关键」或「反作用」。
+ * 这份记录只供 owner 查看与改评：不参与 ⑦ 强化（aggregateFeedbackStats 排除 owner 行）、
+ * 不进入 foldFeedback 的终身统计（owner 行常驻，直到改评/显式删除/记忆被遗忘）。
+ */
+export const OWNER_FEEDBACK_SESSION_ID = 'owner-panel'
+export const OWNER_FEEDBACK_SCORES = Object.freeze({ useful: 0.7, unhelpful: 0.3 })
+export const OWNER_FEEDBACK_NOTES = Object.freeze({
+  useful: 'owner 标记：有用（帮上忙）',
+  unhelpful: 'owner 标记：没用（没帮上忙）',
+})
+export const OWNER_FEEDBACK_RATINGS = Object.freeze(['useful', 'unhelpful'])
+
+/** owner 反馈行的稳定键：一条记忆最多一行，改评只更新这一行。 */
+export function ownerFeedbackKey(memoryId) {
+  return 'fbo:' + String(memoryId ?? '').trim()
+}
+
+/** 把落盘的 judged 分数映射回面板两态；只有本模块写入的 0.7 / 0.3 有对应评价。 */
+export function ownerRatingOfScore(score) {
+  if (score === OWNER_FEEDBACK_SCORES.useful) return 'useful'
+  if (score === OWNER_FEEDBACK_SCORES.unhelpful) return 'unhelpful'
+  return null
+}
+
+/**
  * 记忆库读写层：两张业务表 + 一张水位表。所有写都在 withKey(会话/记忆) 内做，
  * 保证与 DSH 的"每 domain 一条写入链"叠加后，get→判→put/update 无竞态。
  */
 export class Store {
-  constructor({ memories, candidates, progress, findings, runs, s2state, bplans, pins, feedback, feedbackstats, reinforce, forgetlog, mergeproposals }) {
+  constructor({ memories, candidates, progress, findings, runs, s2state, bplans, pins, feedback, feedbackstats, reinforce, forgetlog, mergeproposals, splitproposals }) {
     this.memories = memories
     this.candidates = candidates
     this.progress = progress
@@ -207,6 +238,7 @@ export class Store {
     this.reinforce = reinforce
     this.forgetlog = forgetlog
     this.mergeproposals = mergeproposals
+    this.splitproposals = splitproposals
     // 正在物理遗忘、但尚未删掉本体（先清引用）的记忆 id。其他短锁写入方据此拒绝
     // 把已进入遗忘流程的记忆重新挂回 B 名单、候选料或审查结论。
     this._forgettingMemoryIds = new Set()
@@ -332,17 +364,19 @@ export class Store {
    * 由一条内容生成记忆（带指纹、版本 1、需求复核标记）。
    * 撞同指纹时仍写，但标 duplicateOf（见 ARCHITECTURE 5 / fig11 裁决表）。
    */
-  async createMemory({ domain, domainKey, content, summary, keywords, confidence, validity, needsReview, provenance, sessionId, origin = 'derived', recall, salience }) {
+  async createMemory({ id, domain, domainKey, content, summary, keywords, confidence, validity, needsReview, provenance, sessionId, origin = 'derived', recall, salience }) {
     const text = String(content ?? '')
     const sum = String(summary ?? '')
     assertLengths({ content: text, summary: sum, keywords })
     const fp = fingerprintOf(text)
     const now = Date.now()
     // id 必须全局唯一：不能只用 fp 派生，否则两个会话产出同指纹内容时会互相覆盖（本表是 append 型，重复靠 duplicateOf 标）。
-    const id = shortId('mem', sessionId + ':' + fp + ':' + now + ':' + Math.random())
+    // 拆分申请的 WAL 需要预先分配拆出条 id：恢复时按这套 id 判断"已建到哪一步"。
+    // 普通创建仍是随机短 id，行为不变。
+    const recId = typeof id === 'string' && id.trim() ? id.trim() : shortId('mem', sessionId + ':' + fp + ':' + now + ':' + Math.random())
     const dup = this.findByFingerprint(fp)
     const rec = {
-      id,
+      id: recId,
       domain,
       domainKey: domainKey || '',
       origin: origin === 'owner' ? 'owner' : 'derived',
@@ -873,6 +907,158 @@ export class Store {
     if (!this.mergeproposals) return null
     await withKey('mergeproposal:' + rec.id, () => this.mergeproposals.put(rec.id, rec))
     return rec
+  }
+
+  // ---------------- owner 人工记忆拆分申请（A4） ----------------
+
+  /** 列出拆分申请；可按状态/源记忆过滤。表缺失（旧库/旧单测）时当作空表。 */
+  listSplitProposals({ status, sourceId } = {}) {
+    if (!this.splitproposals || typeof this.splitproposals.entries !== 'function') return []
+    const out = []
+    for (const [, rec] of this.splitproposals.entries()) {
+      if (status && rec.status !== status) continue
+      if (sourceId && rec.sourceId !== sourceId) continue
+      out.push({ ...rec })
+    }
+    out.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0) || String(a.id).localeCompare(String(b.id)))
+    return out
+  }
+
+  getSplitProposal(id) {
+    if (!this.splitproposals || typeof this.splitproposals.get !== 'function') return null
+    const rec = this.splitproposals.get(id)
+    return rec ? { ...rec } : null
+  }
+
+  async saveSplitProposal(rec) {
+    if (!this.splitproposals) return null
+    await withKey('splitproposal:' + rec.id, () => this.splitproposals.put(rec.id, rec))
+    return rec
+  }
+
+  /**
+   * owner 批准拆分申请的落地原语（由 split-proposals 在申请锁内、校验通过后调用；不直接暴露给工具）。
+   *
+   * 与 merge 的 applyProposalMerge 不同，拆分一次要新建多条记忆，所以用 WAL 做到"只作用一次"：
+   * - 写入批准意图时由审批服务预先分配 partIds；本方法在同一套 partIds 上幂等重放。
+   * - 源条 mergedInto === partIds[0] 且 parts 全在 → 上一次已完成，直接返回 alreadyApplied（不再新建、不再升版本）。
+   * - 源条还没指向 parts、但存在同 id 的孤儿条 → 那是上次崩溃留下的半成品，先清掉再按现态重做。
+   * - 全部校验在 mem:<sourceId> 的串行锁内按现态做：源条必须仍活跃、仍是 origin='owner'、
+   *   版本/正文/fingerprint 与申请记录完全一致，parts 仍合法且与源条同域。任一不满足就抛
+   *   code='MEMORY_SPLIT_STALE'（源变了/没了）或 'MEMORY_SPLIT_INVALID'（源不再是人工条/parts 不合法），
+   *   内存态回滚本次已建的条，不改源条正文。
+   * - 只改源条的 mergedInto/version/updatedAt，不移动、不修改其他任何记忆。
+   */
+  async applyProposalSplit({ sourceId, sourceVersion, sourceContent, sourceFingerprint, parts, partIds, sessionId }) {
+    const srcKey = String(sourceId ?? '')
+    const list = Array.isArray(parts) ? parts : []
+    const planned = Array.isArray(partIds) ? partIds.map((x) => String(x ?? '')) : []
+    const fail = (message, code = 'MEMORY_SPLIT_INVALID') => {
+      const err = new Error(message)
+      err.code = code
+      return err
+    }
+    if (!srcKey) throw fail('applyProposalSplit: sourceId is required')
+    if (!planned.length || planned.length !== list.length || planned.some((id) => !id) || new Set(planned).size !== planned.length) {
+      throw fail('applyProposalSplit: partIds must be unique ids matching parts')
+    }
+    return withKey('mem:' + srcKey, async () => {
+      const src = this.memories.get(srcKey)
+      const existing = planned.filter((id) => !!this.memories.get(id))
+      if (src && src.mergedInto && src.mergedInto === planned[0]) {
+        if (existing.length === planned.length) {
+          return { sourceId: srcKey, created: [...planned], alreadyApplied: true }
+        }
+        throw fail(`memory ${srcKey} is already linked to this split but some of its parts are missing`, 'MEMORY_SPLIT_INVALID')
+      }
+      if (!src && existing.length === planned.length) {
+        // 拆分已完成、源条随后被物理遗忘/清理：parts 都在即视为已完成，供审批恢复收尾。
+        return { sourceId: srcKey, created: [...planned], alreadyApplied: true }
+      }
+      // 清理上一次崩溃留下的孤儿 parts（它们只能由本申请的意图创建：partIds 在写入意图时才生成）。
+      for (const id of existing) {
+        try {
+          await this.memories.deleteMany([id])
+        } catch {
+          /* 下一次恢复/重试再清 */
+        }
+        if (this.memories.get(id)) throw fail(`could not clean up unfinished split part ${id}; retry later`)
+      }
+      const cur = this.memories.get(srcKey)
+      if (!cur) throw fail(`source memory ${srcKey} is gone; the proposed split is stale`, 'MEMORY_SPLIT_STALE')
+      if (cur.mergedInto || cur.archivedAt || cur.validity === 'invalid' || cur.validity === 'stale') {
+        throw fail(`source memory ${srcKey} is no longer active; the proposed split is stale`, 'MEMORY_SPLIT_STALE')
+      }
+      if (cur.origin !== 'owner') throw fail(`source memory ${srcKey} is no longer an owner manual memory; the proposed split is stale`, 'MEMORY_SPLIT_STALE')
+      if (cur.version !== sourceVersion) {
+        throw fail(`source memory ${srcKey} changed (version ${cur.version}, proposal was based on version ${sourceVersion}); the proposed split is stale`, 'MEMORY_SPLIT_STALE')
+      }
+      if (cur.content !== sourceContent || cur.fingerprint !== sourceFingerprint) {
+        throw fail(`source memory ${srcKey} content changed; the proposed split is stale`, 'MEMORY_SPLIT_STALE')
+      }
+      // parts 再校验一遍（申请写盘后可能被旧版本/外部改写）：只接受与源条同域的白名单字段。
+      const clean = []
+      for (let i = 0; i < list.length; i++) {
+        const p = list[i]
+        if (!p || typeof p !== 'object') throw fail(`part ${i + 1} must be an object`)
+        if (typeof p.content !== 'string' || !p.content.trim()) throw fail(`part ${i + 1} needs non-empty content`)
+        const content = p.content.trim()
+        if (content.length > LIMITS.contentChars) throw fail(`part ${i + 1} content too long (${content.length} > ${LIMITS.contentChars} chars)`)
+        const summary = typeof p.summary === 'string' ? p.summary.trim() : ''
+        if (summary.length > LIMITS.summaryChars) throw fail(`part ${i + 1} summary too long (${summary.length} > ${LIMITS.summaryChars} chars)`)
+        if (p.domain !== cur.domain || (p.domainKey || '') !== (cur.domainKey || '')) {
+          throw fail(`part ${i + 1} scope ${p.domain}:${p.domainKey || ''} differs from source ${cur.domain}:${cur.domainKey || ''}; refusing cross-domain split`)
+        }
+        let confidence
+        if (p.confidence !== undefined && p.confidence !== null) {
+          if (typeof p.confidence !== 'number' || !Number.isFinite(p.confidence) || p.confidence < 0 || p.confidence > 1) {
+            throw fail(`part ${i + 1} confidence must be a number between 0 and 1`)
+          }
+          confidence = Math.min(p.confidence, cur.confidence)
+        }
+        clean.push({ content, summary, domain: cur.domain, domainKey: cur.domainKey || '', confidence })
+      }
+      const created = []
+      try {
+        for (let i = 0; i < clean.length; i++) {
+          const p = clean[i]
+          const rec = await this.createMemory({
+            id: planned[i],
+            domain: cur.domain,
+            domainKey: cur.domainKey,
+            content: p.content,
+            summary: p.summary || undefined,
+            confidence: typeof p.confidence === 'number' ? p.confidence : cur.confidence,
+            validity: cur.validity,
+            needsReview: cur.needsReview,
+            provenance: cur.provenance,
+            sessionId,
+            origin: 'owner',
+          })
+          created.push(rec.id)
+        }
+        const live = this.memories.get(srcKey)
+        if (!live || live.version !== cur.version || live.content !== cur.content || live.mergedInto) {
+          throw fail(`memory ${srcKey} changed during split; rolling back new parts`, 'MEMORY_SPLIT_STALE')
+        }
+        await this.memories.update(srcKey, () => ({
+          ...live,
+          mergedInto: created[0],
+          version: live.version + 1,
+          updatedAt: Date.now(),
+        }))
+      } catch (err) {
+        for (const id of created) {
+          try {
+            await this.memories.deleteMany([id])
+          } catch {
+            /* 恢复流程会按 plannedPartIds 再清 */
+          }
+        }
+        throw err
+      }
+      return { sourceId: srcKey, created: [...created], alreadyApplied: false }
+    })
   }
 
   // ---------------- findings / runs / 主流程状态 ----------------
@@ -1715,6 +1901,101 @@ export class Store {
     return result
   }
 
+  /**
+   * 读一条记忆当前生效的 owner 两态反馈，返回白名单对象 `{ rating, updatedAt }` 或 null。
+   * 每次返回新对象，不把 feedback 内部行或引用交给调用方；旧数据没有 owner 行时为 null。
+   */
+  getOwnerFeedback(memoryId) {
+    const mid = String(memoryId ?? '').trim()
+    if (!mid || !this.feedback || typeof this.feedback.get !== 'function') return null
+    const row = this.feedback.get(ownerFeedbackKey(mid))
+    if (!row || row.kind !== 'judged' || row.source !== 'owner') return null
+    if (String(row.memoryId ?? '') !== mid) return null
+    const rating = ownerRatingOfScore(row.score)
+    if (!rating) return null
+    return { rating, updatedAt: Number(row.updatedAt ?? row.createdAt ?? 0) || 0 }
+  }
+
+  /**
+   * owner 面板写一次「有用 / 没用」（A1）。与 idle 判定不同：不要求使用事实，
+   * 因为这是 owner 自己看到面板条目后的直接表态。
+   * - 只接受 rating='useful'|'unhelpful'；其它值返回 { status: 'invalid' }，不落盘。
+   * - 持 FEEDBACK_LOCK_KEY 后再查 this.isMemoryAlive：已遗忘、正在遗忘、或并发被删的记忆
+   *   一律返回 { status: 'missing' }，不产生幽灵行。
+   * - 同一记忆只有一行（键 `fbo:<memoryId>`）：首次写入 createdAt/updatedAt；
+   *   重复同评价是纯幂等 no-op（不写、不刷新 updatedAt，返回 unchanged:true）；
+   *   有用↔没用只更新同一行的 score/note/updatedAt，保留 createdAt、count 恒为 1。
+   * - 只写 feedback 表：不改 memories 的任何字段（version / salience / questioned /
+   *   validity / confidence / 正文都不动），更不做删除。
+   * 返回 { status:'recorded', record, updated, unchanged }。record 是新拷贝。
+   * updated=true 表示这次调用真正落盘了（首次新写或改评）；重复同评价是 unchanged=true、updated=false。
+   */
+  async recordOwnerFeedback({ memoryId, rating } = {}) {
+    const mid = String(memoryId ?? '').trim()
+    if (!this.feedback) return { status: 'missing' }
+    if (typeof rating !== 'string' || !Object.prototype.hasOwnProperty.call(OWNER_FEEDBACK_SCORES, rating)) {
+      return { status: 'invalid' }
+    }
+    if (!mid) return { status: 'missing' }
+    const score = OWNER_FEEDBACK_SCORES[rating]
+    const note = OWNER_FEEDBACK_NOTES[rating]
+    const key = ownerFeedbackKey(mid)
+    let result = { status: 'missing' }
+    await withKey(FEEDBACK_LOCK_KEY, async () => {
+      if (!this.isMemoryAlive(mid)) {
+        result = { status: 'missing' }
+        return
+      }
+      const cur = this.feedback.get(key)
+      if (
+        cur &&
+        cur.kind === 'judged' &&
+        cur.source === 'owner' &&
+        cur.score === score &&
+        cur.note === note &&
+        String(cur.sessionId ?? '') === OWNER_FEEDBACK_SESSION_ID &&
+        String(cur.memoryId ?? '') === mid
+      ) {
+        result = { status: 'recorded', record: { ...cur }, updated: false, unchanged: true }
+        return
+      }
+      const now = Date.now()
+      if (cur) {
+        const next = {
+          ...cur,
+          id: key,
+          sessionId: OWNER_FEEDBACK_SESSION_ID,
+          memoryId: mid,
+          kind: 'judged',
+          source: 'owner',
+          count: 1,
+          score,
+          note,
+          createdAt: Number(cur.createdAt ?? now) || now,
+          updatedAt: now,
+        }
+        await this.feedback.update(key, () => next)
+        result = { status: 'recorded', record: { ...next }, updated: true, unchanged: false }
+        return
+      }
+      const rec = {
+        id: key,
+        sessionId: OWNER_FEEDBACK_SESSION_ID,
+        memoryId: mid,
+        kind: 'judged',
+        source: 'owner',
+        count: 1,
+        score,
+        note,
+        createdAt: now,
+        updatedAt: now,
+      }
+      await this.feedback.put(key, rec)
+      result = { status: 'recorded', record: { ...rec }, updated: true, unchanged: false }
+    })
+    return result
+  }
+
   // ─────────────────────────── ⑦ 加强（强化台账） ───────────────────────────
 
   /** 强化台账默认值（无表/未记过都返回 0 值对象，绝不返回 null 给规则层）。 */
@@ -1870,6 +2151,8 @@ export class Store {
   /**
    * 过期反馈折叠：把 updatedAt < now - retentionMs 的行按 memoryId 累计进
    * feedbackstats（终身汇总），再从 feedback 表删除这些旧行。活跃行永远不删。
+   * A1：source='owner' 的 judged 行（owner 面板两态反馈）是常驻当前态，不参与折叠、
+   * 不删除、不计入 feedbackstats；只随改评更新或随记忆遗忘清理。
    * 返回 {folded, memories}（folded=删除的事件行数，memories=涉及的记忆数）。
    */
   async foldFeedback({ now = Date.now(), retentionMs = 30 * 864e5 } = {}) {
@@ -1882,6 +2165,10 @@ export class Store {
       const byMemory = new Map()
       for (const [key, row] of this.feedback.entries()) {
         if (!row) continue
+        // A1：owner 面板的「有用 / 没用」是常驻当前态，不是可折叠的会话事件。
+        // 不折叠、不删除（否则改评会重复计数/丢失当前态）；保留到改评、显式删除或记忆被遗忘。
+        // 旧 idle/program 行不受影响，照常按保留期折叠。
+        if (row.source === 'owner') continue
         const ts = row.updatedAt ?? row.createdAt ?? 0
         if (ts >= cutoff) continue
         oldKeys.push(key)

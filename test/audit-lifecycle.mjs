@@ -48,7 +48,7 @@ class FakeTable {
   get size() { return this.map.size }
 }
 
-const TABLE_NAMES = ['memories', 'candidates', 'progress', 'findings', 'runs', 's2state', 'bplans', 'pins', 'feedback', 'feedbackstats', 'reinforce', 'forgetlog', 'mergeproposals']
+const TABLE_NAMES = ['memories', 'candidates', 'progress', 'findings', 'runs', 's2state', 'bplans', 'pins', 'feedback', 'feedbackstats', 'reinforce', 'forgetlog', 'mergeproposals', 'splitproposals']
 function makeStore() {
   const tables = {}
   for (const k of TABLE_NAMES) tables[k] = new FakeTable()

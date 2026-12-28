@@ -34,7 +34,7 @@ async function ta(name, fn) {
   }
 }
 
-function createHarness(fetchImpl) {
+function createHarness(fetchImpl, options = {}) {
   const requests = [];
   const confirmations = [];
   const timers = new Map();
@@ -300,8 +300,15 @@ function createHarness(fetchImpl) {
     },
   };
 
+  const storageValues = new Map(Object.entries(options.storage || {}));
+  const localStorageStub = {
+    getItem(key) { return storageValues.has(String(key)) ? storageValues.get(String(key)) : null; },
+    setItem(key, value) { storageValues.set(String(key), String(value)); },
+    removeItem(key) { storageValues.delete(String(key)); },
+  };
   const windowStub = {
     __ModuleLoader__: { load(def) { loaded = def; } },
+    localStorage: localStorageStub,
     confirm(message) { confirmations.push(message); return confirmAnswer; },
     get scrollY() { return windowScrollTop; },
     get pageYOffset() { return windowScrollTop; },
@@ -328,6 +335,7 @@ function createHarness(fetchImpl) {
   const sandbox = {
     console,
     document: documentStub,
+    localStorage: localStorageStub,
     fetch: fetchBridge,
     setTimeout(fn, ms) {
       timerSeq += 1;
@@ -343,6 +351,10 @@ function createHarness(fetchImpl) {
     clearInterval(id) { timers.delete(id); },
     window: windowStub,
   };
+  if (options.navigator) {
+    windowStub.navigator = options.navigator;
+    sandbox.navigator = options.navigator;
+  }
   vm.createContext(sandbox);
   new vm.Script(clientSource, { filename: 'client.js' }).runInContext(sandbox);
   assert.ok(loaded && loaded.id === 'dsh-tluo-memory', 'bundle must register under dsh-tluo-memory');
@@ -354,6 +366,7 @@ function createHarness(fetchImpl) {
   const slotCalls = [];
   const registered = [];
   const effectCleanups = [];
+  const selectedPanels = [];
   let registrationSeq = 0;
   const fakeCtx = {
     effect(fn) {
@@ -389,6 +402,10 @@ function createHarness(fetchImpl) {
       },
     },
   };
+  if (options.locale) fakeCtx.locale = options.locale;
+  fakeCtx.layout = options.layout || {
+    selectPanel(panelId) { selectedPanels.push(panelId); },
+  };
   clientExports.apply(fakeCtx);
 
   function mount(vnode) {
@@ -418,6 +435,7 @@ function createHarness(fetchImpl) {
 
   return {
     exports: clientExports, loaded, registered, slotCalls, styleElements, requests, confirmations, timers, document: documentStub,
+    storage: localStorageStub, fakeCtx, selectedPanels,
     scrollRequests, simulateWindowScroll, simulateNodeScroll,
     scrollTargets: () => [...scrollHosts],
     getTree: () => tree,
@@ -512,6 +530,7 @@ function makeDashboard(configOverrides, counts = {}) {
     ownerManual: { total: counts.ownerTotal ?? 1, active: counts.ownerTotal ?? 1 },
     pins: { total: counts.pinsTotal ?? 1 },
     proposals: counts.proposals || { pending: 1, approved: 0, rejected: 1 },
+    splitProposals: counts.splitProposals || { pending: 0, approved: 0, rejected: 0 },
     forget: {
       preview: counts.preview || { count: 1, ids: ['m-old'], retentionDays: 30 },
       logCount: counts.logCount ?? 1,
@@ -560,7 +579,7 @@ function terminalByRole(runs) {
   return result;
 }
 
-function createBackendHarness() {
+function createBackendHarness(options = {}) {
   const manualA = {
     id: 'm-owner-1', origin: 'owner', domain: 'project', domainKey: 'D:\\proj',
     content: '用户原话：发布前必须亲自确认。', summary: '发布前人工确认', keywords: ['发布'],
@@ -593,6 +612,7 @@ function createBackendHarness() {
     manualItems: [manualA],
     pins: [{ id: 'pin-1', scope: 'global', scopeKey: '', content: '回答先给结论。', createdAt: NOW, updatedAt: NOW }],
     proposals: [pendingProposal, historyProposal],
+    splits: [],
     runs: [{ id: 'run-1', runId: 'r-1', role: 'timer', status: 'completed', startedAt: NOW - 60000, endedAt: NOW - 30000, changes: 2, findings: 1 }],
     log: [{ id: 'del-1', memoryId: 'm-old', mode: 'auto', origin: 'derived', reason: 'retention-old', deletedAt: NOW - 3600000, cleaned: { candidates: 2, feedback: 1 } }],
     preview: { count: 1, ids: ['m-old'], retentionDays: 30 },
@@ -609,7 +629,8 @@ function createBackendHarness() {
   };
   const calls = {
     manualSave: [], manualDelete: [], pinSet: [], pinRemove: [], proposalApprove: [], proposalReject: [], proposalDelete: [],
-    runStart: [], sweep: 0, configSave: [], ownerReview: [], ownerEdit: [], ownerDelete: [],
+    runStart: [], sweep: 0, configSave: [], ownerReview: [], ownerEdit: [], ownerDelete: [], ownerFeedback: [],
+    splitApprove: [], splitReject: [], splitDelete: [],
   };
 
   function buildDashboard() {
@@ -618,6 +639,11 @@ function createBackendHarness() {
     const finishedByRole = state.lastFinishedByRole !== undefined ? state.lastFinishedByRole : terminalByRole(state.runs);
     return makeDashboard(state.config, {
       proposals, ownerTotal: state.manualItems.length, pinsTotal: state.pins.length,
+      splitProposals: {
+        pending: state.splits.filter((p) => p.status === 'pending').length,
+        approved: state.splits.filter((p) => p.status === 'approved').length,
+        rejected: state.splits.filter((p) => p.status === 'rejected').length,
+      },
       preview: state.preview, logCount: state.logCount, runs: state.runs,
       lastFinishedByRole: finishedByRole,
       configEditable: state.configEditable, configEditReason: state.configEditReason,
@@ -631,6 +657,17 @@ function createBackendHarness() {
       sidebarEntry: state.config.uiSidebarEntry !== false,
       settingsEntry: state.config.uiSettingsEntry === true,
     }),
+    'approvalNotices.list': () => {
+      const pending = [];
+      for (const p of state.proposals) {
+        if (p.status === 'pending') pending.push({ key: 'merge:' + p.id, kind: 'merge', id: p.id, createdAt: p.createdAt ?? null });
+      }
+      for (const p of state.splits) {
+        if (p.status === 'pending') pending.push({ key: 'split:' + p.id, kind: 'split', id: p.id, createdAt: p.createdAt ?? null });
+      }
+      pending.sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
+      return { enabled: state.config.uiApprovalNotify !== false, total: pending.length, pending };
+    },
     'models.list': () => ({
       available: true,
       providers: [
@@ -717,6 +754,45 @@ function createBackendHarness() {
       if (state.memoryItems) state.manualItems = state.manualItems.filter((m) => m.id !== p.id);
       return { id: p.id, forgotten: true, cleaned: { findings: 1 } };
     },
+    'memory.owner.feedback': (p) => {
+      calls.ownerFeedback.push(p);
+      const list = state.memoryItems || state.manualItems;
+      const memory = list.find((m) => m.id === p.id);
+      if (!memory) throw new Error('memory not found: ' + p.id);
+      if (p.rating !== 'useful' && p.rating !== 'unhelpful') throw new Error('rating must be useful or unhelpful');
+      const unchanged = !!memory.ownerFeedback && memory.ownerFeedback.rating === p.rating;
+      if (!unchanged) memory.ownerFeedback = { rating: p.rating, updatedAt: NOW + 7000 };
+      return { id: p.id, rating: p.rating, ownerFeedback: { ...memory.ownerFeedback }, updated: !unchanged, unchanged };
+    },
+    'splitProposals.list': () => state.splits.map((p) => ({ ...p, parts: (p.parts || []).map((x) => ({ ...x })) })),
+    'splitProposals.approve': (p) => {
+      calls.splitApprove.push(p);
+      const proposal = state.splits.find((x) => x.id === p.id);
+      if (!proposal) throw new Error('split proposal not found: ' + p.id);
+      if (proposal.status !== 'pending' || !proposal.applicable) throw new Error('split proposal is not applicable');
+      proposal.status = 'approved';
+      proposal.decidedAt = NOW + 8000;
+      proposal.decidedBy = 'owner';
+      return { sourceId: proposal.sourceId, created: ['split-new-a', 'split-new-b'], origin: 'owner', proposal: { ...proposal } };
+    },
+    'splitProposals.reject': (p) => {
+      calls.splitReject.push(p);
+      const proposal = state.splits.find((x) => x.id === p.id);
+      if (!proposal) throw new Error('split proposal not found: ' + p.id);
+      if (proposal.status !== 'pending') throw new Error('split proposal is not pending');
+      proposal.status = 'rejected';
+      proposal.decidedAt = NOW + 8100;
+      proposal.decidedBy = 'owner';
+      return { ...proposal };
+    },
+    'splitProposals.delete': (p) => {
+      calls.splitDelete.push(p);
+      const proposal = state.splits.find((x) => x.id === p.id);
+      if (!proposal) throw new Error('split proposal not found: ' + p.id);
+      if (proposal.status === 'pending') throw new Error('pending split proposal must be decided before removal');
+      state.splits = state.splits.filter((x) => x.id !== p.id);
+      return { id: p.id, removed: true };
+    },
     'pinned.list': () => state.pins.map((p) => ({ ...p })),
     'pinned.set': (p) => {
       calls.pinSet.push(p);
@@ -788,7 +864,7 @@ function createBackendHarness() {
   const harness = createHarness(async (action, payload) => {
     if (!handlers[action]) throw new Error('unknown action in test stub: ' + action);
     return handlers[action](payload);
-  });
+  }, options);
   return { harness, state, calls, handlers };
 }
 
@@ -802,10 +878,12 @@ await ta('客户端模块清单与 slot 注册：声明 ./client、只依赖 rea
   assert.equal(pkg.dsh.client.platform, 'web');
   assert.ok(pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-plugin-manager'));
   assert.ok(pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-renderer'));
+  assert.ok(pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-locale'));
+  assert.ok(pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-layout'));
 
   const harness = createHarness(async () => { throw new Error('summary view must not call fetch'); });
   assert.equal(harness.loaded.id, 'dsh-tluo-memory');
-  assert.deepEqual([...harness.exports.inject], ['slots']);
+  assert.deepEqual([...harness.exports.inject], ['slots', 'locale', 'layout']);
   assert.equal(harness.styleElements.length, 1);
   assert.equal(harness.styleElements[0].id, 'tluo-mem-settings-style');
   assert.match(harness.styleElements[0].textContent, /\.tluo-mem-config-bar/);
@@ -815,6 +893,7 @@ await ta('客户端模块清单与 slot 注册：声明 ./client、只依赖 rea
     ['inject', 'plugins.row.config'],
     ['inject', 'main'],
     ['inject', 'sidebar.panellist'],
+    ['inject', 'shell.overlay'],
   ]);
   const fallback = harness.registered.find((e) => e.meta.name === 'plugins.row.config');
   assert.ok(fallback, '插件详情页兜底入口必须始终注册');
@@ -828,6 +907,10 @@ await ta('客户端模块清单与 slot 注册：声明 ./client、只依赖 rea
   assert.equal(sidebarEntry.meta.order, 40);
   assert.equal(sidebarEntry.meta.label(), '长期记忆');
   assert.equal(typeof sidebarEntry.renderer, 'function');
+  const overlayEntry = harness.registered.find((e) => e.meta.name === 'shell.overlay');
+  assert.ok(overlayEntry, 'DSH 内审批轻提示必须注册到全局浮层');
+  assert.equal(overlayEntry.meta.id, 'tluo-memory.approval-notices');
+  assert.equal(overlayEntry.meta.order, 40);
   assert.equal(harness.registered.some((e) => e.meta.name === 'settings.section'), false, '设置入口默认关闭');
   await harness.flush();
   assert.equal(requestsOf(harness, 'dashboard').length, 0, 'apply/摘要视图不应拉取业务总览');
@@ -857,6 +940,7 @@ await ta('面板入口开关：兜底常驻、侧栏默认开/设置默认关，
   assert.deepEqual(names(), [
     'main:dsh-tluo-memory',
     'plugins.row.config:dsh-tluo-memory#tluo-memory',
+    'shell.overlay:tluo-memory.approval-notices',
     'sidebar.panellist:dsh-tluo-memory',
   ]);
   const poll = [...harness.timers.values()].find((t) => t.kind === 'interval' && t.ms === 4000);
@@ -870,6 +954,7 @@ await ta('面板入口开关：兜底常驻、侧栏默认开/设置默认关，
   assert.deepEqual(names(), [
     'plugins.row.config:dsh-tluo-memory#tluo-memory',
     'settings.section:dsh-tluo-memory',
+    'shell.overlay:tluo-memory.approval-notices',
   ]);
   const settings = harness.registered.find((e) => e.meta.name === 'settings.section');
   assert.equal(settings.meta.order, 40);
@@ -880,7 +965,7 @@ await ta('面板入口开关：兜底常驻、侧栏默认开/设置默认关，
   flags.settingsEntry = true;
   poll.fn();
   await harness.flush();
-  assert.equal(names().length, 4);
+  assert.equal(names().length, 5);
 
   // 页面隐藏时跳过轮询；恢复可见后继续同步。
   harness.document.visibilityState = 'hidden';
@@ -903,14 +988,14 @@ await ta('面板入口开关：兜底常驻、侧栏默认开/设置默认关，
   flags.settingsEntry = false;
   poll.fn();
   await harness.flush();
-  assert.deepEqual(names(), ['plugins.row.config:dsh-tluo-memory#tluo-memory']);
+  assert.deepEqual(names(), ['plugins.row.config:dsh-tluo-memory#tluo-memory', 'shell.overlay:tluo-memory.approval-notices']);
 
   // 重新开启，确认动态注册可用；随后模拟插件卸载，所有新增入口、样式与轮询定时器都应清理。
   flags.sidebarEntry = true;
   flags.settingsEntry = true;
   poll.fn();
   await harness.flush();
-  assert.equal(names().length, 4);
+  assert.equal(names().length, 5);
   harness.dispose();
   assert.deepEqual(names(), ['plugins.row.config:dsh-tluo-memory#tluo-memory'], '卸载后兜底外的入口都应注销');
   assert.equal(harness.styleElements.length, 0, '卸载时移除注入的样式');
@@ -958,9 +1043,9 @@ await ta('设置面板全链路：总览、记忆总表与人工记忆 CRUD、�
   let tree = harness.getTree();
   assert.match(nodeText(tree), /已同步 · 8 秒自动刷新/);
   const tabs = findAll(tree, (n) => hasClass(n, 'tluo-mem-tab'));
-  assert.deepEqual(tabs.map((t) => nodeText(t).replace(/\d+$/, '')), ['总览', '记忆', '置顶', '合并申请', '反馈观察', '整理运行', '遗忘清理', '运行配置']);
-  assert.match(nodeText(tree), /有 1 条合并申请等待你审批/);
-  assert.match(nodeText(tree), /查看合并申请/);
+  assert.deepEqual(tabs.map((t) => nodeText(t).replace(/\d+$/, '')), ['总览', '记忆', '置顶', '申请审批', '反馈观察', '整理运行', '遗忘清理', '运行配置']);
+  assert.match(nodeText(tree), /有 1 条申请等待你审批（合并 1 条 · 拆分 0 条）/);
+  assert.match(nodeText(tree), /查看申请/);
   assert.match(nodeText(tree), /自动遗忘定时器/);
   assert.match(nodeText(tree), /等待下次/);
   assert.doesNotMatch(nodeText(tree), /自动整理当前未完全开启/);
@@ -1074,11 +1159,13 @@ await ta('设置面板全链路：总览、记忆总表与人工记忆 CRUD、�
   clickButton(harness, '取消', { exact: true });
 
   // ---- Proposals: both original texts visible, owner can adjust, confirm mentions owner protection.
-  openTab(harness, '合并申请');
+  openTab(harness, '申请审批');
   await harness.flush();
   tree = harness.getTree();
   assert.equal(requestsOf(harness, 'proposals.list').length, 1);
-  assert.match(nodeText(tree), /人工记忆与系统记忆的合并，只由你决定/);
+  assert.match(nodeText(tree), /人工记忆的合并与拆分，由你决定/);
+  assert.match(nodeText(tree), /合并 · 2/);
+  assert.match(nodeText(tree), /拆分 · 0/);
   assert.match(nodeText(tree), /待审批 1 条 · 历史 1 条/);
   assert.match(nodeText(tree), /用户人工原话：发布前必须由我本人确认。/);
   assert.match(nodeText(tree), /系统提炼：上线前应确认。/);
@@ -1125,7 +1212,7 @@ await ta('设置面板全链路：总览、记忆总表与人工记忆 CRUD、�
     : p));
   openTab(harness, '总览');
   await harness.flush();
-  openTab(harness, '合并申请');
+  openTab(harness, '申请审批');
   await harness.flush();
   tree = harness.getTree();
   assert.match(nodeText(tree), /参与记忆已不存在/);
@@ -1257,14 +1344,14 @@ await ta('设置面板全链路：总览、记忆总表与人工记忆 CRUD、�
   console.log('  (checked ' + harness.requests.length + ' RPC calls in main workflow; ' + harness.confirmations.length + ' confirmations)');
 });
 
-await ta('设置面板配置编辑：57 个可见控件/61 个配置键全部管理、校验、风险确认、保存等待宿主重启、刷新恢复一致', async () => {
+await ta('设置面板配置编辑：58 个可见控件/62 个配置键全部管理、校验、风险确认、保存等待宿主重启、刷新恢复一致', async () => {
   const { harness, state, calls } = createBackendHarness();
   harness.mountView('page');
   await harness.flush();
   openTab(harness, '运行配置');
   await harness.flush();
   let tree = harness.getTree();
-  assert.match(nodeText(tree), /运行配置（可编辑）· 共 57 项，8 组统一管理/);
+  assert.match(nodeText(tree), /运行配置（可编辑）· 共 58 项，8 组统一管理/);
   assert.match(nodeText(tree), /经济/);
   assert.match(nodeText(tree), /默认/);
   assert.match(nodeText(tree), /增强/);
@@ -1274,10 +1361,10 @@ await ta('设置面板配置编辑：57 个可见控件/61 个配置键全部管
   assert.match(nodeText(tree), /模型路由（DSH 模型目录）/);
   assert.match(nodeText(tree), /DSH llm 目录只提供对话模型；本插件当前不使用向量模型或向量检索/);
 
-  const controls = findAll(tree, (n) => ['input', 'select', 'textarea'].includes(n.type));
+  const controls = findAll(tree, (n) => ['input', 'select', 'textarea'].includes(n.type) && n.props.className !== 'tluo-mem-lang-select');
   const visibleConfigFields = CONFIG_FIELDS.filter((f) => f.control !== 'hidden' && f.hidden !== true);
   assert.equal(controls.length, visibleConfigFields.length, 'every visible config field should have exactly one control');
-  assert.equal(controls.length, 57);
+  assert.equal(controls.length, visibleConfigFields.length);
   const readOnlyControls = controls.filter((c) => c.props.disabled === true);
   assert.equal(readOnlyControls.length, 1, 'only enabled is read-only');
   assert.equal(configControl(tree, 'enabled').props.disabled, true);
@@ -1501,14 +1588,14 @@ await ta('设置面板模型路由：DSH 目录成对写入/清空、手输校�
   tree = down.harness.getTree();
   assert.match(nodeText(tree), /读取 DSH 模型目录失败：模型目录不可用 已切换为手动输入/);
   assert.equal(findAll(tree, (n) => hasClass(n, 'tluo-mem-model-manual')).length, 4);
-  assert.equal(findAll(tree, (n) => ['input', 'select', 'textarea'].includes(n.type)).length, 61);
+  assert.equal(findAll(tree, (n) => ['input', 'select', 'textarea'].includes(n.type) && n.props.className !== 'tluo-mem-lang-select').length, CONFIG_FIELDS.length);
   down.handlers['models.list'] = backend.handlers['models.list'];
   clickButton(down.harness, '刷新模型目录', { exact: true });
   await down.harness.flush();
   tree = down.harness.getTree();
   assert.equal(findAll(tree, (n) => hasClass(n, 'tluo-mem-model-manual')).length, 0);
   assert.equal(findAll(tree, (n) => hasClass(n, 'tluo-mem-model-select')).length, 4);
-  assert.equal(findAll(tree, (n) => ['input', 'select', 'textarea'].includes(n.type)).length, 57);
+  assert.equal(findAll(tree, (n) => ['input', 'select', 'textarea'].includes(n.type) && n.props.className !== 'tluo-mem-lang-select').length, CONFIG_FIELDS.filter((f) => f.control !== 'hidden' && f.hidden !== true).length);
 });
 
 await ta('设置面板风险确认与只读降级：打开自动整理/回退提示额外风险，不支持编辑时全部禁用', async () => {
@@ -1547,8 +1634,8 @@ await ta('设置面板风险确认与只读降级：打开自动整理/回退提
   tree = roBackend.harness.getTree();
   assert.match(nodeText(tree), /运行配置（当前只读）/);
   assert.match(nodeText(tree), /宿主未提供 configEditor 或插件配置入口/);
-  const roControls = findAll(tree, (n) => ['input', 'select', 'textarea'].includes(n.type));
-  assert.equal(roControls.length, 57);
+  const roControls = findAll(tree, (n) => ['input', 'select', 'textarea'].includes(n.type) && n.props.className !== 'tluo-mem-lang-select');
+  assert.equal(roControls.length, CONFIG_FIELDS.filter((f) => f.control !== 'hidden' && f.hidden !== true).length);
   assert.ok(roControls.every((c) => c.props.disabled === true), 'all controls disabled in read-only mode');
   assert.equal(hasButton(roBackend.harness, '保存并重启插件'), false, 'no save button in read-only mode');
   assert.match(nodeText(tree), /常驻块预算/);
@@ -1660,7 +1747,7 @@ await ta('总览：三角色状态常驻顶部、记忆气泡分组、每日用�
   const bubbles = findAll(tree, (n) => hasClass(n, 'tluo-mem-memory-bubbles'));
   assert.equal(bubbles.length, 1, 'the memory summary metrics are wrapped together in a bubble group');
   assert.equal(findAll(bubbles[0], (n) => hasClass(n, 'tluo-mem-stat')).length, 8);
-  for (const label of ['记忆总数', '候选总数', '待审候选', '人工记忆', '置顶提示', '待审批合并', '可自动清理', '待处理举旗/复核']) {
+  for (const label of ['记忆总数', '候选总数', '待审候选', '人工记忆', '置顶提示', '待审批申请', '可自动清理', '待处理举旗/复核']) {
     assert.ok(nodeText(bubbles[0]).includes(label), 'memory bubble missing: ' + label);
   }
 
@@ -1803,7 +1890,7 @@ await ta('记忆总表：全量记忆按来源/领域/项目/时间/置信度/�
 
   // The tab is titled just 记忆; the rows are single-line ellipsized summaries, while the
   // full original content is reserved for the detail dialog (no derived row is editable).
-  assert.deepEqual(findAll(tree(), (n) => hasClass(n, 'tluo-mem-tab')).map((n) => nodeText(n).replace(/\d+$/, '')), ['总览', '记忆', '置顶', '合并申请', '反馈观察', '整理运行', '遗忘清理', '运行配置']);
+  assert.deepEqual(findAll(tree(), (n) => hasClass(n, 'tluo-mem-tab')).map((n) => nodeText(n).replace(/\d+$/, '')), ['总览', '记忆', '置顶', '申请审批', '反馈观察', '整理运行', '遗忘清理', '运行配置']);
   openTab(harness.harness, '记忆');
   await harness.harness.flush();
   assert.equal(requestsOf(harness.harness, 'memory.list').length, 1);
@@ -2056,7 +2143,7 @@ await ta('记忆总表：全量记忆按来源/领域/项目/时间/置信度/�
   assert.equal(requestsOf(jump.harness, 'pinned.list').length, 1);
   await backToOverview();
 
-  for (const [label, expectedTab] of [['候选总数', '整理运行'], ['待审候选', '整理运行'], ['待审批合并', '合并申请']]) {
+  for (const [label, expectedTab] of [['候选总数', '整理运行'], ['待审候选', '整理运行'], ['待审批申请', '申请审批']]) {
     statButton(label).props.onClick();
     await jump.harness.flush();
     assert.ok(activeTab().includes(expectedTab), label + ' should open ' + expectedTab + ', got ' + activeTab());
@@ -2698,7 +2785,7 @@ await ta('记忆详情 owner 操作：认可、标记不可信、调置信度、
   assert.match(action('标记不可信').props.className, /tluo-mem-btn-warn/);
   assert.match(action('保存正文修正').props.className, /tluo-mem-btn-primary/);
   assert.match(action('删除该记忆').props.className, /tluo-mem-btn-danger/);
-  assert.equal(findAll(panel, (n) => hasClass(n, 'tluo-mem-btn')).length, 4, '认可、不可信、保存、删除四个操作');
+  assert.equal(findAll(panel, (n) => hasClass(n, 'tluo-mem-btn')).length, 6, '有用、没用、认可、不可信、保存、删除六个操作');
 
   await setField('input', '详情置信度', '0.12');
   await setField('input', '不可信说明', '来源过期，仅作线索');
@@ -2841,6 +2928,1062 @@ await ta('记忆详情 owner 操作：认可、标记不可信、调置信度、
   assert.equal(rows().length, 1);
   assert.deepEqual(findAll(tree(), (n) => hasClass(n, 'tluo-mem-summary-ellipsis')).map(nodeText), ['并发修订后的摘要']);
   assert.match(toastText(backend.harness), /记忆已永久删除/);
+});
+await ta('A1 owner 有用/没用反馈：详情内两态标记、可改评、不删除且不推进记忆版本', async () => {
+  const backend = createBackendHarness();
+  const owner = {
+    id: 'm-owner-rate', origin: 'owner', domain: 'project', domainKey: 'D:\\proj',
+    content: '人工原文：只做必要修改。', summary: '反馈测试：人工发布规则', keywords: ['发布'],
+    confidence: 0.8, salience: 0.5, recall: 'unlisted', validity: 'valid',
+    createdAt: NOW - 10000, updatedAt: NOW - 1000, version: 5, ownerFeedback: null,
+  };
+  const derived = {
+    id: 'm-derived-rate', origin: 'derived', domain: 'project', domainKey: 'D:\\proj',
+    content: '系统提炼：先写测试。', summary: '反馈测试：系统提炼', keywords: ['测试'], confidence: 0.7,
+    salience: 0.4, recall: 'unlisted', validity: 'valid', createdAt: NOW - 9000, updatedAt: NOW - 9000, version: 2,
+  };
+  backend.state.memoryItems = [owner, derived];
+  backend.state.manualItems = [owner];
+  backend.state.proposals = [];
+  backend.harness.mountView('panel');
+  await backend.harness.flush();
+  openTab(backend.harness, '记忆');
+  await backend.harness.flush();
+  const tree = () => backend.harness.getTree();
+  const dialog = () => findAll(tree(), (n) => n.type === 'div' && n.props.role === 'dialog')[0];
+  const openMemory = (summary) => {
+    const row = findAll(tree(), (n) => hasClass(n, 'tluo-mem-query-row')).find((r) => nodeText(r).includes(summary));
+    assert.ok(row, '找不到记忆行：' + summary);
+    const view = findAll(row, (n) => n.type === 'button' && nodeText(n) === '查看详情');
+    assert.equal(view.length, 1);
+    view[0].props.onClick();
+  };
+  const feedbackButton = (label) => {
+    const found = findAll(dialog(), (n) => n.type === 'button' && n.props['aria-label'] === label);
+    assert.equal(found.length, 1, '反馈按钮应唯一：' + label);
+    return found[0];
+  };
+  const feedbackText = () => nodeText(findAll(dialog(), (n) => hasClass(n, 'tluo-mem-owner-feedback'))[0]);
+
+  openMemory('反馈测试：人工发布规则');
+  await backend.harness.flush();
+  assert.ok(dialog(), '详情已打开');
+  assert.equal(feedbackButton('有用').props['aria-pressed'], 'false');
+  assert.equal(feedbackButton('没用').props['aria-pressed'], 'false');
+  assert.match(feedbackText(), /这条记忆对你有帮助吗/);
+  assert.match(feedbackText(), /不会删除或自动修改记忆/);
+  const before = { content: owner.content, version: owner.version };
+
+  feedbackButton('有用').props.onClick();
+  await backend.harness.flush();
+  assert.deepEqual(backend.calls.ownerFeedback[0], { id: 'm-owner-rate', rating: 'useful' });
+  assert.equal(backend.state.memoryItems[0].ownerFeedback.rating, 'useful');
+  assert.equal(feedbackButton('有用').props['aria-pressed'], 'true');
+  assert.equal(feedbackButton('没用').props['aria-pressed'], 'false');
+  assert.match(feedbackText(), /你标记为：有用。这不是删除，可随时改评。/);
+  assert.match(feedbackText(), /✓ 有用/);
+  assert.match(toastText(backend.harness), /已标记为有用。/);
+  assert.equal(backend.state.memoryItems.length, 2);
+  assert.equal(backend.state.memoryItems[0].content, before.content);
+  assert.equal(backend.state.memoryItems[0].version, before.version, '有用反馈不推进内容版本');
+  assert.ok(dialog(), '标记后详情保持打开，可立即改评');
+
+  feedbackButton('没用').props.onClick();
+  await backend.harness.flush();
+  assert.deepEqual(backend.calls.ownerFeedback[1], { id: 'm-owner-rate', rating: 'unhelpful' });
+  assert.equal(backend.state.memoryItems[0].ownerFeedback.rating, 'unhelpful');
+  assert.equal(feedbackButton('有用').props['aria-pressed'], 'false');
+  assert.equal(feedbackButton('没用').props['aria-pressed'], 'true');
+  assert.match(feedbackText(), /你标记为：没用。这不是删除，可随时改评。/);
+  assert.match(feedbackText(), /✓ 没用/);
+  assert.match(toastText(backend.harness), /已标记为没用。这不等于删除。/);
+  assert.equal(backend.state.memoryItems.length, 2, '没用标记不删除记忆');
+  assert.equal(backend.state.memoryItems[0].content, before.content);
+  assert.equal(backend.state.memoryItems[0].version, before.version, '没用反馈也不推进内容版本');
+  assert.equal(backend.state.memoryItems[1].ownerFeedback, undefined, '反馈只落在我点开的记忆上');
+
+  feedbackButton('没用').props.onClick();
+  await backend.harness.flush();
+  assert.deepEqual(backend.calls.ownerFeedback[2], { id: 'm-owner-rate', rating: 'unhelpful' });
+  assert.equal(backend.state.memoryItems[0].version, before.version, '重复标记同一态保持幂等，不触发版本冲突');
+  assert.ok(dialog(), '重复标记成功');
+});
+
+await ta('拆分申请：原条目与各拆分稿可见、过期申请禁批、批准/驳回/删历史均需确认并刷新', async () => {
+  const source = {
+    id: 'm-owner-split', origin: 'owner', domain: 'project', domainKey: 'D:\\proj',
+    content: '先发版再写总结；周报固定在周五发送。', summary: '发版顺序与周报时间', keywords: ['发版', '周报'],
+    confidence: 0.8, salience: 0.5, recall: 'unlisted', validity: 'valid',
+    createdAt: NOW - 30000, updatedAt: NOW - 2000, version: 4,
+  };
+  const parts = [
+    { content: '先发版再写总结。', summary: '发版顺序', domain: 'project', domainKey: 'D:\\proj' },
+    { content: '周报固定在周五发送。', summary: '周报时间', domain: 'project', domainKey: 'D:\\proj' },
+  ];
+  const pending = {
+    id: 'sp-1', sourceId: source.id, sourceVersion: 4, parts, requestedBy: 's2-split',
+    reason: '一条人工记忆包含两件独立的事', status: 'pending', createdAt: NOW - 1000,
+    applicable: true, source,
+  };
+  const stale = {
+    id: 'sp-2', sourceId: source.id, sourceVersion: 2, parts: [{ content: '旧拆分稿', summary: '旧稿' }],
+    requestedBy: 's2-split', reason: '基于旧版本提出', status: 'pending', createdAt: NOW - 2000,
+    applicable: false, staleReason: '原记忆在申请后发生了变化，请重新申请。', source,
+  };
+  const old = {
+    id: 'sp-0', sourceId: 'm-owner-old', sourceVersion: 1, parts: [{ content: '历史拆出内容', summary: '历史拆出' }],
+    requestedBy: 's2-split', reason: '历史申请', status: 'approved', createdAt: NOW - 50000,
+    decidedAt: NOW - 40000, decidedBy: 'owner', decideNote: '已人工确认拆分', systemDecided: true,
+    applicable: false, source: { id: 'm-owner-old', origin: 'owner', content: '历史原文', summary: '历史原文', version: 1 },
+  };
+  const backend = createBackendHarness();
+  const { harness, state, calls } = backend;
+  state.memoryItems = [source];
+  state.manualItems = [source];
+  state.proposals = [];
+  state.splits = [pending, stale, old];
+  harness.mountView('panel');
+  await harness.flush();
+  const tree = () => harness.getTree();
+  const tab = (label) => findAll(tree(), (n) => n.type === 'button' && hasClass(n, 'tluo-mem-tab') && nodeText(n).startsWith(label));
+  assert.equal(tab('申请审批')[0].children.some((c) => typeof c !== 'string' && hasClass(c, 'tluo-mem-tab-badge') && nodeText(c) === '2'), true, '申请审批页签显示两份待审批');
+
+  openTab(harness, '申请审批');
+  await harness.flush();
+  assert.ok(harness.requests.some((r) => r.action === 'splitProposals.list'), '打开页签读取申请列表');
+  assert.ok(harness.requests.some((r) => r.action === 'proposals.list'), '统一审批页同时读取合并申请列表');
+  assert.match(nodeText(tree()), /人工记忆的合并与拆分，由你决定/);
+  assert.match(nodeText(tree()), /原记忆（版本 4）/);
+  assert.match(nodeText(tree()), /批准后拆成 2 条/);
+  assert.match(nodeText(tree()), /先发版再写总结。/);
+  assert.match(nodeText(tree()), /周报固定在周五发送。/);
+  assert.match(nodeText(tree()), /原记忆在申请后发生了变化，请重新申请。/);
+  assert.match(nodeText(tree()), /已人工确认拆分/);
+  const buttons = (label) => findAll(tree(), (n) => n.type === 'button' && nodeText(n) === label);
+  assert.equal(buttons('批准并拆分').length, 2, '两份待审批各有一个批准按钮');
+  assert.notEqual(buttons('批准并拆分')[0].props.disabled, true, '仍适用的申请可批准');
+  assert.equal(buttons('批准并拆分')[1].props.disabled, true, '过期申请禁止批准');
+  assert.equal(buttons('驳回').length, 2);
+  assert.equal(buttons('删除记录').length, 1, '历史决定可移除记录');
+
+  harness.setConfirm(false);
+  buttons('批准并拆分')[0].props.onClick();
+  await harness.flush();
+  assert.equal(calls.splitApprove.length, 0, '取消确认不会批准或改写记忆');
+  assert.equal(state.splits[0].status, 'pending');
+  assert.equal(source.version, 4);
+
+  harness.setConfirm(true);
+  buttons('批准并拆分')[0].props.onClick();
+  await harness.flush();
+  assert.deepEqual(calls.splitApprove, [{ id: 'sp-1' }]);
+  assert.equal(state.splits.find((p) => p.id === 'sp-1').status, 'approved');
+  assert.equal(source.content, '先发版再写总结；周报固定在周五发送。', '批准拆分不改写原记忆正文');
+  assert.equal(source.version, 4);
+  assert.ok(state.manualItems.some((m) => m.id === source.id), '原人工条目保留为拆分记录');
+  assert.match(toastText(harness), /拆分已批准，已生成 2 条记忆。/);
+  assert.match(harness.confirmations.at(-1), /批准后将原记忆拆成 2 条独立记忆/);
+  assert.match(harness.confirmations.at(-1), /此操作不会删除原文，但会改变召回内容/);
+  assert.equal(tab('申请审批')[0].children.some((c) => typeof c !== 'string' && hasClass(c, 'tluo-mem-tab-badge') && nodeText(c) === '1'), true, '批准后待审批徽标减一');
+  assert.equal(buttons('批准并拆分').length, 1, '只剩过期申请仍待决定');
+
+  harness.setConfirm(false);
+  buttons('驳回')[0].props.onClick();
+  await harness.flush();
+  assert.equal(calls.splitReject.length, 0, '取消确认不会驳回');
+  assert.equal(state.splits.find((p) => p.id === 'sp-2').status, 'pending');
+  harness.setConfirm(true);
+  buttons('驳回')[0].props.onClick();
+  await harness.flush();
+  assert.deepEqual(calls.splitReject, [{ id: 'sp-2' }]);
+  assert.equal(state.splits.find((p) => p.id === 'sp-2').status, 'rejected');
+  assert.match(harness.confirmations.at(-1), /驳回这条拆分申请？原记忆不会改变。/);
+  assert.match(toastText(harness), /拆分申请已驳回。/);
+  assert.equal(buttons('批准并拆分').length, 0);
+  assert.equal(tab('申请审批')[0].children.some((c) => typeof c !== 'string' && hasClass(c, 'tluo-mem-tab-badge')), false, '全部决定后不再显示待审批徽标');
+
+  assert.equal(buttons('删除记录').length, 3, '两条已决定的新记录与原有历史都可单独移除');
+  harness.setConfirm(false);
+  buttons('删除记录')[0].props.onClick();
+  await harness.flush();
+  assert.equal(calls.splitDelete.length, 0, '取消确认不会删历史');
+  assert.equal(state.splits.length, 3);
+  harness.setConfirm(true);
+  buttons('删除记录')[0].props.onClick();
+  await harness.flush();
+  assert.deepEqual(calls.splitDelete, [{ id: 'sp-2' }], '统一历史按最近决定时间排序，先删最近驳回的记录');
+  assert.equal(state.splits.some((p) => p.id === 'sp-2'), false);
+  assert.equal(source.version, 4, '删除申请记录不改动原记忆或人工条目');
+  assert.equal(state.manualItems.some((m) => m.id === source.id), true);
+  assert.match(harness.confirmations.at(-1), /不会恢复或删除原记忆/);
+});
+
+await ta('面板语言：跟随宿主 locale，缺失或不支持时随系统，可手动覆盖且不改宿主全局语言', async () => {
+  let active = 'en-US';
+  const localeListeners = [];
+  const setLocaleCalls = [];
+  const hostLocale = {
+    getLocale: () => active,
+    getSnapshot: () => ({ active, locales: ['zh-CN', 'en-US'], revision: 1 }),
+    subscribe(fn) { localeListeners.push(fn); return () => {}; },
+    setLocale(id) { setLocaleCalls.push(id); active = id; },
+  };
+  const backend = createBackendHarness({ locale: hostLocale, navigator: { language: 'zh-CN', languages: ['zh-CN'] } });
+  const { harness, state } = backend;
+  state.proposals = [];
+  harness.mountView('panel');
+  await harness.flush();
+  const tree = () => harness.getTree();
+  const title = () => nodeText(findAll(tree(), (n) => n.type === 'h3' && hasClass(n, 'tluo-mem-title'))[0]);
+  const tabs = () => findAll(tree(), (n) => n.type === 'button' && hasClass(n, 'tluo-mem-tab')).map(nodeText);
+  const entryLabels = () => harness.registered.filter((e) => e.meta && typeof e.meta.label === 'function').map((e) => e.meta.label());
+  const languageSelect = () => findAll(tree(), (n) => n.type === 'select' && hasClass(n, 'tluo-mem-lang-select'))[0];
+  assert.equal(title(), 'Long-term memory · Manual & tidying', '宿主英文优先于中文系统语言');
+  assert.deepEqual(tabs(), ['Overview', 'Memories', 'Pinned notes', 'Approval requests', 'Feedback & observations', 'Tidying runs', 'Forgetting & cleanup', 'Runtime settings']);
+  assert.deepEqual(entryLabels(), ['Long-term memory']);
+  assert.equal(findAll(tree(), (n) => hasClass(n, 'tluo-mem-lang-label'))[0] && nodeText(findAll(tree(), (n) => hasClass(n, 'tluo-mem-lang-label'))[0]), 'Panel language');
+  active = 'zh-CN';
+  for (const fn of [...localeListeners]) fn({ active, locales: ['zh-CN', 'en-US'], revision: 2 });
+  await harness.flush();
+  assert.equal(title(), '长期记忆 · 人工与整理', '宿主切换中文后整页即时重绘');
+  assert.deepEqual(tabs(), ['总览', '记忆', '置顶', '申请审批', '反馈观察', '整理运行', '遗忘清理', '运行配置']);
+  assert.deepEqual(entryLabels(), ['长期记忆'], '侧栏标签函数返回中文');
+
+  active = 'en-US';
+  for (const fn of [...localeListeners]) fn({ active, locales: ['zh-CN', 'en-US'], revision: 3 });
+  await harness.flush();
+  setValue(languageSelect(), 'zh');
+  await harness.flush();
+  assert.equal(harness.storage.getItem('tluo-memory.ui-language'), 'zh');
+  assert.equal(title(), '长期记忆 · 人工与整理', '手动选择中文覆盖宿主英文');
+  assert.deepEqual(entryLabels(), ['长期记忆']);
+  assert.deepEqual(setLocaleCalls, [], '面板只改自己的偏好，不调用宿主 setLocale');
+
+  active = 'en-GB';
+  for (const fn of [...localeListeners]) fn({ active, locales: ['zh-CN', 'en-US'], revision: 4 });
+  await harness.flush();
+  assert.equal(title(), '长期记忆 · 人工与整理', '手动选项优先于后来变化的宿主语言');
+  setValue(languageSelect(), 'auto');
+  await harness.flush();
+  assert.equal(harness.storage.getItem('tluo-memory.ui-language'), 'auto');
+  assert.equal(title(), 'Long-term memory · Manual & tidying', '恢复自动后重新跟随当前宿主');
+  assert.deepEqual(entryLabels(), ['Long-term memory']);
+  assert.deepEqual(setLocaleCalls, []);
+
+  // 兜底摘要也可独立挂载，必须同样响应宿主语言切换。
+  harness.mountView('summary');
+  await harness.flush();
+  assert.match(nodeText(tree()), /Long-term memory · Manual & tidying/);
+  active = 'zh-CN';
+  for (const fn of [...localeListeners]) fn({ active, locales: ['zh-CN', 'en-US'], revision: 5 });
+  await harness.flush();
+  assert.match(nodeText(tree()), /长期记忆 · 人工与整理/);
+  assert.match(nodeText(tree()), /管理人工记忆与置顶/);
+  harness.dispose();
+
+  const systemBackend = createBackendHarness({
+    locale: { getLocale: () => 'fr-FR' },
+    navigator: { language: 'en-US', languages: ['en-US'] },
+  });
+  systemBackend.harness.mountView('panel');
+  await systemBackend.harness.flush();
+  assert.equal(nodeText(findAll(systemBackend.harness.getTree(), (n) => n.type === 'h3' && hasClass(n, 'tluo-mem-title'))[0]), 'Long-term memory · Manual & tidying', '宿主语言暂不支持时退到英文系统语言');
+  systemBackend.harness.dispose();
+});
+
+await ta('英文动态路径：花费护栏、加载错误、确认句、合并/拆分审批、owner 反馈与手动整理不残留中文', async () => {
+  const backend = createBackendHarness({ storage: { 'tluo-memory.ui-language': 'en' } });
+  const { harness, state, calls, handlers } = backend;
+  const baseDashboard = handlers.dashboard;
+  let failDashboard = false;
+  handlers.dashboard = () => {
+    if (failDashboard) throw new Error('dashboard offline');
+    const data = baseDashboard();
+    data.s2.state.usageGuard = {
+      paused: true, code: 'usage-deviation', scope: 'day',
+      reason: '中文原因不应出现在英文界面', actualUnits: 490000, plannedUnits: 100000,
+      ratio: 4.9, actualTokens: 300000, at: NOW - 60000,
+    };
+    return data;
+  };
+  harness.mountView('panel');
+  await harness.flush();
+  const tree = () => harness.getTree();
+
+  // 花费暂停横幅：数字与说明按结构化字段生成英文，不把中文 reason 直接漏给英文用户。
+  const guardBanner = () => findAll(tree(), (n) => hasClass(n, 'tluo-mem-banner') && n.props.role === 'alert')[0];
+  assert.ok(guardBanner(), '暂停花费时需要醒目的顶部提示');
+  assert.match(nodeText(guardBanner()), /Memory calls paused: usage well above forecast/);
+  assert.match(nodeText(guardBanner()), /today’s equivalent memory-model usage is well above the forecast:/);
+  assert.match(nodeText(guardBanner()), /\(4\.9×\)/);
+  assert.match(nodeText(guardBanner()), /not your provider’s actual bill/);
+  assert.equal(/[\u3400-\u9fff]/.test(nodeText(guardBanner())), false, '英文暂停横幅应完全英文，不泄漏中文 reason');
+
+  // 恢复失败、刷新失败都是动态错误前缀，不能被静态子文本翻译机制偶然覆盖。
+  handlers['usage.ack'] = () => { throw new Error('ack offline'); };
+  clickButton(harness, 'Usage checked — resume calls', { exact: true });
+  await harness.flush();
+  assert.match(toastText(harness), /Could not resume memory calls: ack offline/);
+  failDashboard = true;
+  clickButton(harness, 'Refresh', { exact: true });
+  await harness.flush();
+  assert.match(nodeText(tree()), /Could not refresh the overview: dashboard offline/);
+  failDashboard = false;
+  clickButton(harness, 'Refresh', { exact: true });
+  await harness.flush();
+  assert.equal(/Could not refresh the overview:/.test(nodeText(tree())), false, '刷新成功应清除旧错误');
+
+  // 合并申请：驳回与删记录都有本地化的确认和结果，取消确认不得发请求。
+  openTab(harness, 'Approval requests');
+  await harness.flush();
+  harness.setConfirm(false);
+  clickButton(harness, 'Reject request', { exact: true });
+  await harness.flush();
+  assert.equal(calls.proposalReject.length, 0, '取消驳回不发请求');
+  assert.match(harness.confirmations.at(-1), /Reject this merge request\? The original memories stay as they are\./);
+  harness.setConfirm(true);
+  clickButton(harness, 'Reject request', { exact: true });
+  await harness.flush();
+  assert.equal(calls.proposalReject.length, 1);
+  assert.match(toastText(harness), /Merge request rejected\./);
+  harness.setConfirm(false);
+  clickButton(harness, 'Delete record', { exact: true });
+  await harness.flush();
+  assert.equal(calls.proposalDelete.length, 0, '取消删除记录不发请求');
+  assert.match(harness.confirmations.at(-1), /Remove this merge-request record\?/);
+  assert.match(harness.confirmations.at(-1), /This only removes the request from the history\./);
+  harness.setConfirm(true);
+  clickButton(harness, 'Delete record', { exact: true });
+  await harness.flush();
+  assert.equal(calls.proposalDelete.length, 1);
+  assert.match(toastText(harness), /Merge-request record removed\./);
+
+  // 拆分申请：按钮、批准/驳回确认与结果都必须本地化；这是默认 fixture 容易漏掉的非空页签。
+  const source = { ...state.manualItems[0] };
+  const parts = [
+    { content: 'First independent rule.', summary: 'First rule', domain: 'project', domainKey: 'D:\\proj' },
+    { content: 'Second independent rule.', summary: 'Second rule', domain: 'project', domainKey: 'D:\\proj' },
+  ];
+  const split = (id) => ({
+    id, sourceId: source.id, sourceVersion: source.version, source, parts,
+    reason: 'Two independent rules', requestedBy: 's2-split', status: 'pending', createdAt: NOW - 1000, applicable: true,
+  });
+  state.splits = [split('sp-en-1'), split('sp-en-2')];
+  openTab(harness, 'Memories');
+  await harness.flush();
+  openTab(harness, 'Approval requests');
+  await harness.flush();
+  assert.match(nodeText(tree()), /Pending: 2 · History: 1/);
+  assert.match(nodeText(tree()), /Merge · 1/);
+  assert.match(nodeText(tree()), /Split · 2/);
+  assert.equal(findAll(tree(), (n) => hasClass(n, 'tluo-mem-chip-info') && nodeText(n) === 'Merge').length, 1);
+  assert.equal(findAll(tree(), (n) => hasClass(n, 'tluo-mem-chip-info') && nodeText(n) === 'Split').length, 2);
+  const exactButtons = (label) => findAll(tree(), (n) => n.type === 'button' && nodeText(n) === label);
+  assert.equal(exactButtons('Approve and split').length, 2, '待审批拆分按钮不能用英文界面漏成中文');
+  assert.equal(exactButtons('Reject').length, 2);
+  harness.setConfirm(false);
+  exactButtons('Approve and split')[0].props.onClick();
+  await harness.flush();
+  assert.equal(calls.splitApprove.length, 0, '取消批准不发请求');
+  assert.match(harness.confirmations.at(-1), /Approving replaces the recalled entry with 2 separate memories and keeps the original only as a split record\./);
+  assert.match(harness.confirmations.at(-1), /No text is deleted, but recall will change\. Approve\?/);
+  harness.setConfirm(true);
+  exactButtons('Approve and split')[0].props.onClick();
+  await harness.flush();
+  assert.equal(calls.splitApprove.length, 1);
+  assert.equal(state.splits.find((p) => p.id === 'sp-en-1').status, 'approved');
+  assert.match(toastText(harness), /Split approved: 2 memories created\./);
+  harness.setConfirm(false);
+  exactButtons('Reject')[0].props.onClick();
+  await harness.flush();
+  assert.equal(calls.splitReject.length, 0, '取消驳回拆分不发请求');
+  assert.match(harness.confirmations.at(-1), /Reject this split request\? The original memory will stay unchanged\./);
+  harness.setConfirm(true);
+  exactButtons('Reject')[0].props.onClick();
+  await harness.flush();
+  assert.equal(calls.splitReject.length, 1);
+  assert.equal(state.splits.find((p) => p.id === 'sp-en-2').status, 'rejected');
+  assert.match(toastText(harness), /Split request rejected\./);
+
+  // A1 owner 有用/没用：英文按钮、可访问名称、反馈结果与改评动态文案。
+  openTab(harness, 'Memories');
+  await harness.flush();
+  const row = findAll(tree(), (n) => hasClass(n, 'tluo-mem-query-row')).find((r) => nodeText(r).includes('发布前人工确认'));
+  assert.ok(row, '应能看到人工记忆行');
+  const view = findAll(row, (n) => n.type === 'button' && nodeText(n) === 'View details');
+  assert.equal(view.length, 1, '英文详情按钮应翻译');
+  view[0].props.onClick();
+  await harness.flush();
+  const dialog = () => findAll(tree(), (n) => n.type === 'div' && n.props.role === 'dialog')[0];
+  assert.ok(dialog(), '英文详情弹窗已打开');
+  const feedbackButton = (label) => {
+    const ownerFeedback = findAll(dialog(), (n) => hasClass(n, 'tluo-mem-owner-feedback'))[0];
+    assert.ok(ownerFeedback, '详情应有 owner 两态反馈区');
+    return findAll(ownerFeedback, (n) => n.type === 'button' && nodeText(n) === label);
+  };
+  assert.equal(feedbackButton('Useful').length, 1);
+  assert.equal(feedbackButton('Not useful').length, 1);
+  assert.equal(feedbackButton('Useful')[0].props['aria-label'], 'Useful');
+  assert.equal(feedbackButton('Not useful')[0].props['aria-label'], 'Not useful');
+  feedbackButton('Useful')[0].props.onClick();
+  await harness.flush();
+  assert.deepEqual(calls.ownerFeedback[0], { id: 'm-owner-1', rating: 'useful' });
+  assert.match(toastText(harness), /Marked as useful\./);
+  assert.equal(feedbackButton('✓ Useful').length, 1);
+  feedbackButton('Not useful')[0].props.onClick();
+  await harness.flush();
+  assert.deepEqual(calls.ownerFeedback[1], { id: 'm-owner-1', rating: 'unhelpful' });
+  assert.match(toastText(harness), /Marked as not useful\. This is not a deletion\./);
+  assert.equal(feedbackButton('✓ Not useful').length, 1);
+
+  // 整理运行：花费暂停时的提示、手动继续确认、提交结果和失败原样呈现。
+  openTab(harness, 'Tidying runs');
+  await harness.flush();
+  assert.match(nodeText(tree()), /Usage safety pause is active; you can still continue manually from this page/);
+  assert.ok(hasButton(harness, 'Review usage and continue tidying…', { exact: true }));
+  harness.setConfirm(false);
+  clickButton(harness, 'Review usage and continue tidying…', { exact: true });
+  await harness.flush();
+  assert.equal(calls.runStart.length, 0, '取消手动继续不发请求');
+  assert.match(harness.confirmations.at(-1), /Memory calls are paused because equivalent usage is well above the forecast\./);
+  assert.match(harness.confirmations.at(-1), /Scope: Workspace · D:\\proj/);
+  assert.match(harness.confirmations.at(-1), /Submit\?/);
+  harness.setConfirm(true);
+  clickButton(harness, 'Review usage and continue tidying…', { exact: true });
+  await harness.flush();
+  assert.equal(calls.runStart.length, 1);
+  assert.deepEqual(calls.runStart[0], { scope: 'workspace', sessionId: '', cwd: 'D:\\proj' });
+  assert.match(toastText(harness), /Tidying request submitted: queued/);
+  handlers['run.start'] = () => { throw new Error('maintenance offline'); };
+  clickButton(harness, 'Review usage and continue tidying…', { exact: true });
+  await harness.flush();
+  assert.match(toastText(harness), /maintenance offline/);
+  assert.match(nodeText(tree()), /maintenance offline/);
+  harness.dispose();
+});
+
+await ta('数据边界：正文、标题、标识、备注与动态错误恰好是界面词条时仍原样显示', async () => {
+  const collision = {
+    id: '置顶', origin: 'owner', domain: 'owner', domainKey: '总览',
+    content: '取消', summary: '记忆', keywords: ['编辑', '删除'],
+    confidence: 0.7, salience: 0.5, recall: 'unlisted', validity: 'valid',
+    createdAt: NOW - 10000, updatedAt: NOW - 1000, version: 1,
+    questioned: true, questionedAt: NOW - 9000, questionedBy: '刷新', questionedNote: '记忆',
+    salienceNote: '取消', archivedReason: '删除',
+  };
+  const pin = { id: '取消', scope: 'global', scopeKey: '', content: '复制', createdAt: NOW, updatedAt: NOW };
+  const backend = createBackendHarness({ storage: { 'tluo-memory.ui-language': 'en' } });
+  const { harness, state, handlers } = backend;
+  state.memoryItems = [collision];
+  state.manualItems = [collision];
+  state.pins = [pin];
+  harness.mountView('panel');
+  await harness.flush();
+  const tree = () => harness.getTree();
+  openTab(harness, 'Memories');
+  await harness.flush();
+  const projectOption = findAll(tree(), (n) => n.type === 'option' && n.props.value === '总览')[0];
+  assert.ok(projectOption, '项目范围键筛选项存在');
+  assert.equal(nodeText(projectOption), '总览', '项目范围键确实是“总览”时不能被译成 Overview');
+  const row = findAll(tree(), (n) => hasClass(n, 'tluo-mem-query-row'))[0];
+  assert.ok(row, '人工记忆行已加载');
+  assert.match(nodeText(row), /记忆/, '列表摘要保留原文，不替换成 Memories');
+  const view = findAll(row, (n) => n.type === 'button' && nodeText(n) === 'View details');
+  assert.equal(view.length, 1, '按钮本身是界面文案，仍应翻译');
+  view[0].props.onClick();
+  await harness.flush();
+  const dialog = () => findAll(tree(), (n) => n.type === 'div' && n.props.role === 'dialog')[0];
+  const title = findAll(dialog(), (n) => hasClass(n, 'tluo-mem-modal-title'))[0];
+  const body = findAll(dialog(), (n) => hasClass(n, 'tluo-mem-detail-content'))[0];
+  assert.equal(nodeText(title), '记忆', '摘要等于界面词条时不能被翻译成 Memories');
+  assert.equal(nodeText(body), '取消', '正文等于界面词条时不能被翻译成 Cancel');
+  assert.match(nodeText(dialog()), /置顶/, '记忆 ID 原样显示');
+  const values = findAll(dialog(), (n) => n.type === 'dd').map(nodeText);
+  assert.ok(values.includes('总览'), '范围键原样显示');
+  assert.ok(values.some((s) => s.includes('编辑、删除')), '关键词原样显示');
+  assert.ok(values.some((s) => s.includes('Flagged by: 刷新')), '举旗人与固定标签一样不参与词条翻译');
+  assert.ok(values.some((v) => /^Yes · Flagged by: 刷新 · .*\nNote: 记忆$/s.test(v)), '举旗说明原样显示');
+  assert.ok(values.includes('取消'), '显著性说明原样显示');
+  assert.ok(values.includes('删除'), '归档原因原样显示');
+
+  handlers['memory.owner.feedback'] = async () => { throw new Error('取消'); };
+  const useful = findAll(dialog(), (n) => n.type === 'button' && nodeText(n) === 'Useful')[0];
+  assert.ok(useful, 'owner 反馈按钮仍为英文界面文案');
+  useful.props.onClick();
+  await harness.flush();
+  const ownerError = findAll(dialog(), (n) => hasClass(n, 'tluo-mem-owner-error'))[0];
+  assert.ok(ownerError, '反馈失败应显示在详情 owner 区');
+  assert.match(nodeText(ownerError), /^取消$/, '动态错误即使等于词条也不能译成 Cancel');
+  const close = findAll(dialog(), (n) => hasClass(n, 'tluo-mem-modal-close'))[0];
+  close.props.onClick();
+  await harness.flush();
+
+  openTab(harness, 'Pinned notes');
+  await harness.flush();
+  const pinnedContent = findAll(tree(), (n) => hasClass(n, 'tluo-mem-item-content'))[0];
+  assert.equal(nodeText(pinnedContent), '复制', '置顶正文原样显示');
+  assert.match(nodeText(findAll(tree(), (n) => hasClass(n, 'tluo-mem-meta-line'))[0]), /^取消 · updated /, '置顶 ID 原样显示，相邻界面标签仍翻译');
+  handlers['pinned.remove'] = async () => { throw new Error('取消'); };
+  const remove = findAll(tree(), (n) => n.type === 'button' && nodeText(n) === 'Remove');
+  assert.equal(remove.length, 1);
+  remove[0].props.onClick();
+  await harness.flush();
+  assert.match(toastText(harness), /^取消/, '动态错误提示不能被译成 Cancel');
+  assert.doesNotMatch(toastText(harness), /Cancel/);
+  harness.dispose();
+
+  const failed = createBackendHarness({ storage: { 'tluo-memory.ui-language': 'en' } });
+  failed.handlers['memory.list'] = async () => { throw new Error('取消'); };
+  failed.harness.mountView('panel');
+  await failed.harness.flush();
+  openTab(failed.harness, 'Memories');
+  await failed.harness.flush();
+  const box = findAll(failed.harness.getTree(), (n) => hasClass(n, 'tluo-mem-errorbox'))[0];
+  assert.ok(box, '加载失败应显示错误框');
+  assert.match(nodeText(box), /^取消Retry$/, '错误框保留诊断原文，只翻译旁边的 Retry 按钮');
+  failed.harness.dispose();
+});
+
+await ta('拆分原因的稳定码按当前语言显示；未知诊断与 owner 自写备注不猜语言', async () => {
+  const source = {
+    id: 'm-split-code', origin: 'owner', domain: 'project', domainKey: 'D:\\proj',
+    content: '原始人工条目正文。', summary: '人工条目', keywords: [],
+    confidence: 0.8, salience: 0.5, recall: 'unlisted', validity: 'valid',
+    createdAt: NOW - 10000, updatedAt: NOW - 1000, version: 3,
+  };
+  const base = {
+    sourceId: source.id, sourceVersion: 3, parts: [{ content: '拆分正文', summary: '拆分摘要', domain: 'project', domainKey: 'D:\\proj' }],
+    requestedBy: 's2-split', reason: '拆成两件', createdAt: NOW - 5000, source,
+  };
+  const stale = {
+    ...base, id: 'sp-code-stale', sourceVersion: 2, status: 'pending', applicable: false, stale: true,
+    staleCode: 'source-content-changed', staleReason: '后端过期诊断：不应出现在英文面板',
+  };
+  const conflict = {
+    ...base, id: 'sp-code-conflict', status: 'rejected', applicable: false, stale: false,
+    decidedAt: NOW - 3000, decidedBy: 'system', systemDecided: true, decideCode: 'source-conflict',
+    decideNote: '源记忆已被另一条拆分申请处理', resultPartIds: null,
+  };
+  const failed = {
+    ...base, id: 'sp-code-failed', status: 'rejected', applicable: false, stale: false,
+    decidedAt: NOW - 2000, decidedBy: 'system', systemDecided: true, decideCode: 'recovery-failed',
+    decideNote: 'split could not be completed: source memory changed', resultPartIds: null,
+  };
+  const ownerNote = {
+    ...base, id: 'sp-code-owner', status: 'rejected', applicable: false, stale: false,
+    decidedAt: NOW - 1000, decidedBy: 'owner', systemDecided: false, decideCode: null,
+    decideNote: '取消', resultPartIds: null,
+  };
+  const options = { storage: { 'tluo-memory.ui-language': 'en' } };
+  const english = createBackendHarness(options);
+  english.state.memoryItems = [source];
+  english.state.manualItems = [source];
+  english.state.splits = [stale, conflict, failed, ownerNote];
+  english.harness.mountView('panel');
+  await english.harness.flush();
+  openTab(english.harness, 'Approval requests');
+  await english.harness.flush();
+  let text = nodeText(english.harness.getTree());
+  assert.match(text, /The source text changed after the request; the proposed split is out of date\./);
+  assert.doesNotMatch(text, /后端过期诊断/, '有稳定码时不展示服务端自由诊断');
+  assert.match(text, /The source memory was already handled by another split request\./);
+  assert.match(text, /The split could not be completed\. The system rejected this request; the source memory was not changed\./);
+  assert.match(text, /Decision note: 取消/, 'owner 自己写的备注原样显示，包括恰好等于词条的文字');
+  assert.doesNotMatch(text, /Decision note: Cancel/);
+  assert.doesNotMatch(text, /split could not be completed:/, '旧系统诊断不覆盖稳定码的本地化结果');
+  english.harness.dispose();
+
+  const chinese = createBackendHarness();
+  chinese.state.memoryItems = [source];
+  chinese.state.manualItems = [source];
+  chinese.state.splits = [stale, conflict, failed, ownerNote];
+  chinese.harness.mountView('panel');
+  await chinese.harness.flush();
+  openTab(chinese.harness, '申请审批');
+  await chinese.harness.flush();
+  text = nodeText(chinese.harness.getTree());
+  assert.match(text, /源记忆的正文在申请后发生变化，拆分草稿已过期。/);
+  assert.doesNotMatch(text, /后端过期诊断/);
+  assert.match(text, /源记忆已被另一条拆分申请处理。/);
+  assert.match(text, /拆分未能完成，系统已驳回这条申请；原记忆未被改动。/);
+  assert.match(text, /决定备注：取消/);
+  assert.doesNotMatch(text, /split could not be completed:/);
+  chinese.harness.dispose();
+});
+
+await ta('渲染边界补充：工作区、反馈 ID、遗忘 ID 与模型/设置值不被当作界面词条', async () => {
+  const backend = createBackendHarness({ storage: { 'tluo-memory.ui-language': 'en' } });
+  const { harness, handlers } = backend;
+  const dashboard = handlers.dashboard;
+  handlers.dashboard = () => {
+    const data = dashboard();
+    data.workspaces = [{ path: '取消', name: '记忆' }];
+    data.feedback = {
+      ...data.feedback,
+      scoredJudged: [{ memoryId: '取消', score: 0.8, note: '放在下一条', createdAt: NOW - 1000 }],
+      recentJudged: [{ memoryId: '记忆', score: null, note: '取消', createdAt: NOW - 2000 }],
+    };
+    data.forget = { ...data.forget, preview: { count: 2, ids: ['取消', '记忆'], retentionDays: 30 } };
+    return data;
+  };
+  harness.mountView('panel');
+  await harness.flush();
+  const tree = () => harness.getTree();
+
+  // 置顶表单里的工作区快速选择来自宿主，标题和按钮名都必须原样显示。
+  openTab(harness, 'Pinned notes');
+  await harness.flush();
+  clickButton(harness, '+ New pinned note', { exact: true });
+  await harness.flush();
+  const scopeSelect = findAll(tree(), (n) => n.type === 'select'
+    && findAll(n, (c) => c.type === 'option' && nodeText(c) === 'Workspace').length === 1)[0];
+  assert.ok(scopeSelect, '置顶作用范围选择器可找到');
+  setValue(scopeSelect, 'workspace');
+  await harness.flush();
+  const quick = findAll(tree(), (n) => hasClass(n, 'tluo-mem-quick'));
+  assert.equal(quick.length, 1);
+  assert.equal(nodeText(quick[0]), '记忆', '工作区名称不被译成 Memories');
+  assert.equal(quick[0].props.title, '取消', '工作区路径标题不被译成 Cancel');
+
+  openTab(harness, 'Feedback & observations');
+  await harness.flush();
+  const feedbackIds = findAll(tree(), (n) => hasClass(n, 'tluo-mem-list-item'))
+    .flatMap((item) => findAll(item, (n) => hasClass(n, 'tluo-mem-mono')).map(nodeText));
+  assert.deepEqual(feedbackIds.sort(), ['取消', '记忆'].sort(), '反馈记忆 ID 原样显示');
+
+  openTab(harness, 'Forgetting & cleanup');
+  await harness.flush();
+  const eligible = findAll(tree(), (n) => n.type === 'section' && nodeText(n).includes('Memory IDs currently eligible'))[0];
+  assert.ok(eligible, '显示当前可清理记忆卡片');
+  const ids = findAll(eligible, (n) => hasClass(n, 'tluo-mem-chip')).map(nodeText);
+  assert.deepEqual(ids.sort(), ['取消', '记忆'].sort(), '遗忘预览 ID 不被 Chip 二次翻译');
+  harness.dispose();
+
+  // 可编辑配置：键、草稿值、模型目录名称/描述等数据保持原样；字段元数据与校验提示仍本地化。
+  const settings = createBackendHarness({ storage: { 'tluo-memory.ui-language': 'en' } });
+  settings.state.config.s2IdleProvider = '取消';
+  settings.state.config.s2IdleModel = '记忆';
+  settings.state.config.s2TimerProvider = '取消';
+  settings.state.config.s2TimerModel = '';
+  settings.handlers['models.list'] = () => ({
+    available: true,
+    providers: [{
+      id: '取消', name: '取消', error: null,
+      models: [{ id: '删除', name: '删除', description: '刷新', inputModalities: ['text'] }],
+    }],
+    embedding: { available: false, reason: '取消' },
+  });
+  settings.harness.mountView('panel');
+  await settings.harness.flush();
+  openTab(settings.harness, 'Runtime settings');
+  await settings.harness.flush();
+  const settingsTree = settings.harness.getTree();
+  const fieldNode = (key) => findAll(settingsTree, (n) => n.type === 'div' && hasClass(n, 'tluo-mem-config-field')
+    && findAll(n, (c) => c.type === 'code' && nodeText(c) === key).length === 1)[0];
+  const idleField = fieldNode('s2IdleProvider');
+  assert.ok(idleField, '会话整理模型字段存在');
+  assert.match(nodeText(findAll(idleField, (n) => hasClass(n, 'tluo-mem-meta-line'))[0]), /^取消 \/ 记忆$/, '草稿路由值未被译成界面词条');
+  const idleSelect = findAll(idleField, (n) => n.type === 'select')[0];
+  const providerGroup = findAll(idleSelect, (n) => n.type === 'optgroup')[0];
+  assert.ok(providerGroup, '模型目录 optgroup 已渲染');
+  assert.equal(providerGroup.props.label, '取消', 'Provider 名称不被译成 Cancel');
+  const modelOption = findAll(providerGroup, (n) => n.type === 'option' && nodeText(n) === '删除')[0];
+  assert.ok(modelOption, 'Model 名称不被译成 Delete');
+  assert.equal(modelOption.props.title, '刷新', 'Model 描述不被译成 Refresh');
+  const modelNote = findAll(settingsTree, (n) => hasClass(n, 'tluo-mem-model-note'))[0];
+  assert.ok(modelNote, '模型目录说明存在');
+  assert.match(nodeText(modelNote), /取消/, '宿主的向量目录诊断原样显示');
+  assert.doesNotMatch(nodeText(modelNote), /Cancel/, '宿主诊断不能被译成界面词条');
+  const timerField = fieldNode('s2TimerProvider');
+  assert.ok(timerField, '全库整理模型字段存在');
+  assert.match(nodeText(timerField), /Invalid input: Provider and Model must both be selected or both left blank/);
+  assert.doesNotMatch(nodeText(timerField), /必须同时选择/);
+  settings.harness.dispose();
+
+  // 只读配置快照：配置键、值和宿主诊断也属于数据边界。
+  const snapshot = createBackendHarness({ storage: { 'tluo-memory.ui-language': 'en' } });
+  const snapshotDashboard = snapshot.handlers.dashboard;
+  snapshot.handlers.dashboard = () => ({
+    ...snapshotDashboard(),
+    config: { '取消': '记忆' },
+    configFields: [],
+    configGroups: [],
+    configEditable: false,
+    configEditReason: '删除',
+  });
+  snapshot.harness.mountView('panel');
+  await snapshot.harness.flush();
+  openTab(snapshot.harness, 'Runtime settings');
+  await snapshot.harness.flush();
+  const snapshotTree = snapshot.harness.getTree();
+  const rows = findAll(snapshotTree, (n) => hasClass(n, 'tluo-mem-config-row'));
+  assert.equal(rows.length, 1);
+  assert.match(nodeText(rows[0]), /^取消记忆$/, '配置键与 String 值均原样显示');
+  const readOnlyNote = findAll(snapshotTree, (n) => n.type === 'div' && hasClass(n, 'tluo-mem-banner-warn'))[0];
+  assert.match(nodeText(readOnlyNote), /删除/, '只读原因是宿主诊断，不参与词条翻译');
+  assert.doesNotMatch(nodeText(readOnlyNote), /Delete/);
+  snapshot.harness.dispose();
+
+  // 置顶表的作用范围键来自用户数据，与功能页里的编辑表单一样必须原样显示。
+  const pinScope = createBackendHarness({ storage: { 'tluo-memory.ui-language': 'en' } });
+  pinScope.state.pins = [
+    { id: 'pin-word', scope: 'session', scopeKey: '记忆', content: '取消', createdAt: NOW, updatedAt: NOW },
+    { id: 'pin-global', scope: 'global', scopeKey: '总览', content: '取消', createdAt: NOW, updatedAt: NOW },
+  ];
+  pinScope.harness.mountView('panel');
+  await pinScope.harness.flush();
+  openTab(pinScope.harness, 'Memories');
+  await pinScope.harness.flush();
+  clickButton(pinScope.harness, 'Pinned notes only');
+  await pinScope.harness.flush();
+  const pinRows = findAll(pinScope.harness.getTree(), (n) => hasClass(n, 'tluo-mem-query-row-pinned'));
+  assert.equal(pinRows.length, 2, '可切换到置顶只读表');
+  const pinRange = findAll(pinRows[0], (n) => hasClass(n, 'tluo-mem-cell-ellipsis') && nodeText(n) === '记忆');
+  assert.equal(pinRange.length, 1, '置顶表的用户范围键不被译成 Memories');
+  assert.equal(pinRange[0].props.title, '记忆', '置顶表范围键的悬停标题同样原样显示');
+  const globalRange = findAll(pinRows[1], (n) => hasClass(n, 'tluo-mem-cell-ellipsis') && nodeText(n) === 'All sessions');
+  assert.equal(globalRange.length, 1, '全局置顶的固定范围名称仍随界面语言显示');
+  assert.equal(globalRange[0].props.title, 'All sessions', '全局范围标题同样随界面语言显示');
+  pinScope.harness.dispose();
+});
+await ta('统一申请审批：合并与拆分同页、类型标签、合计徽标、筛选与中英双语', async () => {
+  const backend = createBackendHarness();
+  const { harness, state } = backend;
+  const source = state.manualItems[0];
+  state.splits = [{
+    id: 'sp-combined', sourceId: source.id, sourceVersion: source.version, source,
+    parts: [
+      { content: '拆分正文一。', summary: '拆分摘要一', domain: 'project', domainKey: 'D:\\proj' },
+      { content: '拆分正文二。', summary: '拆分摘要二', domain: 'project', domainKey: 'D:\\proj' },
+    ],
+    reason: '一条人工记忆包含两件事', requestedBy: 's2-split', status: 'pending',
+    createdAt: NOW - 300, applicable: true,
+  }];
+  harness.mountView('panel');
+  await harness.flush();
+  const tree = () => harness.getTree();
+  const tab = (label) => findAll(tree(), (n) => n.type === 'button' && hasClass(n, 'tluo-mem-tab') && nodeText(n).startsWith(label));
+  assert.equal(tab('申请审批').length, 1, '合并与拆分共用唯一的申请审批页签');
+  assert.equal(tab('合并申请').length, 0);
+  assert.equal(tab('拆分申请').length, 0);
+  assert.equal(tab('申请审批')[0].children.some((c) => typeof c !== 'string' && hasClass(c, 'tluo-mem-tab-badge') && nodeText(c) === '2'), true, '徽标合计两类待审批');
+  assert.match(nodeText(tree()), /有 2 条申请等待你审批（合并 1 条 · 拆分 1 条）/);
+  assert.match(nodeText(tree()), /待审批申请/);
+  clickButton(harness, '查看申请', { exact: true });
+  await harness.flush();
+  assert.match(nodeText(tree()), /人工记忆的合并与拆分，由你决定/);
+  assert.match(nodeText(tree()), /待审批 2 条 · 历史 1 条/);
+  const cards = () => findAll(tree(), (n) => hasClass(n, 'tluo-mem-approval-card'));
+  assert.deepEqual(cards().map((n) => hasClass(n, 'tluo-mem-approval-card-split') ? 'split' : 'merge'), ['split', 'merge', 'merge'], '待审批按时间合并排序，历史在其后');
+  assert.equal(findAll(cards()[0], (n) => hasClass(n, 'tluo-mem-chip-info') && nodeText(n) === '拆分').length, 1, '拆分卡有类型气泡');
+  assert.equal(findAll(cards()[1], (n) => hasClass(n, 'tluo-mem-chip-info') && nodeText(n) === '合并').length, 1, '合并卡有类型气泡');
+  const filter = (prefix) => findAll(tree(), (n) => n.type === 'button' && hasClass(n, 'tluo-mem-approval-filter') && nodeText(n).startsWith(prefix + ' ·'))[0];
+  assert.equal(nodeText(filter('全部')), '全部 · 3');
+  assert.equal(nodeText(filter('合并')), '合并 · 2');
+  assert.equal(nodeText(filter('拆分')), '拆分 · 1');
+  assert.equal(filter('全部').props['aria-pressed'], 'true');
+  assert.equal(filter('合并').props['aria-pressed'], 'false');
+
+  filter('拆分').props.onClick();
+  await harness.flush();
+  assert.equal(filter('拆分').props['aria-pressed'], 'true');
+  assert.match(nodeText(tree()), /待审批 1 条 · 历史 0 条/);
+  assert.deepEqual(cards().map((n) => hasClass(n, 'tluo-mem-approval-card-split') ? 'split' : 'merge'), ['split']);
+  assert.match(nodeText(cards()[0]), /原记忆（版本 1）/);
+  assert.match(nodeText(cards()[0]), /拆分正文一。/);
+  assert.equal(hasButton(harness, '批准并拆分', { exact: true }), true);
+
+  filter('合并').props.onClick();
+  await harness.flush();
+  assert.match(nodeText(tree()), /待审批 1 条 · 历史 1 条/);
+  assert.deepEqual(cards().map((n) => hasClass(n, 'tluo-mem-approval-card-split') ? 'split' : 'merge'), ['merge', 'merge']);
+  assert.equal(hasButton(harness, '批准合并', { exact: true }), true);
+  assert.equal(hasButton(harness, '批准并拆分', { exact: true }), false);
+  assert.equal(findAll(tree(), (n) => hasClass(n, 'tluo-mem-approval-card-split')).length, 0);
+  filter('全部').props.onClick();
+  await harness.flush();
+  assert.equal(cards().length, 3);
+  assert.match(nodeText(tree()), /待审批 2 条 · 历史 1 条/);
+  harness.dispose();
+
+  const english = createBackendHarness({ storage: { 'tluo-memory.ui-language': 'en' } });
+  english.state.splits = state.splits.map((p) => ({ ...p, parts: p.parts.map((part) => ({ ...part })) }));
+  english.harness.mountView('panel');
+  await english.harness.flush();
+  openTab(english.harness, 'Approval requests');
+  await english.harness.flush();
+  const enTree = english.harness.getTree();
+  const enText = nodeText(enTree);
+  assert.match(enText, /Approval requests/);
+  assert.match(enText, /Pending: 2 · History: 1/);
+  assert.match(enText, /All · 3/);
+  assert.doesNotMatch(enText, /全部 · 3/, '筛选标签随界面语言显示');
+  assert.match(enText, /Merge · 2/);
+  assert.match(enText, /Split · 1/);
+  assert.equal(findAll(enTree, (n) => hasClass(n, 'tluo-mem-chip-info') && nodeText(n) === 'Merge').length, 2);
+  assert.equal(findAll(enTree, (n) => hasClass(n, 'tluo-mem-chip-info') && nodeText(n) === 'Split').length, 1);
+  assert.equal(hasButton(english.harness, 'Approve and split', { exact: true }), true);
+  english.harness.dispose();
+});
+
+await ta('记忆详情弹窗：正文区可收缩滚动，非活跃人工记忆不显示有用/没用', async () => {
+  const backend = createBackendHarness();
+  const { harness, state } = backend;
+  const base = {
+    origin: 'owner', domain: 'project', domainKey: 'D:\\proj', keywords: ['发布'],
+    confidence: 0.8, salience: 0.5, recall: 'unlisted', validity: 'valid',
+    createdAt: NOW - 5000, updatedAt: NOW - 1000, version: 3,
+  };
+  const active = { ...base, id: 'm-active-fb', summary: '活跃人工记忆', content: '人工原文', ownerFeedback: null };
+  state.memoryItems = [
+    active,
+    { ...base, id: 'm-merged-fb', summary: '已合并人工记忆', content: '已合并原文', mergedInto: 'm-active-fb' },
+    { ...base, id: 'm-archived-fb', summary: '已归档人工记忆', content: '已归档原文', archivedAt: NOW - 1000 },
+    { ...base, id: 'm-invalid-fb', summary: '已失效人工记忆', content: '已失效原文', validity: 'invalid' },
+    { ...base, id: 'm-stale-fb', summary: '已过时人工记忆', content: '已过时原文', validity: 'stale' },
+  ];
+  state.manualItems = [active];
+  state.proposals = [];
+  state.splits = [];
+  harness.mountView('panel');
+  await harness.flush();
+  openTab(harness, '记忆');
+  await harness.flush();
+  const tree = () => harness.getTree();
+  const dialog = () => findAll(tree(), (n) => n.type === 'div' && n.props.role === 'dialog')[0];
+  const css = harness.styleElements.map((node) => node.textContent).join('\n');
+  assert.match(css, /\.tluo-mem-modal \{[^}]*display:\s*flex;[^}]*flex-direction:\s*column;[^}]*max-height:\s*calc\(100vh - 48px\);[^}]*overflow:\s*hidden;/);
+  assert.match(css, /\.tluo-mem-modal-body \{[^}]*overflow-y:\s*auto;[^}]*flex:\s*1 1 auto;[^}]*min-height:\s*0;/);
+  const openDetail = async (summary) => {
+    const row = findAll(tree(), (n) => hasClass(n, 'tluo-mem-query-row')).find((r) => nodeText(r).includes(summary));
+    assert.ok(row, '找不到记忆行：' + summary);
+    const view = findAll(row, (n) => n.type === 'button' && nodeText(n) === '查看详情');
+    assert.equal(view.length, 1);
+    view[0].props.onClick();
+    await harness.flush();
+    const current = dialog();
+    assert.ok(current, '详情应打开：' + summary);
+    return current;
+  };
+  const closeDetail = async () => {
+    const close = findAll(dialog(), (n) => hasClass(n, 'tluo-mem-modal-close'))[0];
+    assert.ok(close);
+    close.props.onClick();
+    await harness.flush();
+    assert.equal(dialog(), undefined);
+  };
+
+  let current = await openDetail('活跃人工记忆');
+  let body = findAll(current, (n) => hasClass(n, 'tluo-mem-modal-body'))[0];
+  assert.ok(body, '详情弹窗应有独立的滚动正文区');
+  assert.equal(findAll(current, (n) => hasClass(n, 'tluo-mem-modal-body')).length, 1);
+  assert.equal(findAll(body, (n) => hasClass(n, 'tluo-mem-owner-panel')).length, 1, 'owner 编辑面板位于滚动正文区内');
+  assert.equal(findAll(body, (n) => hasClass(n, 'tluo-mem-owner-feedback')).length, 1, '活跃人工记忆仍显示反馈区');
+  assert.equal(findAll(body, (n) => n.type === 'button' && ['有用', '没用'].includes(n.props['aria-label'])).length, 2);
+  await closeDetail();
+
+  for (const summary of ['已合并人工记忆', '已归档人工记忆', '已失效人工记忆', '已过时人工记忆']) {
+    current = await openDetail(summary);
+    body = findAll(current, (n) => hasClass(n, 'tluo-mem-modal-body'))[0];
+    assert.ok(body);
+    assert.equal(findAll(body, (n) => hasClass(n, 'tluo-mem-owner-panel')).length, 1, '非活跃记录仍可查看 owner 信息区，但位于滚动正文内');
+    assert.equal(findAll(current, (n) => hasClass(n, 'tluo-mem-owner-feedback')).length, 0, '非活跃记录不显示有用/没用：' + summary);
+    assert.equal(findAll(current, (n) => n.type === 'button' && ['有用', '没用'].includes(n.props['aria-label'])).length, 0);
+    await closeDetail();
+  }
+  assert.equal(backend.calls.ownerFeedback.length, 0);
+  harness.dispose();
+});
+
+await ta('面板头部：标题区可收缩换行，语言/同步/刷新作为右对齐动作组', async () => {
+  const backend = createBackendHarness({ storage: { 'tluo-memory.ui-language': 'en' } });
+  const { harness } = backend;
+  harness.mountView('panel');
+  await harness.flush();
+  const tree = harness.getTree();
+  const header = findAll(tree, (n) => hasClass(n, 'tluo-mem-panel-head'))[0];
+  assert.ok(header);
+  const main = findAll(header, (n) => hasClass(n, 'tluo-mem-panel-head-main'))[0];
+  const actions = findAll(header, (n) => hasClass(n, 'tluo-mem-panel-head-actions'))[0];
+  assert.ok(main, '标题说明必须使用可收缩的独立块');
+  assert.ok(actions, '语言/同步/刷新应使用同一个动作组');
+  assert.equal(findAll(main, (n) => hasClass(n, 'tluo-mem-title')).length, 1);
+  assert.equal(findAll(main, (n) => n.type === 'button').length, 0, '操作控件不属于标题文本块');
+  assert.equal(findAll(actions, (n) => hasClass(n, 'tluo-mem-lang-select')).length, 1);
+  assert.match(nodeText(actions), /Panel language/);
+  assert.match(nodeText(actions), /Synced/);
+  assert.equal(findAll(actions, (n) => n.type === 'button' && nodeText(n) === 'Refresh').length, 1);
+  const css = harness.styleElements.map((node) => node.textContent).join('\n');
+  assert.match(css, /\.tluo-mem-panel-head-main \{\s*flex:\s*1 1 360px;\s*min-width:\s*0;\s*\}/);
+  assert.match(css, /\.tluo-mem-panel-head-actions \{\s*flex:\s*0 0 auto;\s*margin-left:\s*auto;\s*justify-content:\s*flex-end;\s*flex-wrap:\s*nowrap;\s*max-width:\s*100%;\s*\}/);
+  assert.match(css, /@media \(max-width: 640px\) \{\s*\.tluo-mem-panel-head-actions \{\s*flex-wrap:\s*wrap;\s*justify-content:\s*flex-start;\s*margin-left:\s*0;\s*\}\s*\}/);
+  harness.dispose();
+});
+
+await ta('DSH 内审批轻提示：倒计时弹框、渐隐状态条、全部已读持久化、新条目再现与配置关闭', async () => {
+  const backend = createBackendHarness();
+  const { harness, state } = backend;
+  state.splits = [{ id: 'sp-1', status: 'pending', createdAt: NOW - 100 }];
+  const overlayEntry = harness.registered.find((e) => e.meta.name === 'shell.overlay');
+  assert.ok(overlayEntry);
+  const notice = () => findAll(harness.getTree(), (n) => hasClass(n, 'tluo-approval-notice'))[0];
+  const tickTimeout = async (ms) => {
+    const due = [...harness.timers.entries()].filter(([, t]) => t.kind === 'timeout' && t.ms === ms);
+    assert.ok(due.length > 0, 'expected a pending ' + ms + 'ms timeout');
+    for (const [id, timer] of due) {
+      harness.timers.delete(id);
+      timer.fn();
+    }
+    await harness.flush();
+  };
+  const pollNotices = async () => {
+    const polls = [...harness.timers.values()].filter((t) => t.kind === 'interval' && t.ms === 4000);
+    assert.ok(polls.length > 0, 'expected the approval polling interval');
+    for (const timer of polls) timer.fn();
+    await harness.flush();
+  };
+  harness.mount(harness.h(overlayEntry.renderer, {}));
+  await harness.flush();
+  assert.ok(requestsOf(harness, 'approvalNotices.list').length >= 1);
+  let card = notice();
+  assert.ok(card, '有未读申请时应显示轻提示');
+  assert.equal(card.props['data-phase'], 'toast');
+  assert.equal(card.props.role, 'status');
+  assert.equal(card.props['aria-live'], 'polite');
+  assert.match(nodeText(card), /有 2 条申请待审批/);
+  assert.match(nodeText(card), /合并 1 · 拆分 1/);
+  assert.match(nodeText(card), /8 秒后收起/);
+  assert.match(nodeText(card), /全部已读/);
+  assert.match(nodeText(findAll(card, (n) => hasClass(n, 'tluo-approval-notice-main'))[0]), /有 2 条申请待审批/);
+  assert.equal(findAll(card, (n) => hasClass(n, 'tluo-approval-notice-main'))[0].props.title, '查看待审批申请');
+  const css = harness.styleElements.map((node) => node.textContent).join('\n');
+  assert.match(css, /\.tluo-approval-notice-layer \{[^}]*position:\s*fixed;[^}]*right:\s*20px;[^}]*bottom:\s*calc\(68px \+ env\(safe-area-inset-bottom, 0px\)\);[^}]*pointer-events:\s*none;/);
+  assert.match(css, /\.tluo-approval-notice \{[^}]*pointer-events:\s*auto;[^}]*transition:\s*opacity \.2s ease, transform \.2s ease;/);
+  assert.match(css, /\.tluo-approval-notice\[data-phase="collapsing"\] \{[^}]*opacity:\s*0;[^}]*transform:\s*translateY\(6px\) scale\(\.975\);/);
+  assert.match(css, /prefers-reduced-motion: reduce/);
+
+  await tickTimeout(1000);
+  card = notice();
+  assert.equal(card.props['data-phase'], 'toast');
+  assert.match(nodeText(card), /7 秒后收起/);
+  for (let i = 0; i < 6; i += 1) await tickTimeout(1000);
+  card = notice();
+  assert.equal(card.props['data-phase'], 'toast', '倒计时结束前保持完整弹框');
+  assert.match(nodeText(card), /1 秒后收起/);
+  await tickTimeout(1000);
+  card = notice();
+  assert.equal(card.props['data-phase'], 'collapsing');
+  assert.equal(findAll(card, (n) => n.type === 'button').every((b) => b.props.disabled === true), true, '收起动画期间按钮不再接受点击');
+  await tickTimeout(240);
+  card = notice();
+  assert.ok(card, '渐隐后保留为可操作的小状态条');
+  assert.equal(card.props['data-phase'], 'bar');
+  assert.match(nodeText(card), /有 2 条申请待审批/);
+  assert.doesNotMatch(nodeText(card), /秒后收起/);
+  assert.equal(findAll(card, (n) => hasClass(n, 'tluo-approval-notice-main'))[0].props.disabled, false);
+  clickButton(harness, '全部已读', { exact: true });
+  await harness.flush();
+  assert.equal(notice(), undefined, '全部已读后隐藏，不修改服务端申请');
+  assert.equal(state.proposals.filter((p) => p.status === 'pending').length, 1);
+  assert.equal(state.splits.filter((p) => p.status === 'pending').length, 1);
+  const savedRead = new Set(JSON.parse(harness.storage.getItem('tluo-memory.approval-read')));
+  assert.deepEqual([...savedRead].sort(), ['merge:mp-1', 'split:sp-1']);
+  assert.equal(harness.selectedPanels.length, 0, '全部已读只隐藏提示，不跳转');
+
+  // 重新挂载仍保持已读隐藏；后续新申请只会在倒计时弹框再次提示。
+  harness.mount(harness.h(overlayEntry.renderer, {}));
+  await harness.flush();
+  assert.equal(notice(), undefined);
+  state.splits.push({ id: 'sp-2', status: 'pending', createdAt: NOW + 50 });
+  await pollNotices();
+  card = notice();
+  assert.ok(card, '新申请应再次提示');
+  assert.equal(card.props['data-phase'], 'toast');
+  assert.match(nodeText(card), /有 1 条申请待审批/);
+  assert.match(nodeText(card), /8 秒后收起/);
+  assert.doesNotMatch(nodeText(card), /合并 1/);
+  assert.equal(JSON.parse(harness.storage.getItem('tluo-memory.approval-read')).includes('split:sp-2'), false);
+  state.config.uiApprovalNotify = false;
+  await pollNotices();
+  assert.equal(notice(), undefined, '设置关闭后不显示轻提示');
+  harness.dispose();
+
+  // 英文界面与主面板未注册时点击仍能安全处理：不抛错，并记录为已读。
+  const en = createBackendHarness({
+    storage: { 'tluo-memory.ui-language': 'en' },
+    layout: { selectPanel() { throw new Error('main panel is not registered'); } },
+  });
+  en.state.splits = [];
+  const enOverlay = en.harness.registered.find((e) => e.meta.name === 'shell.overlay');
+  en.harness.mount(en.harness.h(enOverlay.renderer, {}));
+  await en.harness.flush();
+  const enCard = findAll(en.harness.getTree(), (n) => hasClass(n, 'tluo-approval-notice'))[0];
+  assert.ok(enCard);
+  assert.equal(enCard.props['data-phase'], 'toast');
+  assert.match(nodeText(enCard), /1 request is awaiting approval/);
+  assert.match(nodeText(enCard), /Collapses in 8s/);
+  assert.match(nodeText(enCard), /Mark all read/);
+  assert.doesNotMatch(nodeText(enCard), /[\u3400-\u9fff]/);
+  const enMain = findAll(enCard, (n) => hasClass(n, 'tluo-approval-notice-main'))[0];
+  enMain.props.onClick();
+  await en.harness.flush();
+  assert.equal(findAll(en.harness.getTree(), (n) => hasClass(n, 'tluo-approval-notice')).length, 0);
+  assert.deepEqual(JSON.parse(en.harness.storage.getItem('tluo-memory.approval-read')), ['merge:mp-1']);
+  en.harness.dispose();
+});
+
+await ta('审批轻提示导航：点击小结切换到统一审批页，面板未挂载时排队、已挂载时实时联动', async () => {
+  const overlayOf = (h) => h.registered.find((e) => e.meta.name === 'shell.overlay');
+  const fallbackOf = (h) => h.registered.find((e) => e.meta.name === 'plugins.row.config');
+  const assertApprovalsOpen = (harness) => {
+    const tree = harness.getTree();
+    const activeTabs = findAll(tree, (n) => n.type === 'button' && hasClass(n, 'tluo-mem-tab') && n.props['aria-current'] === 'page');
+    assert.equal(activeTabs.length, 1);
+    assert.match(nodeText(activeTabs[0]), /申请审批/);
+    const activeFilters = findAll(tree, (n) => n.type === 'button' && hasClass(n, 'tluo-mem-approval-filter') && hasClass(n, 'tluo-mem-approval-filter-active'));
+    assert.equal(activeFilters.length, 1);
+    assert.match(nodeText(activeFilters[0]), /^全部 · \d+$/, '浮层入口进入申请审批并显示全部待审批类型');
+    assert.equal(findAll(tree, (n) => hasClass(n, 'tluo-approval-notice')).length, 0, '点击查看后轻提示消失');
+  };
+
+  // 面板尚未挂载：模块级排队，稍后打开记忆面板时自动切到申请审批。
+  const late = createBackendHarness();
+  const lateOverlay = overlayOf(late.harness);
+  late.harness.mount(late.harness.h(lateOverlay.renderer, {}));
+  await late.harness.flush();
+  const lateMain = findAll(late.harness.getTree(), (n) => hasClass(n, 'tluo-approval-notice-main'))[0];
+  assert.ok(lateMain);
+  lateMain.props.onClick();
+  await late.harness.flush();
+  assert.deepEqual(late.harness.selectedPanels, ['dsh-tluo-memory']);
+  assert.equal(findAll(late.harness.getTree(), (n) => hasClass(n, 'tluo-approval-notice')).length, 0);
+  late.harness.mount(late.harness.h(fallbackOf(late.harness).renderer, { view: 'panel' }));
+  await late.harness.flush();
+  assertApprovalsOpen(late.harness);
+  late.harness.dispose();
+
+  // 面板已挂载：倒计时仍在进行时点击主按钮也应立即隐藏提示、记录已读并切换页签。
+  const live = createBackendHarness();
+  live.state.splits = [];
+  const liveOverlay = overlayOf(live.harness);
+  const livePanel = fallbackOf(live.harness);
+  const Both = () => live.harness.h('div', null,
+    live.harness.h(liveOverlay.renderer, { key: 'notice' }),
+    live.harness.h(livePanel.renderer, { key: 'panel', view: 'panel' }));
+  live.harness.mount(live.harness.h(Both));
+  await live.harness.flush();
+  const liveCard = findAll(live.harness.getTree(), (n) => hasClass(n, 'tluo-approval-notice'))[0];
+  assert.ok(liveCard);
+  assert.equal(liveCard.props['data-phase'], 'toast');
+  const activeBefore = findAll(live.harness.getTree(), (n) => n.type === 'button' && hasClass(n, 'tluo-mem-tab') && n.props['aria-current'] === 'page');
+  assert.match(nodeText(activeBefore[0]), /总览/);
+  findAll(liveCard, (n) => hasClass(n, 'tluo-approval-notice-main'))[0].props.onClick();
+  await live.harness.flush();
+  assert.deepEqual(live.harness.selectedPanels, ['dsh-tluo-memory']);
+  assertApprovalsOpen(live.harness);
+  assert.deepEqual(JSON.parse(live.harness.storage.getItem('tluo-memory.approval-read')), ['merge:mp-1']);
+  assert.equal(live.state.proposals.find((p) => p.id === 'mp-1').status, 'pending', '点击查看不会自动批准/拒绝申请');
+  live.harness.dispose();
 });
 if (failures.length > 0) {
   console.error('\n' + failures.length + ' UI test(s) failed; ' + passed + ' passed.');

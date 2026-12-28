@@ -142,6 +142,10 @@ export function aggregateFeedbackStats(store) {
   const feedbackRows = typeof store?.feedback?.entries === 'function' ? store.feedback.entries() : []
   for (const [, row] of feedbackRows) {
     if (!row || !row.memoryId) continue
+    // A1：owner 面板的「有用 / 没用」只记录给 owner 看，不能成为 ⑦ 自动强化、自动举旗
+    // 或自动晋升的证据。这里整行排除（不计入 map，也不产生空的聚合项）；idle/program 行照旧。
+    // 所有聚合调用者（runReinforce、s2/material.js 的复核材料）因此都看不到 owner 反馈。
+    if (row.source === 'owner') continue
     const a = ensure(row.memoryId)
     const n = Number(row.count) > 0 ? Number(row.count) : 1
     if (row.kind === 'exposed') a.exposed += n

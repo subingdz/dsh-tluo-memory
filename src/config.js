@@ -17,6 +17,12 @@ export const Config = Schema.object({
    * 开启后在设置导航中增加同一套面板；插件详情页行配置入口始终保留作为兜底。
    */
   uiSettingsEntry: Schema.boolean().default(false),
+  /**
+   * DSH 内审批轻提示（默认开启）。
+   * 仅随当前 DSH 页面显示待审批申请的提示，不使用系统通知，不申请系统权限；
+   * 已读状态保存在当前客户端。
+   */
+  uiApprovalNotify: Schema.boolean().default(true),
   /** 模式：eco = ② 程序粗筛 + ① 吃加强版粗筛料；default = ①② 都 LLM + 干净视图；enhance = ② 干净视图 + ① 整轮原文。 */
   mode: Schema.string().default('default'),
   /** 全局辅助模型覆写（成对生效）；所有辅助调用与常驻角色共用的兜底。 */

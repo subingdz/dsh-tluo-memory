@@ -24,6 +24,7 @@ import { createManualMemoryApi } from './manual.js'
 import { createForgetApi } from './forget.js'
 import { createForgetSweeper } from './forget-sweeper.js'
 import { createMergeProposalApi } from './merge-proposals.js'
+import { createSplitProposalApi } from './split-proposals.js'
 import { createUiBridge, registerUiBridge } from './ui-bridge.js'
 // ⑦ 加强（强化闭环）由 scheduler 每次收尾调用；这里只负责把 reinforce 台账表接进 Store。
 import { info, warn } from './util/log.js'
@@ -70,6 +71,7 @@ export async function apply(ctx, config) {
     reinforce: domain.table('reinforce'),
     forgetlog: domain.table('forgetlog'),
     mergeproposals: domain.table('mergeproposals'),
+    splitproposals: domain.table('splitproposals'),
   })
   // 所有旁挂与 S2 调用共用一份当日用量账本；失败不影响启动。
   initUsage(ctx, { store, config })
@@ -103,6 +105,14 @@ export async function apply(ctx, config) {
     ctx.provide?.('memoryMergeProposals', mergeProposals)
   } catch (err) {
     warn(ctx, 'provide memoryMergeProposals failed', err)
+  }
+  // owner 批准人工记忆拆分申请的接口（2026-12-26，A4）；整理 agent 只能经 memory_split
+  // 提交一条 pending 申请，不能直接拆分人工记忆，也没有批准/拒绝工具。
+  const splitProposals = createSplitProposalApi({ store })
+  try {
+    ctx.provide?.('memorySplitProposals', splitProposals)
+  } catch (err) {
+    warn(ctx, 'provide memorySplitProposals failed', err)
   }
   if (config.s2ForgetSweepEnabled !== false && typeof ctx.effect === 'function') {
     ctx.effect(() => {
@@ -193,6 +203,7 @@ export async function apply(ctx, config) {
     pinned: memoryPinned,
     forget: memoryForget,
     mergeProposals,
+    splitProposals,
     runner,
     maintenance,
     ctx,
