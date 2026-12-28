@@ -1,6 +1,6 @@
 # 架构说明
 
-本文适用于 `0.2.0-beta.1`，事实以 2026-12-28 对仓库源码的核对为准；具体配置项的名称、默认值与可调范围见 [配置参考](configuration.md)，面向使用者的流程说明见 [用户指南](user-guide.md)。
+本文适用于 `0.2.0-beta.2`，事实以 2026-12-29 对仓库源码的核对为准；具体配置项的名称、默认值与可调范围见 [配置参考](configuration.md)，面向使用者的流程说明见 [用户指南](user-guide.md)。
 
 ## 1. 系统定位与设计原则
 
@@ -107,7 +107,7 @@ S2 调用前通过 `ctx.llm.resolveModelInfo` 查询实际模型的 `contextWind
 
 ### 4.2 压缩只服务于 S2 任务会话
 
-- S2 用 `s2Executor: 'dsh'` 时是主机上的一次性 DSH 代理会话；插件通过 `ctx.inject(['compaction'])` 挂载 `src/s2/compaction.js` 的 `agent/pre-step` 钩子，只对自己创建的任务会话（`isTaskSessionId`）在信号未中止时调用 `compaction.compactIfNeeded(agent, 'pressure', signal)`。策略为关闭自动触发、压力阈值 0.75、保留比例 0.16、单次最多 4096 tokens；压力所需窗口与水位由内置压缩引擎按真实模型窗口计算。压缩服务不存在或调用失败时 fail-open，不中断整理；服务明确拒绝压缩（错误匹配内置拒绝标记）后该任务不再重试压缩。
+- S2 用 `s2Executor: 'dsh'` 时是主机上的一次性 DSH 代理会话；插件通过 `ctx.inject(['compaction'])` 挂载 `src/s2/compaction.js` 的 `agent/pre-step` 钩子，只对自己创建的任务会话（`isTaskSessionId`）在信号未中止时调用 `compaction.compactIfNeeded(agent, 'pressure', signal)`。策略为关闭自动触发、压力阈值 0.75、绝对 headroom 为 0、`retainTail: true`、保留最近原文预算为 `W−O` 的 0.16、单次摘要上限 4096 tokens。DSH 0.4 的压力触发点为 `floor(min(W × 0.75, W − 0))`，请求输出预留 `O` 不移动触发点；`O` 只参与原文尾预算 `floor((W−O) × 0.16)`。压力所需窗口与水位由内置压缩引擎按真实模型窗口和实际路由计算。压缩服务不存在或调用失败时 fail-open，不中断整理；服务明确拒绝压缩（错误匹配内置拒绝标记）后该任务不再重试压缩。
 - 主对话会话的压缩完全由 DSH 自身策略管理；插件既不为它配置压缩阈值，也不替代宿主的上下文管理。
 - `worker` 通道不加载宿主插件，因此不经过 DSH 的压缩钩子，而是由 `worker-loop.js` 的 `fitWorkerMessages` 裁剪「发给 worker 的这一份请求」：保留系统提示与最初的任务材料，按 assistant 轮从最旧完整轮移出（连同其工具结果），仍超限时截短最长的旧工具输出并附省略说明；被裁剪时缓存签名变化，使模型可以重新读取原会话。裁剪只影响本次请求的提示词，不修改任务记录、台账和记忆库；如果连最终底限也装不下，直接报错而不是继续硬塞。
 

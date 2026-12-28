@@ -36,7 +36,8 @@ function fakeAgent(id, provider, model, maxTokens) {
   }
 }
 
-// 负例：DSH 默认 65536 headroom 在 32K 路由上原样重现本次真机错误。
+// 负例：DSH 默认 headroomTokens=32768 在 32K 路由上原样重现本次真机错误
+// （65536 是默认 maxTokens，不是默认 headroom）。
 {
   const { engine } = makeEngine({})
   await assert.rejects(
@@ -48,6 +49,13 @@ function fakeAgent(id, provider, model, maxTokens) {
 // 正例：同一策略不指定任何模型名，32K 到 1M 路由的实际窗口都能算出正的压力预算。
 for (const [window, output] of [[32768, 6553], [65536, 13107], [131072, 26214], [1048576, 32000]]) {
   const { engine, setWindow } = makeEngine(S2_COMPACTION_POLICY)
+  // DSH 0.4 只有在 retainTail=true 时保留最近的原始消息；否则 retainRatio
+  // 不参与运行，只会按默认 quoteRatio 将近期对话写成文本引用。
+  assert.equal(engine.config.retainTail, true)
+  assert.equal(engine.config.retainRatio, 0.16)
+  assert.equal(engine.config.thresholdRatio, 0.75)
+  assert.equal(engine.config.headroomTokens, 0)
+  assert.equal(engine.config.maxTokens, 4096)
   setWindow(window)
   const result = await engine.compactIfNeeded(
     fakeAgent('probe', 'provider-' + window, 'model-' + window, output),

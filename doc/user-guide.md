@@ -1,6 +1,6 @@
 # 用户指南
 
-> 适用版本：`0.2.0-beta.1`。本页按面板当前实现说明操作路径；安装、功能和数据边界的速览见[项目主页](../README.md)。
+> 适用版本：`0.2.0-beta.2`。本页按面板当前实现说明操作路径；安装、功能和数据边界的速览见[项目主页](../README.md)。
 
 ## 它能做什么
 
@@ -10,7 +10,7 @@ Tluo Memory 是 DeepSeek Harness（DSH）的本地长期记忆插件。它从真
 
 ### 环境
 
-- DeepSeek Harness `0.3.x`（当前在 `0.3.0-rc.4` 验证）。
+- DeepSeek Harness `^0.4.0-rc.1`（当前在 `0.4.0-rc.1` 验证）。仍在使用 DSH 0.3.x 时请继续使用 `dsh-tluo-memory@0.2.0-beta.1`。
 - Node.js `>=20`（宿主运行时要求；若在应用外跑集成测试，需使用 DSH 自带的 Electron Node 运行时）。
 - 运行时只需宿主提供的 `zod` 与 DSH 宿主包，不需要构建，也没有额外数据库服务。
 
@@ -21,8 +21,8 @@ Tluo Memory 是 DeepSeek Harness（DSH）的本地长期记忆插件。它从真
 
    ```bash
    dsh plugin --profile web add dsh-tluo-memory
-   # 锁定首个 beta：
-   dsh plugin --profile web add dsh-tluo-memory@0.2.0-beta.1
+   # 锁定本版 beta：
+   dsh plugin --profile web add dsh-tluo-memory@0.2.0-beta.2
    ```
 
 3. 安装后启用插件。面板有三个入口：

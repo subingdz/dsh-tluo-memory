@@ -4388,18 +4388,23 @@ t('S2 adaptive compaction: only own task sessions trigger DSH built-in compactio
   assert.equal(noServiceHook, false, 'missing built-in compaction service must degrade without registering')
 
   const policy = S2_COMPACTION_POLICY
-  assert.deepEqual(policy, { auto: false, thresholdRatio: 0.75, headroomTokens: 0, maxTokens: 4096, retainRatio: 0.16 })
+  assert.deepEqual(policy, { auto: false, thresholdRatio: 0.75, headroomTokens: 0, maxTokens: 4096, retainTail: true, retainRatio: 0.16 })
   assert.equal(Object.hasOwn(policy, 'provider'), false)
   assert.equal(Object.hasOwn(policy, 'model'), false)
   const spec = (contextWindow, reservedOutput) => {
-    const pressureBudget = contextWindow - reservedOutput - policy.headroomTokens
+    // DSH 0.4: the pressure trigger never subtracts the request output reservation.
+    const pressureBudget = contextWindow - policy.headroomTokens
     assert.ok(pressureBudget > 0)
     const threshold = Math.floor(Math.min(contextWindow * policy.thresholdRatio, pressureBudget))
+    // retainTail:true keeps original recent messages; without it retainRatio is inert
+    // and DSH only quotes their text. The reservation is read only for this tail budget.
+    assert.equal(policy.retainTail, true)
     const retained = Math.floor((contextWindow - reservedOutput) * policy.retainRatio)
     return { threshold, retained, pressureBudget }
   }
-  assert.deepEqual(spec(32768, 6553), { threshold: 24576, retained: 4194, pressureBudget: 26215 })
-  assert.deepEqual(spec(1048576, 32000), { threshold: 786432, retained: 162652, pressureBudget: 1016576 })
+  assert.deepEqual(spec(32768, 6553), { threshold: 24576, retained: 4194, pressureBudget: 32768 })
+  assert.deepEqual(spec(1048576, 32000), { threshold: 786432, retained: 162652, pressureBudget: 1048576 })
+  assert.equal(spec(32768, 0).threshold, spec(32768, 6553).threshold, 'output reservation must not move the pressure trigger')
   for (const [window, output] of [[32768, 6553], [65536, 13107], [131072, 26214], [1048576, 32000]]) {
     const { threshold, retained, pressureBudget } = spec(window, output)
     assert.equal(pressureBudget > 0, true, `positive pressure budget for ${window}`)
@@ -4408,7 +4413,7 @@ t('S2 adaptive compaction: only own task sessions trigger DSH built-in compactio
     assert.equal(threshold < window, true, `window ${window} keeps headroom before the trigger`)
   }
   const yaml = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
-  assert.match(yaml, /id: compaction-basic[\s\S]*disabled: false[\s\S]*auto: false[\s\S]*thresholdRatio: 0\.75[\s\S]*headroomTokens: 0[\s\S]*maxTokens: 4096[\s\S]*retainRatio: 0\.16/)
+  assert.match(yaml, /id: compaction-basic[\s\S]*disabled: false[\s\S]*auto: false[\s\S]*thresholdRatio: 0\.75[\s\S]*headroomTokens: 0[\s\S]*maxTokens: 4096[\s\S]*retainTail: true[\s\S]*retainRatio: 0\.16/)
   assert.doesNotMatch(yaml, /modelPolicies\s*:|extensionModels\s*:|group\/free|s2(?:Idle|Backlog|Timer)/, 'the compaction policy must not be pinned to model names or role routes')
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
   assert.equal(pkg.dependencies['dsh-auto-compact'], undefined)

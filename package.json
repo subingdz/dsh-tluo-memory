@@ -1,6 +1,6 @@
 {
   "name": "dsh-tluo-memory",
-  "version": "0.2.0-beta.1",
+  "version": "0.2.0-beta.2",
   "description": "Tluo Memory: layered long-term memory for DeepSeek Harness, with automatic capture, cross-session consolidation, tiered recall, and owner-controlled memory.",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE",
@@ -65,7 +65,7 @@
   },
   "engines": {
     "node": ">=20",
-    "dsh": "^0.3.0-rc.4"
+    "dsh": "^0.4.0-rc.1"
   },
   "dsh": {
     "client": {

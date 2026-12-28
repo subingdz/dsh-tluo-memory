@@ -2,7 +2,7 @@
 
 [![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-red.svg)](LICENSE)
 ![Status: Beta](https://img.shields.io/badge/status-beta-orange.svg)
-![Version](https://img.shields.io/badge/version-0.2.0--beta.1-blue.svg)
+![Version](https://img.shields.io/badge/version-0.2.0--beta.2-blue.svg)
 
 **给 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的长期记忆插件：记住该记住的，需要时想得起来。**
 
@@ -20,7 +20,7 @@ Tluo Memory 会从日常对话里提炼候选记忆，复核后才收下；之�
 | 安装检查、备份升级、成本与故障处置 | [运维与恢复](doc/operations.md) |
 | 怎么改代码、跑测试、更新配置元数据 | [开发与测试](doc/development.md) |
 | 当前 Beta 的范围、已知限制和许可证阅读提示 | [版本范围](doc/roadmap.md) · [许可证说明](doc/license.md) |
-| 这一版新增了什么、如何升级 | [版本发布说明](doc/changelog.md#020-beta1--第二个公开预览版2026-12-29) |
+| 这一版新增了什么、如何升级 | [版本发布说明](doc/changelog.md#020-beta2--兼容性修订2026-12-29) |
 
 ## 它能做什么
 
@@ -32,7 +32,7 @@ Tluo Memory 会从日常对话里提炼候选记忆，复核后才收下；之�
 
 ## 快速开始
 
-**环境**：DeepSeek Harness `0.3.x`（已在 `0.3.0-rc.4` 验证），Node.js `>=20`。无需构建，运行时只依赖宿主提供的 `zod`。
+**环境**：DeepSeek Harness `^0.4.0-rc.1`（已在 `0.4.0-rc.1` 验证），Node.js `>=20`。仍在使用 DSH 0.3.x 时请继续使用 `0.2.0-beta.1`。无需构建，运行时只依赖宿主提供的 `zod`。
 
 1. 安装 npm 包 `dsh-tluo-memory`：
 
@@ -43,7 +43,7 @@ Tluo Memory 会从日常对话里提炼候选记忆，复核后才收下；之�
      dsh plugin --profile web add dsh-tluo-memory
      ```
 
-     锁定本版 beta：`dsh plugin --profile web add dsh-tluo-memory@0.2.0-beta.1`。
+     锁定本版 beta：`dsh plugin --profile web add dsh-tluo-memory@0.2.0-beta.2`。
 
    > DSH 桌面端由应用管理 profile，请从应用内安装。
 
@@ -70,7 +70,7 @@ Tluo Memory 会从日常对话里提炼候选记忆，复核后才收下；之�
 
 ## 项目阶段
 
-当前是 `0.2.0-beta.1`，第二个公开预览版（Beta）。相对首个 Beta，补上了跨运行断点续跑与写前意图 WAL、中英双语面板、owner「有用 / 没用」反馈、人工记忆拆分审批、合一申请审批页、DSH 内审批轻提示与健康诊断。核心链路、面板、离线测试、Electron 运行时回归与真实四进程强杀恢复已验证；自动整理、长时间运行下的反馈闭环等仍需要更多真实使用验证。正式版前，接口、配置与存储结构可能调整，升级前建议备份 DSH profile 与记忆存储。
+当前是 `0.2.0-beta.2`，第二个公开预览版的 DSH `0.4.0-rc.1` 兼容性修订（Beta）。相对 `0.2.0-beta.1`，本版将宿主兼容范围更新为 `^0.4.0-rc.1` 并在 DSH `0.4.0-rc.1` 上重新验证，不新增记忆功能、不改变存储 schema 或默认配置；仍使用 DSH 0.3.x 时请继续使用 `0.2.0-beta.1`。第二个公开预览版补上了跨运行断点续跑与写前意图 WAL、中英双语面板、owner「有用 / 没用」反馈、人工记忆拆分审批、合一申请审批页、DSH 内审批轻提示与健康诊断。核心链路、面板、离线测试、Electron 运行时回归与真实四进程强杀恢复已验证；自动整理、长时间运行下的反馈闭环等仍需要更多真实使用验证。正式版前，接口、配置与存储结构可能调整，升级前建议备份 DSH profile 与记忆存储。
 
 详见[版本发布说明](doc/changelog.md)与[版本范围与已知限制](doc/roadmap.md)，其中包括从 `0.1.0-beta.1` 升级的注意事项、仍需持续人工验收的部分、单宿主前提和不会自动重放的写操作。
 
@@ -91,16 +91,16 @@ This project authorizes [DSH Plugin](https://dsh-plugin.org/) to list this repos
 
 ### 项目事实
 
-- 包名 `dsh-tluo-memory`，当前版本 `0.2.0-beta.1`，ESM（`"type": "module"`），许可证为自定义的 MITNC-1.0（`package.json` 声明 `SEE LICENSE IN LICENSE`，Copyright (c) 2026 subingdz；非 OSI 开源，详见 [LICENSE](LICENSE)）。
+- 包名 `dsh-tluo-memory`，当前版本 `0.2.0-beta.2`，ESM（`"type": "module"`），许可证为自定义的 MITNC-1.0（`package.json` 声明 `SEE LICENSE IN LICENSE`，Copyright (c) 2026 subingdz；非 OSI 开源，详见 [LICENSE](LICENSE)）。
 - 仓库：`https://github.com/subingdz/dsh-tluo-memory`；入口 `src/index.js`，客户端入口 `client.js`；`files` 仅发布 `src`、`client.js`、`doc`、`cordis.patch.yml`、`README.md`、`LICENSE`。
-- 运行要求：DSH `^0.3.0-rc.4`（当前在 `0.3.0-rc.4` 验证；`package.json` 顶层 `engines.dsh`），Node.js `>=20`。运行时依赖只有 `zod`（`^3.25.76`）；宿主包（Cordis、`@deepseek-ai/dsh-llm`、storage-domain、tools、schemastery）是可选 peerDependencies，由 DSH 提供。
+- 运行要求：DSH `^0.4.0-rc.1`（当前在 `0.4.0-rc.1` 验证；`package.json` 顶层 `engines.dsh`），Node.js `>=20`。DSH 0.3.x 请使用 `0.2.0-beta.1`；升级 DSH 时须同步更新引擎范围、锁文件与文档并重新验证。运行时依赖只有 `zod`（`^3.25.76`）；宿主包（Cordis、`@deepseek-ai/dsh-llm`、storage-domain、tools、schemastery）是可选 peerDependencies，由 DSH 提供。
 - 无构建步骤。宿主侧是原生 ESM；浏览器侧 `client.js` 使用 DSH 的 `window.__ModuleLoader__` 模块格式与 `React.createElement`，不依赖 JSX 打包。
-- 状态：第二个公开 Beta（`0.2.0-beta.1`）。已验证 S1/S2 主链路、面板、入口开关、模型目录选择、离线单测、Electron 运行时回归、真实四进程强杀恢复，以及 `0.1.0-beta.1` 的 v8 单文件存储升级读取与 v9 重写。`idle`/`timer` 自动整理、长期反馈强化闭环、部分级联删除场景和真实 Electron GUI 的全面人工验收仍需要更多真实使用验证；`0.2.0-beta.1` 发布说明见 [`doc/changelog.md`](doc/changelog.md)。
+- 状态：第二个公开 Beta 的兼容性修订（`0.2.0-beta.2`）。已验证 S1/S2 主链路、面板、入口开关、模型目录选择、离线单测、Electron 运行时回归、真实四进程强杀恢复，以及 `0.1.0-beta.1` 的 v8 单文件存储升级读取与 v9 重写；`0.2.0-beta.2` 另在 DSH `0.4.0-rc.1` 上验证了运行链路、压缩配置与存储读取，并已在本机 desktop profile 的插件清单中识别为已启用的 beta.2、无兼容性报错。`idle`/`timer` 自动整理、长期反馈强化闭环、部分级联删除场景和真实 Electron GUI 的全面人工验收仍需要更多真实使用验证；发布说明见 [`doc/changelog.md`](doc/changelog.md)。
 - 详细说明文档在仓库内 [`doc/`](doc/README.md)（用户指南、配置参考、架构、运维与恢复、隐私与安全、开发与测试、版本范围、许可证说明、版本发布说明），随 npm 包发布；需求档案与历史过程文档由维护者在仓库外单独归档，不替代 `doc/`。本 README 保留速览和入口。
 
 ### 安装与启用
 
-- 安装：`dsh plugin --profile web add dsh-tluo-memory`（锁定本版 beta：`dsh-tluo-memory@0.2.0-beta.1`），或在 DSH 应用内 **插件 → 添加插件** 搜索包名安装；桌面端 profile 由应用管理。安装后需要启用插件（应用内开关，或 `plugin_manager action=set_plugin target="include:tluo-memory" enabled=true`）。
+- 安装：`dsh plugin --profile web add dsh-tluo-memory`（锁定本版 beta：`dsh-tluo-memory@0.2.0-beta.2`），或在 DSH 应用内 **插件 → 添加插件** 搜索包名安装；桌面端 profile 由应用管理。安装后需要启用插件（应用内开关，或 `plugin_manager action=set_plugin target="include:tluo-memory" enabled=true`）。
 - 插件 ID 为 `tluo-memory`；DSH 配置中可能出现 `include:tluo-memory`。插件包声明在 `cordis.patch.yml`，不要同时保留手写的重复 `insert` 与 override，否则禁用 bundle 后显式条目仍可能运行。
 - 设置面板有三个入口：左侧栏「长期记忆」（`uiSidebarEntry`，默认开）、DSH 设置页「长期记忆」（`uiSettingsEntry`，默认关）、插件详情页行配置入口（始终保留的兜底）。入口状态由宿主桥 `ui.entryState` 提供，客户端约每 4 秒同步一次；页面隐藏时暂停轮询，桥失败时保留上次状态。
 - 保存配置由宿主校验并重启本插件；浏览器侧入口显隐会自动同步，无需刷新。如果手动修改了 `client.js`，需要确认客户端热重载/刷新；Host 侧 schema 变化必须重启 DSH 才完全生效。
@@ -145,7 +145,7 @@ This project authorizes [DSH Plugin](https://dsh-plugin.org/) to list this repos
 - **S2 整理侧**：`src/s2/` 下是角色、队列、调度器、扫描、合并、整理与任务会话。单例、串行，优先级 `idle > backlog > timer`；触发方式 `idle`/`backlog`/`timer`/`manual`。每个角色一个槽位，但**每个任务新建独立 agent/会话**（`tluo-memory-task-v1-*`），结束即销毁并归档，不复用上一任务的历史。主代理每一步的 usage、其工具调用按实际工具名归因（同一步多工具以 `+` 连接），以及与主代理共用会话的上下文压缩摘要按 `compact` 单独记账；`scan`/`tidy` 按各自环节记账。都计入运行明细与当日/当月账本。
 - **S2 台账与可选独立执行通道**：默认 `s2Executor=dsh`，整理任务仍走 DSH agent 与当前模型路由；每次运行的进度另存 `runs.ledger`（运行台账，可为旧记录缺省）：记录成功回执、已改记忆、已关候选、已读原文区间/分页游标与是否已收尾。幂等键是“工具名 + 规范参数”；重复成功调用重放原回执、不二次写库，`memory_update` 只在值真实变化时执行、不做回执重放（允许有意改回）。`memory_source` 大区间按约 6000 字分页，未完成时在模型可见的工具结果尾部附 `nextCursor` 续读指引；台账逐页记录实际返回时间 `servedAt`，同一未完成范围被重复读取时不重发已返回整页，只回报进度与下一页游标，最后一页实际返回才标读完。读进度独立于对话和压缩事件（仅模型上下文裁剪后清空游标允许重读）。动态系统提示从台账生成进度，模型不必从可被压缩的对话里回忆。
 - **独立执行通道（`s2Executor=worker`，显式启用）**：父进程仍持有工具、权限、台账、用量护栏与预算；模型请求改由纯 Node 子进程发出，再经父进程逐个执行白名单工具。子进程不加载 DSH、不加载插件，因此也不经过宿主进程内的 billion-context 拦截；它每次用 `s2WorkerBaseUrl` 发 OpenAI 兼容 `chat/completions`（默认不启用、不自动切换现有配置）。密钥只在子进程环境变量中按 `s2WorkerApiKeyEnv` 读取，不写入 stdout、日志或模型请求体；密钥环境变量缺失会显式失败。实际模型名仍取 S2 角色路由，请求窗口预算按对应路由计算，`maxOutput` 为本次调用输出上限。父进程为本次请求做本地上下文裁剪（按 assistant 轮整组移出旧轮次，必要时截断旧工具输出，不删任务台账），模型每轮返回的 tool_calls 按序执行，`memory_report` 成功后台账立即转为已收尾，同批后续工具不执行，也不再发模型请求；没有工具调用时最多补推 3 次，总轮数默认上限 64（`s2WorkerMaxSteps`）。每次请求前检查护栏，返回后必须记入实际 usage；模型未返回 usage 时按输入估算加满额输出保守记账并停轮，不能当作零费用。worker 是单次请求子进程，仍复用 S2 角色路由、工具白名单与台账；已通过离线/本地 HTTP 合成响应及 2026-12-24 隔离合成资料的真实模型验收（见下），默认仍为 `dsh`，未切换 live profile。
-- **自适应上下文压缩（只用 DSH 内置）**：插件的 bundle patch 启用 DSH 自带 `@deepseek-ai/dsh-compaction-basic`，配置 `auto:false`（不注册第二条全局自动路径）、`thresholdRatio:0.75`、`headroomTokens:0`、`maxTokens:4096`、`retainRatio:0.16`；本包自身不依赖第三方 `dsh-auto-compact`。插件在自身 `agent/pre-step` 监听中只处理 `tluo-memory-task-v1-*` 会话，调用内置 `compaction.compactIfNeeded`；阈值由内置引擎按本次实际路由的 `contextWindow` 与输出预留计算，所以会话整理用 32K 小模型、全库/工作区用 1M 模型时使用同一套策略，owner 改配后下一任务自动按新窗口生效，不写死模型名。该策略覆盖 32K 及以上窗口；摘要消耗按 `compact` 入账。服务不可用或压缩失败时 fail-open，不阻断整理；若失败是 billion-context 的 `dsh_compaction_refused`/`bili_final` 终态拒绝，则对当前任务 agent 熔断，后续 pre-step 不再重试原生压缩。主对话不被本钩子接管，继续由 DSH preset 与已安装的 `dsh-auto-compact` 管理；**支持两者共存、不要求移除 `dsh-auto-compact`**。共存时两者触发同一个 DSH 内置引擎，不引入第二套压缩器；根后端策略以本包 patch 为准，因此需保持本包在 bundles 中后应用（当前安装顺序满足）。billion-context 的 DSH 插件在 v0.1.219 全局拦截模型请求，没有按会话/前缀排除的配置开关；要让它完全不接管 S2，只能全局停用/移除它或使用不加载它的独立运行环境。保留它时由它负责该 lane 的 wire 压缩，DSH 原生压缩的终态拒绝由上述熔断止损。
+- **自适应上下文压缩（只用 DSH 内置）**：插件的 bundle patch 启用 DSH 自带 `@deepseek-ai/dsh-compaction-basic`，配置 `auto:false`（不注册第二条全局自动路径）、`thresholdRatio:0.75`、`headroomTokens:0`、`maxTokens:4096`、`retainTail:true`、`retainRatio:0.16`；本包自身不依赖第三方 `dsh-auto-compact`。插件在自身 `agent/pre-step` 监听中只处理 `tluo-memory-task-v1-*` 会话，调用内置 `compaction.compactIfNeeded`；压力阈值由内置引擎按本次实际路由的窗口 `W` 计算：`floor(min(W × 0.75, W − 0)) = floor(0.75 × W)`，请求输出预留不移动触发点。`retainTail:true` 让最近的原始消息按 `floor((W − O) × 0.16)` 保留（`O` 为本次请求的输出上限），而不是只把近期对话写成文本引用；因此这里的 `retainRatio` 实际生效，`quoteRatio`/`quoteTokens` 不再用于本策略。会话整理用 32K 小模型、全库/工作区用 1M 模型时使用同一套比例策略，owner 改配后下一任务自动按新窗口生效，不写死模型名。该策略覆盖 32K 及以上窗口；摘要消耗按 `compact` 入账。服务不可用或压缩失败时 fail-open，不阻断整理；若失败是 billion-context 的 `dsh_compaction_refused`/`bili_final` 终态拒绝，则对当前任务 agent 熔断，后续 pre-step 不再重试原生压缩。主对话不被本钩子接管，继续由 DSH preset 与已安装的 `dsh-auto-compact` 管理；**支持两者共存、不要求移除 `dsh-auto-compact`**。共存时两者触发同一个 DSH 内置引擎，不引入第二套压缩器；根后端策略以本包 patch 为准，因此需保持本包在 bundles 中后应用（当前安装顺序满足）。billion-context 的 DSH 插件在 v0.1.219 全局拦截模型请求，没有按会话/前缀排除的配置开关；要让它完全不接管 S2，只能全局停用/移除它或使用不加载它的独立运行环境。保留它时由它负责该 lane 的 wire 压缩，DSH 原生压缩的终态拒绝由上述熔断止损。
 - **工具**：对话 agent 可用的 `memory_write`、`memory_search`、`memory_get`、`memory_use` 等；S2 角色共用 15 个整理工具（`memory_search`、`memory_get`、`memory_source`、`memory_save`、`memory_update`、`memory_merge`、`memory_split`、`memory_question`、`memory_forget`、`memory_confirm`、`memory_dismiss`、`memory_close_candidate`、`memory_report`、`memory_b_plan`、`memory_feedback`），运行时按角色白名单限制（集成测试捕获的 idle 角色可用工具为 13 个），并在任务作用域安装执行前 guard：即使 CUA 等插件后注册的工具仍出现在模型工具表里，实际调用也会被拒绝且不执行。worker 路径只向模型暴露同一角色白名单内的工具规格，调用先在父进程校验名称再执行；已收尾后写工具直接拒绝。待处理候选在提示里用本次任务的短编号 `C1`、`C2`…列出；`memory_close_candidate` 与 `memory_source(candidateId=…)` 直接接受短编号，并兼容旧的完整 id、漏/重复 `cand-` 前缀和唯一的前缀截短，找不到时明确返回未关闭，避免模型抄随机 id 后反复空转。`memory_report` 成功记录一次后，下一个 `agent/pre-step` 只取消本次 S2 任务 agent，阻止继续请求模型；worker 路径在成功当下停止执行后续写工具且不再发轮次；重复调用直接报错，收尾取消仍按 completed 归类。`memory_dismiss` 只结清未结审查结论，零条命中时明确报错而不是“成功判掉 0 条”。`memory_source` 在同一任务台账内对尚未读完的相同会话/区间的重复读取返回“已读到哪里、下一页游标”的短进度，不重发已返回整页；所有页读完后的重复读取才返回已读短回执。每页是否实际返回与是否完成都以持久游标为准，**不再以压缩事件为缓存版本**：成功的上游压缩不会清掉已读记录，重建 agent 也沿用同一运行台账。有副作用的工具把成功回执、已关候选、已改记忆与已读段记入 `runs.ledger`；重复同一调用直接返回原回执而不二次写库（`memory_update` 不做参数回放，仍只在值真变化时写入并允许有意改回）。动态系统提示从台账输出已收尾/改动数、已关与未关候选、已读段数及成功操作数，模型不必从被压缩的对话里回忆进度。设置面板通过宿主桥 `/api/tluo-memory/rpc` 调用 `dashboard`、`config.save`、`models.list`、`ui.entryState`、`runs.list` 等白名单动作。
 - **反馈、强化与遗忘**：反馈记录曝光/读取/采用与 idle 判定；按反馈调整 salience，低质量自动举旗；到期自动遗忘由独立每日巡检执行（`s2ForgetSweepEnabled`，默认开，纯程序不调用模型），只清理满足条件的非人工派生记忆，墓碑不含正文、摘要、关键词。A1 的 owner 两态自评以 `source='owner'`、`sessionId='owner-panel'`、稳定 id `fbo:<memoryId>` 写进 `feedback`（`kind='judged'`，有用 0.7 / 没用 0.3），每条记忆只有一行、改评覆盖同一行；它不写记忆正文或版本，不进入 `aggregateFeedbackStats`、自动强化、举旗或晋升，也不会被 `foldFeedback` 折叠掉；删除记忆时和其他反馈一起级联清理。
 - **人工保护**：`origin='owner'` 的原文、摘要、关键词与归属不可被 agent 改写、合并、拆分、归档或删除；人工与系统的合并必须由 owner 在面板批准。需要拆分人工记忆时，整理 agent 只能经 `memory_split` 提交一条 `pending` 拆分申请（同源同版本/指纹，待审不重复；首版只允许原样 2–20 份草稿），owner 在面板批准或驳回；系统记忆仍可像以前一样直接拆分。批准走持久意图与预分配的新条 id，崩溃后可继续收尾且不重复创建；源记忆已被改过或申请校验失败即拒绝应用，原记忆不变。
@@ -193,6 +193,7 @@ Start-Process -Wait -PassThru 'D:\software\DeepSeek Harness\DeepSeek Harness.exe
 - B4 跨运行断点续跑与 A3 运行页入口（2026-12-28，已提交 `7d47432`；真实 GUI 视觉与人工续跑操作仍待验收）：最终离线全量通过：`unit` 132 断言、`audit-core` 31 项、`audit-lifecycle` 55 项、`audit-ui` 43 组、`ui-client` 30 组；B4 专项 `audit-b4-core` 31 项、`audit-b4-wal` 23 项、`audit-b4-resume` 12 项、`audit-b4-wal-recovery` 11 项；真实子进程四阶段 `audit-b4-cross-process` 通过（写库前中断→新进程对账并续第 2 次尝试；已报告但未收尾→新进程完成收尾且不再调模型、旧 attempt 写入被拒）。Electron Node 24.22.3 带 asar loader 重跑 `e2e`、`plugin-smoke`、`s2-run`、`compaction-engine` 均退出码 0（日志 `.selftest/v16-b4-final/`）。独立只读复核无阻断/高危问题；其修订已关闭 `reported` 可被清理降级为 `interrupted`、已存在 intent 被启动对账绕过的两处高危，并补写前意图长度/崩溃循环回归。最终护栏语义为：成功落盘的 `memory_report` 保持 `completed`，若同一 attempt 随后采样到超额用量，只标 `runs.ledger`/run 的 `guardPaused`、暂停后续调用并按既有自动退避/熔断记账，不把已完成报告改成另一终态。`s2-run` 旧断言随 D1 口径更新：未调用 `memory_report` 的 agent 结束记为 `interrupted`（可续），不再伪装为 `completed`。已知限制：`memory_update` 的结果已写入记忆但回执未落盘时，恢复以库内值为准，不重放同参更新，计数归属可能略少；写前意图与业务写之间依赖单宿主单写者前提，不提供跨宿主互斥；`unknown`/冲突需要核对时停在 `needs-review`，owner 可核对后继续或放弃，不自动放行；模型已花 token 不保证退回。运行页新增中断、待核对、护栏确认与继续操作已有离线交互覆盖，真实 Electron 面板视觉与人工续跑操作仍待验收。
 - **真实模型隔离自测记录（2026-12-24）**：使用 `D:\agent\memory\.selftest\dsh-home` 作为独立 `DSH_HOME`、独立 `selftest` profile 和合成记忆数据；未修改 live profile/存储，未启用自动触发。默认 `s2Executor=dsh` 通过真实 DSH headless CLI 和后端模型 `magpie/group/free` 跑通：隔离 `runs` 中的 idle 运行 `run-my1nb167-sa7q5l` 以 3 次真实模型请求完成（`memory_get`、`memory_b_plan`、`memory_report`，共 25549 tokens），停止后无额外请求，`runs.ledger.phase=reported`、`taskSessionId` 非空，报告内容与持久回执一致；自动候选链在该隔离库另生成了 3 条已审计候选和对应记忆，S2 正确识别无需重复写入。`s2Executor=worker` 由脚本 `D:\agent\memory\.selftest\real-worker-idle.mjs` 用合成候选调用真实后端模型、真实纯 Node 子进程与真实工具/台账：运行 `run-my1mt8x6-221v14` 经 6 次请求完成并计费 40327 tokens（`memory_search+memory_source`、`memory_save`、`memory_update`、`memory_close_candidate`、`memory_b_plan`、`memory_report` 各一次），写入一条置信度 0.9 的合成记忆，关闭 C1/audited 与 C2/rejected 两条候选并建立一条 B 计划；`runs.ledger` 有 4 个写/计划成功回执、2 条已关候选、1 条已读原文、最后为 `reported`，无持久化错误，真实响应报告后未再请求。自测发现并修复了默认 DSH 路径的四个问题：待处理候选在上游审计后未自动触发 idle（现自动入队）；新台账 `taskSessionId` 默认空串覆盖运行会话（现补正并保留既有非空值）；默认 DSH 工具覆盖层暴露的候选短编号/序号与底层事件指针口径不同（现统一规范化）；长原文第一页的 `nextCursor` 初版仅在工具程序返回值里、没进入模型可见的工具结果，导致模型无法续读且重复首读会再次灌整段（现 `render` 附加续读提示，重复未完成读取只回报已读进度与下一页游标）。针对最后一项，另用隔离 `dsh-home-p2` 写入合成长规范原文并预置一条 `pending` 合成候选（只测 S2 分页，不代表自动识别该文），经真实 headless DSH CLI 与真实 `magpie/group/free` 复跑：`run-my1qefny-6pfk53` 在 6 次请求、111416 tokens 内完成，两次 `memory_source` 分别读第 1、2 页，随后 `memory_save`、`memory_update`、`memory_b_plan`、`memory_close_candidate`、`memory_report` 各实际执行；落盘原文记忆 2315 字、候选转 `audited`、台账 `phase=reported`、报告后 hook 中止任务且运行保持 `completed`。详细结果保存在 `D:\agent\memory\.selftest\real-worker-idle-result.json` 与 `D:\agent\memory\.selftest\dsh-real-3.log`；隔离 p2 记录见 `D:\agent\memory\.selftest\dsh-page-run4.out`；隔离自测未验证自动定时触发、GUI 面板操作或线上配置切换。
 - 目录：`src/` 宿主实现（config、config-meta、llm、hooks、store、ui-bridge、s2/、recall/、tools/ 等）；`client.js` 浏览器面板与样式；`cordis.patch.yml` 插件包声明；`test/` 测试。无构建产物，修改后直接跑测试。
+- `0.2.0-beta.2` 的 DSH `0.4.0-rc.1` 兼容性验证（2026-12-29）：离线 `unit` 132 条断言、`audit-core` 31、`audit-lifecycle` 55 条断言、`audit-ui` 43 组、`ui-client` 30 组，以及 B4 核心 31、WAL 23/23、恢复 12 和 WAL 恢复 11/11 全通过；Electron 运行时 `e2e`、`plugin-smoke`、`s2-run`、`compaction-engine` 和真实四进程 `audit-b4-cross-process` 均通过。详细范围见 [`doc/changelog.md`](doc/changelog.md#020-beta2--兼容性修订2026-12-29)。
 
 ### 维护者注意事项
 

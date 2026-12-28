@@ -1,13 +1,13 @@
 # 开发与测试
 
-> 适用版本：`0.2.0-beta.1`。本文面向维护者与贡献者，说明技术栈、仓库结构、本地验证方式、改动约定和文档维护流程。用户侧操作见[用户指南](user-guide.md)，行为与设计见[架构说明](architecture.md)，逐项配置见[配置参考](configuration.md)。
+> 适用版本：`0.2.0-beta.2`。本文面向维护者与贡献者，说明技术栈、仓库结构、本地验证方式、改动约定和文档维护流程。用户侧操作见[用户指南](user-guide.md)，行为与设计见[架构说明](architecture.md)，逐项配置见[配置参考](configuration.md)。
 
 ## 技术栈与运行要求
 
 | 方面 | 约定 |
 |---|---|
 | 模块形态 | 裸 ESM（`package.json` 的 `"type": "module"`），**无构建、无转译、无打包**；修改源码后直接运行测试即可 |
-| 宿主 | DeepSeek Harness（DSH）插件，`engines.dsh` 声明 `^0.3.0-rc.4`；当前已在 DSH `0.3.0-rc.4` / `0.3.0-rc.5` 上核对过相关行为 |
+| 宿主 | DeepSeek Harness（DSH）插件，`engines.dsh` 声明 `^0.4.0-rc.1`；当前已在 DSH `0.4.0-rc.1` 上核对过相关行为。DSH 0.3.x 请使用 `0.2.0-beta.1`；升级宿主后要先同步 `package.json`、`package-lock.json` 与文档中的范围并重新验证，不能依赖版本豁免 |
 | Node 版本 | `engines.node` 声明 `>=20`，这是运行插件代码的最低要求；**测试运行时版本另有要求**，见下表 |
 | 运行时依赖 | 只有 `zod`（`^3.25.76`）。`@deepseek-ai/cordis`、`@deepseek-ai/dsh-llm`、`@deepseek-ai/dsh-storage-domain`、`@deepseek-ai/dsh-tools`、`@deepseek-ai/schemastery` 是 `optional` 的 peer 依赖，由已安装的 DSH 提供，仓库不复制宿主包 |
 | 测试依赖 | 没有 `devDependencies`，没有 `scripts` 段（没有 `npm test`、`npm run build`、`npm run lint` 之类的脚本）。测试直接用 `node test/<文件名>.mjs` 运行 |
@@ -81,7 +81,7 @@ tluo-memory/
 | `e2e.mjs` | 离线，需 zstd | S1 端到端冒烟：用真实会话日志离线重放 + 假 llm/storage，不联网、不调模型 |
 | `plugin-smoke.mjs` | 宿主 Electron Node | 离线插件装载冒烟：用假的最小 `ctx` 把真实插件 `apply` 起来（需 asar loader） |
 | `s2-run.mjs` | 宿主 Electron Node | S2 主流程离线集成测试：不接真模型/真宿主存储，但用真实 Cordis/ToolsService 与 `defineTool`（需 asar loader） |
-| `compaction-engine.mjs` | 宿主 Electron Node | 对真实已安装的 `BasicCompactionEngine` 的策略契约验证，不调模型（需 asar loader） |
+| `compaction-engine.mjs` | 宿主 Electron Node | 对真实已安装的 `BasicCompactionEngine` 做策略契约验证：解析后配置必须启用 `retainTail:true`、`retainRatio:0.16` 等；不调模型（需 asar loader） |
 | `asar-loader.mjs` | 测试辅助 | ESM 解析钩子：把 `@deepseek-ai/*` 和 `zod` 解析到 `app.asar` 内的宿主安装位置 |
 | `ab.mjs` | 维护者脚本 | S1 的 A/B 对照验证：`--dry` 用物料估算 token 不调模型；`--live` 会真实调用模型并产生用量，**不属于默认测试套件** |
 
@@ -219,7 +219,7 @@ foreach ($t in 'e2e', 'plugin-smoke', 's2-run', 'compaction-engine', 'audit-b4-c
 
 维护规则：
 
-- **版本口径一致**：每篇文档开头写明适用版本（当前 `0.2.0-beta.1`）；发布或升版本时统一更新各文档开头与 README。正式版前接口、配置与存储结构可能调整，文档不要写成永久承诺。
+- **版本口径一致**：每篇文档开头写明适用版本（当前 `0.2.0-beta.2`）；发布或升版本时统一更新各文档开头与 README。正式版前接口、配置与存储结构可能调整，文档不要写成永久承诺。
 - **索引**：新增、重命名或删除 `doc/` 下文件时，同步更新 [doc/README.md](README.md) 的表格与「按任务查找」中的锚点链接，并检查根 [README](../README.md) 的文档入口是否仍指向存在的文件。`doc/` 随 npm 包发布（见 `package.json` 的 `files`），但安装后的用户仍主要从 README 进入，因此关键操作与边界仍要在 README 保留入口或摘要。
 - **新功能要同步更新哪些文档**（按改动类型对照）：
 

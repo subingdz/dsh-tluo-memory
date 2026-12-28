@@ -5,7 +5,7 @@
  * `compaction` 服务完成（`@deepseek-ai/dsh-compaction-basic`）；本插件只做两件事：
  *  1) 只在 S2 自建的一次性任务会话上触发，不接管主对话或用户的其它 agent；
  *  2) 每个步骤前调用内置 `compactIfNeeded`，由内置引擎按本次路由的
- *     `contextWindow`、输出预留和 token 水位决定是否压缩。
+ *     `contextWindow` 与 token 水位决定是否压缩；请求输出预留不移动压力阈值。
  *
  * 根压缩后端的 `auto` 必须关闭，避免它又给其它会话装一份自动监听；S2 也不依赖
  * 第三方的 `dsh-auto-compact` 触发器。服务不存在时 fail-open：不压缩、不拦主流程。
@@ -15,16 +15,21 @@ import { isTaskSessionId } from './mid.js'
 
 /**
  * 写入 bundle patch 的 DSH 内置压缩策略。所有模型共用同一份窗口比例策略；
- * 不写死模型名或具体窗口。绝对 headroom 始终为 0，避免它在一个更小的窗口上
- * 把压力预算吃完；压力阈值仍由内置引擎按真实 `contextWindow` 计算，摘要输出
- * 上限和保留比例是跨窗口的安全上限。该组数值覆盖 32K 及以上的模型窗口；
- * 摘要请求本身也要容纳当前上下文和输出上限，更小窗口需要另行评估。
+ * 不写死模型名或具体窗口。绝对 headroom 始终为 0，避免默认 32768 的 headroom
+ * 在一个更小的窗口上把压力预算吃完；压力阈值始终为
+ * `floor(min(W × thresholdRatio, W − headroomTokens))`，与输出预留无关。
+ * `retainTail: true` 是 DSH 0.4 保留最近原文的必要开关（默认点仅把近期对话摘成
+ * 文本引用）；原始近期消息预算为 `floor((W − O) × retainRatio)`，其中 O 是本次
+ * 路由请求的输出预留。摘要输出上限与原文尾预算都是跨窗口的安全上限。该组数值
+ * 覆盖 32K 及以上的模型窗口；摘要请求本身也要容纳当前上下文和输出上限，更小窗口
+ * 需要另行评估。
  */
 export const S2_COMPACTION_POLICY = Object.freeze({
   auto: false,
   thresholdRatio: 0.75,
   headroomTokens: 0,
   maxTokens: 4096,
+  retainTail: true,
   retainRatio: 0.16,
 })
 

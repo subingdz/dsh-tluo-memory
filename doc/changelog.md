@@ -1,6 +1,29 @@
 # 版本发布说明
 
-> 本页记录面向使用者的版本变化、升级注意事项和验证范围。当前版本：`0.2.0-beta.1`。
+> 本页记录面向使用者的版本变化、升级注意事项和验证范围。当前版本：`0.2.0-beta.2`。
+
+## 0.2.0-beta.2 — 兼容性修订（2026-12-29）
+
+本版是针对 DSH `0.4.0-rc.1` 的兼容性修订。记忆功能、面板交互、存储 schema（version 9 / 14 表）和插件配置项均与 `0.2.0-beta.1` 相同，不需要数据迁移。
+
+### 兼容性修复
+
+- 将 `package.json` 的 `engines.dsh` 由 `^0.3.0-rc.4` 更新为 `^0.4.0-rc.1`。DSH 0.4 会拒绝运行时不兼容的旧声明，升级后本包可以被新宿主接受（`0.2.0-beta.1` 在 DSH `0.4.0-rc.1` 上显示 `incompatible-version`）。
+- 已对照 DSH 0.4 的升级说明核对插件使用的宿主接口：插件已使用 `ctx.agents.create()`，不使用被迁移的 `ctx.timer`；运行链路与压缩配置在 DSH `0.4.0-rc.1` 的运行时上通过回归。
+- 校准 S2 使用内置压缩的策略以符合 DSH 0.4 语义：显式设置 `retainTail:true`，改为按 `retainRatio:0.16` 保留最近的原始消息，而不是采用默认的文本引用；压力阈值按 `floor(min(W × thresholdRatio, W − headroomTokens))` 计算，请求输出预留只影响原文尾预算。该修订不改插件对外配置项或存储。
+- `package-lock.json` 中的版本与引擎范围同步更新；没有新增运行时依赖或构建步骤。
+
+### 验证范围
+
+- 离线（2026-12-29）：`unit` 132 条断言、`audit-core` 31、`audit-lifecycle` 55 条断言、`audit-ui` 43 组、`ui-client` 30 组；B4 续跑核心 31、WAL 23/23、续跑恢复 12、WAL 恢复 11/11，全部通过。
+- 在 DSH `0.4.0-rc.1` 自带 Electron 运行时上，`e2e`、`plugin-smoke`、`s2-run`、`compaction-engine`、真实四进程 `audit-b4-cross-process` 全部通过。真实四进程场景覆盖强杀后原 run 被新进程续跑、旧 attempt 被 fencing 拒绝，以及已报告但未完成的运行只收尾而不重复调用模型。
+- 本机 DSH desktop profile 的插件清单已识别到 `dsh-tluo-memory@0.2.0-beta.2`、`enabled=true` 且列出 `tluo-memory` 入口，不再报告 `incompatible-version`。真实 Electron GUI 的全量人工验收、`idle`/`timer` 长期自动整理和长时间反馈强化闭环仍属于后续使用验证范围。
+
+### 升级与安装
+
+- 从 `0.2.0-beta.1` 升级无需迁移记忆数据；升级前仍建议备份 DSH profile 与记忆存储。
+- 插件市场或桌面端安装 `dsh-tluo-memory@0.2.0-beta.2`；命令行可使用 `dsh plugin --profile web add dsh-tluo-memory@0.2.0-beta.2`（以实际 DSH 版本的包管理命令为准）。
+- **仍在使用 DSH 0.3.x 时不要升级到本版**：继续固定 `dsh-tluo-memory@0.2.0-beta.1`。`0.2.0-beta.2` 只声明并验证 DSH `0.4.0-rc.1`。
 
 ## 0.2.0-beta.1 — 第二个公开预览版（2026-12-29）
 
@@ -56,4 +79,4 @@ dsh plugin --profile web add dsh-tluo-memory@0.2.0-beta.1
 
 ## 0.1.0-beta.1 — 首个公开预览版
 
-首个 Beta 确立了长期记忆的基本链路：会话捕获、S1 审核、S2 合并整理、三层召回、人工记忆保护、面板基础管理、合并审批与遗忘清理。当时自动整理默认关闭，运行中断后的恢复、双语界面与 owner 自评尚未提供。此历史条目仅用于理解版本差异，旧版的问题修复与变更以上述 `0.2.0-beta.1` 为准。
+首个 Beta 确立了长期记忆的基本链路：会话捕获、S1 审核、S2 合并整理、三层召回、人工记忆保护、面板基础管理、合并审批与遗忘清理。当时自动整理默认关闭，运行中断后的恢复、双语界面与 owner 自评尚未提供。此历史条目仅用于理解版本差异，旧版的问题修复与变更以最新版本的发布说明为准。

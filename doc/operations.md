@@ -1,12 +1,12 @@
 # 运维手册：部署、运行与故障处理
 
-本文档与 `dsh-tluo-memory` 0.2.0-beta.1 的源码核对，核对日期为 2026-12-28。运行原理见[架构说明](architecture.md)，全部配置键与默认值见[配置参考](configuration.md)，用户操作见[用户指南](user-guide.md)，数据边界见[隐私与安全](privacy-and-security.md)。
+本文档与 `dsh-tluo-memory` 0.2.0-beta.2 的源码核对，核对日期为 2026-12-29。运行原理见[架构说明](architecture.md)，全部配置键与默认值见[配置参考](configuration.md)，用户操作见[用户指南](user-guide.md)，数据边界见[隐私与安全](privacy-and-security.md)。
 
 ## 1. 部署前置与安装验收
 
 ### 1.1 环境前置
 
-- **宿主**：这是一个 DeepSeek Harness（DSH）插件包，声明的宿主版本范围为 `dsh ^0.3.0-rc.4`，同时依赖宿主的 `@deepseek-ai/cordis`、`dsh-llm`、`dsh-storage-domain`、`dsh-tools` 与 `schemastery` 服务；包声明的 Node 版本为 `>= 20`。
+- **宿主**：这是一个 DeepSeek Harness（DSH）插件包，声明的宿主版本范围为 `dsh ^0.4.0-rc.1`（已在 `0.4.0-rc.1` 验证；仍使用 DSH 0.3.x 时请继续使用 `0.2.0-beta.1`），同时依赖宿主的 `@deepseek-ai/cordis`、`dsh-llm`、`dsh-storage-domain`、`dsh-tools` 与 `schemastery` 服务；包声明的 Node 版本为 `>= 20`。
 - **存储服务**：插件通过 `ctx.storageDomain.open` 打开名为 `tluo_memory` 的域。宿主未提供存储域服务或注入的任一服务缺失时，插件不会进入就绪状态；此时先检查 DSH 版本与插件是否启用，而不是改插件代码。
 - **模型路由**：S1 的检测、审核、核对与 S2 各角色都需要可用的模型路由。可以留空使用宿主默认路由，也可以在配置中为各角色单独指定 provider/model；具体键见[配置参考](configuration.md)。
 - **无需额外基础设施**：不需要数据库、向量服务或外部进程。只有主动把 `s2Executor` 切到 `worker` 时才需要 OpenAI 兼容端点与密钥环境变量，见第 4.5 节。
@@ -14,12 +14,12 @@
 
 ### 1.2 安装与启用
 
-通过所用 DSH 发行版提供的插件安装与配置入口安装 `dsh-tluo-memory@0.2.0-beta.1`。包内 `cordis.patch.yml` 与 `client.js` 由宿主按 `dsh.bundle` 声明加载；不同 DSH 版本的安装命令与 profile 位置不同，本文不给出未经核对的命令行。
+通过所用 DSH 发行版提供的插件安装与配置入口安装 `dsh-tluo-memory@0.2.0-beta.2`。包内 `cordis.patch.yml` 与 `client.js` 由宿主按 `dsh.bundle` 声明加载；不同 DSH 版本的安装命令与 profile 位置不同，本文不给出未经核对的命令行。
 
 安装后核对：
 
 1. 插件配置中 `enabled` 为真（默认 `true`）。它为假时 `apply` 直接返回，S1、S2、面板、遗忘巡检全部不装配。
-2. 宿主插件列表显示的版本与包内 `package.json` 的 `version` 一致（`0.2.0-beta.1`）。
+2. 宿主插件列表显示的版本与包内 `package.json` 的 `version` 一致（`0.2.0-beta.2`）。
 3. 面板入口：`uiSidebarEntry` 默认开启；库里另有 `uiSettingsEntry`（默认关闭）用于在设置页放置入口。即使两个开关都关闭，插件详情页的插件配置行入口仍然存在，可从这里打开面板。
 4. 记忆数据由宿主存储服务落地在 DSH 的数据目录中，具体路径取决于部署，本文不写死路径，也不要手工创建或编辑域文件。
 
