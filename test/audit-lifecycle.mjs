@@ -971,7 +971,10 @@ function withFastTimers(fn) {
   const real = globalThis.setTimeout
   globalThis.setTimeout = (cb, ms, ...args) => {
     let delay = ms
-    if (ms === 60000) delay = 40
+    // Keep the scheduler's 60s outer timeout short without racing the
+    // fixture's real async work; 40ms occasionally expired before tidy began
+    // under load, while every assertion here still finishes quickly at 500ms.
+    if (ms === 60000) delay = 500
     else if (ms === 250) delay = 5
     return real(cb, delay, ...args)
   }

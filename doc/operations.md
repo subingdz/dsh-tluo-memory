@@ -1,6 +1,6 @@
 # 运维手册：部署、运行与故障处理
 
-本文档与 `dsh-tluo-memory` 0.1.0-beta.1 的源码核对，核对日期为 2026-12-28。运行原理见[架构说明](architecture.md)，全部配置键与默认值见[配置参考](configuration.md)，用户操作见[用户指南](user-guide.md)，数据边界见[隐私与安全](privacy-and-security.md)。
+本文档与 `dsh-tluo-memory` 0.2.0-beta.1 的源码核对，核对日期为 2026-12-28。运行原理见[架构说明](architecture.md)，全部配置键与默认值见[配置参考](configuration.md)，用户操作见[用户指南](user-guide.md)，数据边界见[隐私与安全](privacy-and-security.md)。
 
 ## 1. 部署前置与安装验收
 
@@ -14,12 +14,12 @@
 
 ### 1.2 安装与启用
 
-通过所用 DSH 发行版提供的插件安装与配置入口安装 `dsh-tluo-memory@0.1.0-beta.1`。包内 `cordis.patch.yml` 与 `client.js` 由宿主按 `dsh.bundle` 声明加载；不同 DSH 版本的安装命令与 profile 位置不同，本文不给出未经核对的命令行。
+通过所用 DSH 发行版提供的插件安装与配置入口安装 `dsh-tluo-memory@0.2.0-beta.1`。包内 `cordis.patch.yml` 与 `client.js` 由宿主按 `dsh.bundle` 声明加载；不同 DSH 版本的安装命令与 profile 位置不同，本文不给出未经核对的命令行。
 
 安装后核对：
 
 1. 插件配置中 `enabled` 为真（默认 `true`）。它为假时 `apply` 直接返回，S1、S2、面板、遗忘巡检全部不装配。
-2. 宿主插件列表显示的版本与包内 `package.json` 的 `version` 一致（`0.1.0-beta.1`）。
+2. 宿主插件列表显示的版本与包内 `package.json` 的 `version` 一致（`0.2.0-beta.1`）。
 3. 面板入口：`uiSidebarEntry` 默认开启；库里另有 `uiSettingsEntry`（默认关闭）用于在设置页放置入口。即使两个开关都关闭，插件详情页的插件配置行入口仍然存在，可从这里打开面板。
 4. 记忆数据由宿主存储服务落地在 DSH 的数据目录中，具体路径取决于部署，本文不写死路径，也不要手工创建或编辑域文件。
 

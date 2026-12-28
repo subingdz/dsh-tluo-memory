@@ -1,6 +1,6 @@
 # 配置参考
 
-> 适用版本：`0.1.0-beta.1`。本页按 [`src/config-meta.js`](../src/config-meta.js) 与 [`src/config.js`](../src/config.js) 的当前定义整理，并与面板「运行配置」使用同一份元数据。共有 **62 个配置键、8 个分组**：58 个面板可见，4 个模型 Model 键由选择器成对写入。
+> 适用版本：`0.2.0-beta.1`。本页按 [`src/config-meta.js`](../src/config-meta.js) 与 [`src/config.js`](../src/config.js) 的当前定义整理，并与面板「运行配置」使用同一份元数据。共有 **62 个配置键、8 个分组**：58 个面板可见，4 个模型 Model 键由选择器成对写入。
 
 实际类型、默认值和最终校验以 `src/config.js` 与宿主 schema 为准；修改配置后如果文档未同步，请以面板和元数据为准，并更新本页。
 

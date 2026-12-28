@@ -2,7 +2,7 @@
 
 [![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-red.svg)](LICENSE)
 ![Status: Beta](https://img.shields.io/badge/status-beta-orange.svg)
-![Version](https://img.shields.io/badge/version-0.1.0--beta.1-blue.svg)
+![Version](https://img.shields.io/badge/version-0.2.0--beta.1-blue.svg)
 
 **给 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的长期记忆插件：记住该记住的，需要时想得起来。**
 
@@ -20,6 +20,7 @@ Tluo Memory 会从日常对话里提炼候选记忆，复核后才收下；之�
 | 安装检查、备份升级、成本与故障处置 | [运维与恢复](doc/operations.md) |
 | 怎么改代码、跑测试、更新配置元数据 | [开发与测试](doc/development.md) |
 | 当前 Beta 的范围、已知限制和许可证阅读提示 | [版本范围](doc/roadmap.md) · [许可证说明](doc/license.md) |
+| 这一版新增了什么、如何升级 | [版本发布说明](doc/changelog.md#020-beta1--第二个公开预览版2026-12-29) |
 
 ## 它能做什么
 
@@ -42,7 +43,7 @@ Tluo Memory 会从日常对话里提炼候选记忆，复核后才收下；之�
      dsh plugin --profile web add dsh-tluo-memory
      ```
 
-     锁定首个 beta：`dsh plugin --profile web add dsh-tluo-memory@0.1.0-beta.1`。
+     锁定本版 beta：`dsh plugin --profile web add dsh-tluo-memory@0.2.0-beta.1`。
 
    > DSH 桌面端由应用管理 profile，请从应用内安装。
 
@@ -69,9 +70,9 @@ Tluo Memory 会从日常对话里提炼候选记忆，复核后才收下；之�
 
 ## 项目阶段
 
-当前是 `0.1.0-beta.1` 首个公开预览版（Beta）。核心链路、面板、离线测试与真实宿主的基础验证已经完成；自动整理、长时间运行下的反馈闭环等仍需要更多真实使用验证。正式版前，接口、配置与存储结构可能调整，升级前建议备份 DSH profile 与记忆存储。
+当前是 `0.2.0-beta.1`，第二个公开预览版（Beta）。相对首个 Beta，补上了跨运行断点续跑与写前意图 WAL、中英双语面板、owner「有用 / 没用」反馈、人工记忆拆分审批、合一申请审批页、DSH 内审批轻提示与健康诊断。核心链路、面板、离线测试、Electron 运行时回归与真实四进程强杀恢复已验证；自动整理、长时间运行下的反馈闭环等仍需要更多真实使用验证。正式版前，接口、配置与存储结构可能调整，升级前建议备份 DSH profile 与记忆存储。
 
-详见[版本范围与已知限制](doc/roadmap.md)，其中包括尚未完成的真实 Electron GUI 人工验收、单宿主前提和不会自动重放的写操作。
+详见[版本发布说明](doc/changelog.md)与[版本范围与已知限制](doc/roadmap.md)，其中包括从 `0.1.0-beta.1` 升级的注意事项、仍需持续人工验收的部分、单宿主前提和不会自动重放的写操作。
 
 ## 社区收录
 
@@ -90,16 +91,16 @@ This project authorizes [DSH Plugin](https://dsh-plugin.org/) to list this repos
 
 ### 项目事实
 
-- 包名 `dsh-tluo-memory`，当前版本 `0.1.0-beta.1`，ESM（`"type": "module"`），许可证为自定义的 MITNC-1.0（`package.json` 声明 `SEE LICENSE IN LICENSE`，Copyright (c) 2026 subingdz；非 OSI 开源，详见 [LICENSE](LICENSE)）。
+- 包名 `dsh-tluo-memory`，当前版本 `0.2.0-beta.1`，ESM（`"type": "module"`），许可证为自定义的 MITNC-1.0（`package.json` 声明 `SEE LICENSE IN LICENSE`，Copyright (c) 2026 subingdz；非 OSI 开源，详见 [LICENSE](LICENSE)）。
 - 仓库：`https://github.com/subingdz/dsh-tluo-memory`；入口 `src/index.js`，客户端入口 `client.js`；`files` 仅发布 `src`、`client.js`、`doc`、`cordis.patch.yml`、`README.md`、`LICENSE`。
 - 运行要求：DSH `^0.3.0-rc.4`（当前在 `0.3.0-rc.4` 验证；`package.json` 顶层 `engines.dsh`），Node.js `>=20`。运行时依赖只有 `zod`（`^3.25.76`）；宿主包（Cordis、`@deepseek-ai/dsh-llm`、storage-domain、tools、schemastery）是可选 peerDependencies，由 DSH 提供。
 - 无构建步骤。宿主侧是原生 ESM；浏览器侧 `client.js` 使用 DSH 的 `window.__ModuleLoader__` 模块格式与 `React.createElement`，不依赖 JSX 打包。
-- 状态：首个公开 Beta（`0.1.0-beta.1`）早期预览。已验证 S1/S2 主链路、面板、入口开关、模型目录选择、离线单测与集成测试；仓库还包含 2026-12-20 的 Codex 报告复核与并发/生命周期修复（尚未另行发版）。`idle`/`timer` 自动整理、长期反馈强化闭环、部分级联删除场景仍需要更多真实运行验证。
-- 详细说明文档在仓库内 [`doc/`](doc/README.md)（用户指南、配置参考、架构、运维与恢复、隐私与安全、开发与测试、版本范围、许可证说明），随 npm 包发布；需求档案与历史过程文档由维护者在仓库外单独归档，不替代 `doc/`。本 README 保留速览和入口。
+- 状态：第二个公开 Beta（`0.2.0-beta.1`）。已验证 S1/S2 主链路、面板、入口开关、模型目录选择、离线单测、Electron 运行时回归、真实四进程强杀恢复，以及 `0.1.0-beta.1` 的 v8 单文件存储升级读取与 v9 重写。`idle`/`timer` 自动整理、长期反馈强化闭环、部分级联删除场景和真实 Electron GUI 的全面人工验收仍需要更多真实使用验证；`0.2.0-beta.1` 发布说明见 [`doc/changelog.md`](doc/changelog.md)。
+- 详细说明文档在仓库内 [`doc/`](doc/README.md)（用户指南、配置参考、架构、运维与恢复、隐私与安全、开发与测试、版本范围、许可证说明、版本发布说明），随 npm 包发布；需求档案与历史过程文档由维护者在仓库外单独归档，不替代 `doc/`。本 README 保留速览和入口。
 
 ### 安装与启用
 
-- 安装：`dsh plugin --profile web add dsh-tluo-memory`（锁定 beta：`dsh-tluo-memory@0.1.0-beta.1`），或在 DSH 应用内 **插件 → 添加插件** 搜索包名安装；桌面端 profile 由应用管理。安装后需要启用插件（应用内开关，或 `plugin_manager action=set_plugin target="include:tluo-memory" enabled=true`）。
+- 安装：`dsh plugin --profile web add dsh-tluo-memory`（锁定本版 beta：`dsh-tluo-memory@0.2.0-beta.1`），或在 DSH 应用内 **插件 → 添加插件** 搜索包名安装；桌面端 profile 由应用管理。安装后需要启用插件（应用内开关，或 `plugin_manager action=set_plugin target="include:tluo-memory" enabled=true`）。
 - 插件 ID 为 `tluo-memory`；DSH 配置中可能出现 `include:tluo-memory`。插件包声明在 `cordis.patch.yml`，不要同时保留手写的重复 `insert` 与 override，否则禁用 bundle 后显式条目仍可能运行。
 - 设置面板有三个入口：左侧栏「长期记忆」（`uiSidebarEntry`，默认开）、DSH 设置页「长期记忆」（`uiSettingsEntry`，默认关）、插件详情页行配置入口（始终保留的兜底）。入口状态由宿主桥 `ui.entryState` 提供，客户端约每 4 秒同步一次；页面隐藏时暂停轮询，桥失败时保留上次状态。
 - 保存配置由宿主校验并重启本插件；浏览器侧入口显隐会自动同步，无需刷新。如果手动修改了 `client.js`，需要确认客户端热重载/刷新；Host 侧 schema 变化必须重启 DSH 才完全生效。
