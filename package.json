@@ -3,7 +3,7 @@
   "version": "0.1.0-beta.1",
   "description": "Tluo Memory: layered long-term memory for DeepSeek Harness, with automatic capture, cross-session consolidation, tiered recall, and owner-controlled memory.",
   "type": "module",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "author": "subingdz",
   "repository": {
     "type": "git",

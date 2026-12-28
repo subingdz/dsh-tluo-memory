@@ -1,6 +1,6 @@
 # Tluo Memory
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-red.svg)](LICENSE)
 ![Status: Beta](https://img.shields.io/badge/status-beta-orange.svg)
 ![Version](https://img.shields.io/badge/version-0.1.0--beta.1-blue.svg)
 
@@ -53,7 +53,7 @@ Tluo Memory 会从日常对话里提炼候选记忆，复核后才收下；之�
 
 This project authorizes [DSH Plugin](https://dsh-plugin.org/) to list this repository and display its plugin information.
 
-本项目采用 [MIT License](LICENSE) 开源，版权归 `subingdz` 所有。欢迎通过 [GitHub Issues](https://github.com/subingdz/dsh-tluo-memory/issues) 反馈问题与建议。
+本项目采用 [MIT + NO CLAUDE License（MITNC-1.0）](LICENSE)，版权归 `subingdz` 所有。该许可证对除 Anthropic, PBC 及其关联方等排除对象以外的使用者授予 MIT 式权利，并明确保留针对排除对象的权利；它是 **source-available**，不是 OSI 开源许可证。第三方依赖仍遵循各自许可证。欢迎通过 [GitHub Issues](https://github.com/subingdz/dsh-tluo-memory/issues) 反馈问题与建议。
 
 <!-- AI-AGENT-GUIDE:START -->
 ## AI Agent 阅读区
@@ -153,8 +153,8 @@ node test/e2e.mjs        # S1 离线端到端冒烟（需 Node >= 24 的 zstd；
 
 ### 维护者注意事项
 
-- 改配置键时同步 `src/config.js`（schema/默认值）与 `src/config-meta.js`（面板元数据/分组），并更新单测中的键数、可见项与默认值对齐断言；再检查 README 的 61 键（57 个可见控件 + 4 个隐藏 Model 键）/8 组说明。
+- 改配置键时同步 `src/config.js`（schema/默认值）与 `src/config-meta.js`（面板元数据/分组），并更新单测中的键数、可见项与默认值对齐断言；再检查 README 的 62 键（58 个可见控件 + 4 个隐藏 Model 键）/8 组说明。
 - 改模型路由时同时检查 `src/llm.js` 的槽位表与 `MODEL_ROUTE_ALIASES`、`src/hooks.js` 的 S1 路由、`src/s2/{scan,merge,tidy,scheduler}.js` 的 S2 路由以及 `test/ui-client.mjs` 的模型选择交互测试。不要让全局路由意外影响主对话模型。
 - 入口开关、滚动样式、配置元数据都有 ui-client 回归断言；面板改动需保持 `client.js` 无构建、可直接被 `__ModuleLoader__` 加载。
-- 发布前请确认 git 工作区干净、未跟踪的本地探测脚本不被误提交，并核对 LICENSE 与 package.json 的 MIT 声明。
+- 发布前请确认 git 工作区干净、未跟踪的本地探测脚本不被误提交，并核对 LICENSE（MITNC-1.0）与 package.json 的自定义许可证声明（`SEE LICENSE IN LICENSE`）。
 <!-- AI-AGENT-GUIDE:END -->
