@@ -8,6 +8,19 @@
 
 Tluo Memory 会从日常对话里提炼候选记忆，复核后才收下；之后在合适的时机把相关记忆带回上下文，并在后台整理重复、冲突和过时的内容。所有记忆都保存在本机，人工写下的记忆由你掌控。
 
+## 详细文档
+
+更完整的使用步骤、配置字段和内部设计已经放进仓库的 [`doc/`](doc/README.md) 目录，README 只保留速览和入口：
+
+| 我想了解 | 文档 |
+|---|---|
+| 怎么用面板、批准申请、处理中断或调整语言 | [用户指南](doc/user-guide.md) |
+| 62 个配置键分别是什么意思、默认值和费用影响 | [配置参考](doc/configuration.md) |
+| 内部流程、数据表、续跑与安全边界 | [架构说明](doc/architecture.md) · [隐私与安全](doc/privacy-and-security.md) |
+| 安装检查、备份升级、成本与故障处置 | [运维与恢复](doc/operations.md) |
+| 怎么改代码、跑测试、更新配置元数据 | [开发与测试](doc/development.md) |
+| 当前 Beta 的范围、已知限制和许可证阅读提示 | [版本范围](doc/roadmap.md) · [许可证说明](doc/license.md) |
+
 ## 它能做什么
 
 - **越聊越懂你**：从真实对话中提炼长期有效的信息，而不是把整段聊天塞进上下文。
@@ -37,9 +50,11 @@ Tluo Memory 会从日常对话里提炼候选记忆，复核后才收下；之�
 
 面板里有 8 个页签：总览、记忆、置顶、申请审批、反馈观察、整理运行、遗忘清理、运行配置。合并与拆分申请统一显示在「申请审批」页签，各卡片带类型标签，可按「全部 / 合并 / 拆分」筛选，页签徽标合计待审批数量。面板顶部可切换「面板语言」：默认跟随宿主（先读 DSH 语言，读不到再按浏览器/系统语言，仍无法识别时用中文），也可选中文或 English；选择只保存在当前浏览器本地，只影响这块记忆面板，不修改 DSH 或系统语言，页签、按钮、提示、悬停/无障碍文本、日期和数字格式会一起更新。在「记忆」里可以查询全部记忆：按关键词、来源（owner / derived）、领域、项目范围键、时间、置信度、状态筛选，或用「只看置顶提示」切换到独立的置顶表（只读，管理仍在「置顶」页）；每条记忆单行省略展示，点「查看详情」打开悬浮窗看全文和元数据。详情弹窗的正文区可独立上下滚动。普通且仍活跃的记忆详情里，owner 可直接认可或标记不可信（可填写说明），一并调整置信度，修订正文、摘要、关键词，或经确认后永久删除该记忆；每次写入校验详情版本，冲突时刷新列表并要求重开详情后再操作。详情里还有「有用 / 没用」两态自评，可随时改评；它只记录 owner 的判断，不删除、不改正文，也不参与自动强化、举旗或晋升。已合并、已归档、已失效或已过时的人工记忆仍可查看和修订，但不再显示「有用 / 没用」。置顶提示详情保持只读。也可以在表格入口新建、编辑或永久删除人工记忆。查询表和只读置顶表共用分页，可选每页 5 / 10 / 20 条（默认 10），页脚显示页码、总条数和本页范围；更改筛选、切到置顶或改每页条数会回到第 1 页，刷新后条数减少会自动收拢到有效页。在「总览」点击记忆总览的数据框会跳到对应的记忆筛选或专页；这些数据框属于内容气泡，沿用宿主主题的背景、边框与语义文字颜色，不套用操作按钮配色。面板各页签向下滚动超过约 240 像素后，右下角出现「返回顶部」按钮，点击回到面板顶部。总览顶部逐项显示会话整理、工作区整理、全库整理当前是运行中/排队/空闲，以及各自最近一次**已结束**运行的持久结果（成功/部分完成/失败/已中断）与时间；重启后历史保留，进程重启时尚未收尾的旧运行标为“已中断”，不伪造结束时间。全库整理自动触发分页时，只在当前运行确实分成多批（总数至少 2）时标出「第 N / M 批」；当前状态与上次已结束结果的批次分别来自本次调度和该次运行记录，单批、旧记录或非法批次不显示，也不把其他手动触发的单次运行伪装成多批。面板的主要、普通、危险、禁用等操作按钮统一使用固定的淡蓝底、深蓝字配色，不依赖宿主主题的按钮颜色。在「运行配置」里为会话整理、工作区整理、全库整理选择 DSH 已配置的模型。
 
+> 更细的操作步骤与解释见[用户指南](doc/user-guide.md)，全部字段的默认值、范围与费用确认见[配置参考](doc/configuration.md)。
+
 「申请审批」中的拆分申请只处理系统整理 agent 对 **owner 人工记忆**提出的拆分草稿：agent 不能改写或直接拆分人工原文，只能提交拟拆成的各部分；owner 看到原记忆与每份草稿后批准或驳回，批准前原记忆保持不变。首版只能原样批准或驳回，不能在审批时编辑各部分；源记忆在申请后发生变化、已不存在或草案不合法时不能直接应用。批准后会生成各自的 owner 记忆（沿用原领域与范围），原条目保留为已拆分记录，原文不丢失；系统提炼的记忆仍由整理流程直接拆分，不走此审批。历史决定留在申请记录中，已决定的记录可删除，不影响记忆。合并申请仍可在批准前修订合并稿；两类历史按最近决定时间排在待审批项之后。
 
-审批提醒做在 DSH 窗口内，仅在 DSH 页面/进程存活时显示，不调用系统通知、不申请通知权限，也不随宿主的 `Notification` API 行为变化。设置里的「待审批轻提示」默认开启，可关闭；开启时客户端约每 4 秒读取一次仅含待审批合并/拆分标识、类型和创建时间的最小快照。有新申请时右下角出现倒计时约 8 秒的小弹框，随后渐隐为一条紧凑状态栏，点「全部已读」后消失，已读集合保存在当前浏览器本地；点击「去审批」会切到「申请审批」页。关闭后不再显示轻提示，已有待审批事实与页内徽标不受影响。完全退出 DSH 后不会提醒。
+审批提醒做在 DSH 窗口内，仅在 DSH 页面/进程存活时显示，不调用系统通知、不申请通知权限，也不随宿主的 `Notification` API 行为变化。设置里的「待审批轻提示」默认开启，可关闭；开启时客户端约每 4 秒读取一次仅含待审批合并/拆分标识、类型和创建时间的最小快照。有新申请时右下角出现倒计时约 8 秒的小弹框，随后渐隐为一条紧凑状态栏，点「全部已读」后消失，已读集合保存在当前浏览器本地；点击提示条（悬停/无障碍名称为「查看待审批申请」）会切到「申请审批」页。关闭后不再显示轻提示，已有待审批事实与页内徽标不受影响。完全退出 DSH 后不会提醒。
 
 > 自动整理默认关闭，不会在空闲时自行调用模型。手动整理和自动整理都会真实调用模型，开启前请留意用量与费用。
 
@@ -50,9 +65,13 @@ Tluo Memory 会从日常对话里提炼候选记忆，复核后才收下；之�
 - **不重复生效**：成功回执会记入运行台账；续跑时直接复用已完成调用的回执，不再次写入数据库或重复计入改动。写操作在落盘前先记下意图，重启后逐项核对实际结果。无法确认结果或存在冲突时，运行会停在「需要核对」，不自动重放这项写操作；owner 可在核对后继续，或放弃该运行。放弃会把运行标为失败并永久停止其未完成工作。
 - **边界**：续跑的防重复以同一时间只有一个宿主写入该份存储为前提；多开宿主同时操作同一存储可能越过此保证。网盘同步、手动复制 profile 或直接改动共享存储不在保护范围内。
 
+> 面板操作见图解式说明[用户指南 · 记忆](doc/user-guide.md#记忆)、[申请审批](doc/user-guide.md#申请审批)和[运行中断后的操作](doc/user-guide.md#运行中断后的操作)；模型路由与全部配置见[配置参考 · 模型路由怎么工作](doc/configuration.md#模型路由怎么工作)。中断处置、核对与备份步骤见[运维与恢复](doc/operations.md)。
+
 ## 项目阶段
 
 当前是 `0.1.0-beta.1` 首个公开预览版（Beta）。核心链路、面板、离线测试与真实宿主的基础验证已经完成；自动整理、长时间运行下的反馈闭环等仍需要更多真实使用验证。正式版前，接口、配置与存储结构可能调整，升级前建议备份 DSH profile 与记忆存储。
+
+详见[版本范围与已知限制](doc/roadmap.md)，其中包括尚未完成的真实 Electron GUI 人工验收、单宿主前提和不会自动重放的写操作。
 
 ## 社区收录
 
@@ -62,6 +81,8 @@ This project authorizes [DSH Plugin](https://dsh-plugin.org/) to list this repos
 
 本项目采用 [MIT + NO CLAUDE License（MITNC-1.0）](LICENSE)，版权归 `subingdz` 所有。该许可证对除 Anthropic, PBC 及其关联方等排除对象以外的使用者授予 MIT 式权利，并明确保留针对排除对象的权利；它是 **source-available**，不是 OSI 开源许可证。第三方依赖仍遵循各自许可证。欢迎通过 [GitHub Issues](https://github.com/subingdz/dsh-tluo-memory/issues) 反馈问题与建议。
 
+许可证的定位与阅读提示见[许可证说明](doc/license.md)。
+
 <!-- AI-AGENT-GUIDE:START -->
 ## AI Agent 阅读区
 
@@ -70,11 +91,11 @@ This project authorizes [DSH Plugin](https://dsh-plugin.org/) to list this repos
 ### 项目事实
 
 - 包名 `dsh-tluo-memory`，当前版本 `0.1.0-beta.1`，ESM（`"type": "module"`），许可证为自定义的 MITNC-1.0（`package.json` 声明 `SEE LICENSE IN LICENSE`，Copyright (c) 2026 subingdz；非 OSI 开源，详见 [LICENSE](LICENSE)）。
-- 仓库：`https://github.com/subingdz/dsh-tluo-memory`；入口 `src/index.js`，客户端入口 `client.js`；`files` 仅发布 `src`、`client.js`、`cordis.patch.yml`、`README.md`、`LICENSE`。
+- 仓库：`https://github.com/subingdz/dsh-tluo-memory`；入口 `src/index.js`，客户端入口 `client.js`；`files` 仅发布 `src`、`client.js`、`doc`、`cordis.patch.yml`、`README.md`、`LICENSE`。
 - 运行要求：DSH `^0.3.0-rc.4`（当前在 `0.3.0-rc.4` 验证；`package.json` 顶层 `engines.dsh`），Node.js `>=20`。运行时依赖只有 `zod`（`^3.25.76`）；宿主包（Cordis、`@deepseek-ai/dsh-llm`、storage-domain、tools、schemastery）是可选 peerDependencies，由 DSH 提供。
 - 无构建步骤。宿主侧是原生 ESM；浏览器侧 `client.js` 使用 DSH 的 `window.__ModuleLoader__` 模块格式与 `React.createElement`，不依赖 JSX 打包。
 - 状态：首个公开 Beta（`0.1.0-beta.1`）早期预览。已验证 S1/S2 主链路、面板、入口开关、模型目录选择、离线单测与集成测试；仓库还包含 2026-12-20 的 Codex 报告复核与并发/生命周期修复（尚未另行发版）。`idle`/`timer` 自动整理、长期反馈强化闭环、部分级联删除场景仍需要更多真实运行验证。
-- 需求与架构文档不随代码仓库发布；维护者在仓库外单独归档。本 README 是仓库内唯一完整说明。
+- 详细说明文档在仓库内 [`doc/`](doc/README.md)（用户指南、配置参考、架构、运维与恢复、隐私与安全、开发与测试、版本范围、许可证说明），随 npm 包发布；需求档案与历史过程文档由维护者在仓库外单独归档，不替代 `doc/`。本 README 保留速览和入口。
 
 ### 安装与启用
 
@@ -166,9 +187,9 @@ Start-Process -Wait -PassThru 'D:\software\DeepSeek Harness\DeepSeek Harness.exe
 - 在 Windows 上直接用 `& "<DSH 可执行文件>" ...` 可能因 GUI 子系统没有捕获到输出；用 `Start-Process -Wait -RedirectStandardOutput/-RedirectStandardError` 并设置环境变量 `ELECTRON_RUN_AS_NODE=1` 可拿到退出码和输出。需要宿主包（`@deepseek-ai/*`）的运行时测试要带 `--import ./test/asar-loader.mjs`，否则从仓库根直接运行会报找不到 `@deepseek-ai/dsh-tools` 等包。测试脚本内的 `test abort`/`s2 agent never called memory_report` 警告是集成测试刻意覆盖的中止/无报告路径，最终看 `S2 RUN OK` 与退出码 0；`test/s2-run.mjs` 还在真实 DSH 的 Cordis/ToolsService 上验证后注册的 `cua_run_code` 不被 `restrict` 遮蔽，但 guard 使执行器拒绝分发且工具体调用次数为 0。
 - v15 A4/A1 改动验证记录（2026-12-27）：unit 132 断言、ui-client 22 组、audit-core 31 项、audit-lifecycle 55 项、audit-ui 36 组全部通过；在 DSH 的 Electron 运行时（Node 24.22.3，带 zstd）下重跑 `e2e` `SMOKE OK`、`PLUGIN SMOKE OK`、`S2 RUN OK`、`COMPACTION ENGINE OK`（退出码均为 0）。A4/A1 的新回归覆盖：跟随宿主 locale、宿主不可用时回退浏览器/系统语言、手动选择持久化且不改宿主语言、切换中英文后页签/入口/all-pages 文案与日期数字格式、动态确认/错误/用量提醒/反馈/拆分文案，以及英文下的小型宿主桥和操作路径；拆分申请的真实 Store 批准/拒绝/版本过期、合并与批准并发、待审去重、2–20 份边界、非人工源拒绝、WAL 崩溃恢复不重复、owner 桥接白名单与错误、系统流程仍不可直接拆分人工记忆；owner 两态反馈白名单、改评同一行、不写记忆版本、归属/删除级联、不进入聚合/自动强化/举旗且不被折叠。离线测试还覆盖 A5 总览布局/称呼/卡内 token 用量图与逐色段悬停、职责分桶及按日持久化历史、重启后的上次运行时间补齐，两项 C2 缺陷修复，「记忆」页全量只读列表中的来源/领域/项目/时间/置信度/状态筛选、单行省略、详情悬浮窗、置顶只读筛选和总览数据框跳转，A7 查询分页（每页条数、筛选/置顶切换回第一页、刷新后页码钳制）和面板滚动超过阈值显示的返回顶部按钮（含无面板滚动容器时回退窗口），以及 B1 缓存感知折算护栏：原账与折算账同时持久化、权重精确断言、多轮缓存读不误报、输出偏重时触发暂停、原始/折算双基线随 owner 确认抬升、旧预期无折算值时按原始回退、面板提醒与估算边界，以及各环节用量环形图：纯 SVG 今日占比/累计偏移/颜色、环心仅两行（今日合计 tokens、今日调用次数并内联悬停/聚焦提示），默认 DOM 不含常驻标注/合计行，鼠标悬停与离开扇区时浮层单项切换和收起、键盘聚焦/失焦时全量浮层列出今日与本月并集（含仅本月环节且不编造今日分项）及今日输入/输出/缓存读/缓存写、聚焦期间悬停单项与移开恢复全量，以及空日/零值/仅本月有记录时的扇区、提示与无障碍标签。总览状态回归还覆盖：运行记录写入角色（归一大小写/空格）、旧记录按台账角色或 trigger 推导、进程重启遗留运行转为已中断且保留发现时间、升级前旧孤儿记录的恢复时刻仅映射为发现时间、每角色上次已结束运行不受最近 20 条截断影响、当前空闲/运行/排队不遮挡上次持久结果、旧桥降级不把运行中误作上次结果，以及不伪造中断运行的结束时间。A8 owner 详情操作回归覆盖：认可并结清复核/举旗、标记不可信保留有效性并写说明、调整置信度、修订正文/摘要/去重关键词与重算指纹、版本冲突拒绝覆盖并刷新列表、取消删除保留详情、确认且携带详情版本的永久删除，以及系统流程仍不能改 owner 人工原文；按钮色对比度对主要、普通、危险、禁用样式做 WCAG 断言，固定浅蓝底深蓝字不依赖宿主主题；总览记忆气泡则单独断言沿用主题语义色，不被按钮配色覆盖。运行批次回归覆盖全库分页按配置批次取会话并保存 `{index,total}`、三个连续自动触发批次的起止记录、前两批不刷新完成时间而最后一批推进游标与完成时间，以及运行中与上次结果分别显示各自批次；单批、旧记录、非法或越界批次在读视图和面板均不显示，旧桥降级只认可多批，越界记录只在读视图省略且不回写存储。DSH `0.3.0-rc.5` 的已安装源码核对确认 `ctx.locale` 可用，但没有供本插件调用的系统级通知/系统推送接口；本版不新增通知配置，也不把面板内提示写成系统通知。折算权重仅为本项目通用的本地保守估计，未用真实模型或真实服务商账单校准。面板视觉、响应式与真实交互（含非中文界面在真实 DSH 中的视觉）尚未在 Electron GUI 中验收。`test/compaction-engine.mjs` 用真实已安装的 `BasicCompactionEngine` 验证默认 65536 headroom 的 32K 失败可复现、同一模型无关策略在 32K/64K/128K/1M 窗口均通过预算计算，并验证真实 Cordis 可选注入只在 S2 会话触发。本机 PATH 默认 Node 22.13.1 不带 zstd，直接运行 `node test/e2e.mjs` 会因读不了会话日志而报 `no suitable session found`，不是业务失败。`test/probe-meta.mjs` 是维护者本地探测脚本，不纳入提交与发布包。
 - 独立只读复核（2026-12-27）：未发现阻断/高危问题；已关闭通用渲染器误把用户数据当界面词条、owner 人工反馈混入自动判定的汇总计数、拆分原因文案未双语及驳回返回值未做公共白名单投影四项，并补齐用户数据/标识/诊断文本的边界回归（`ui-client` 22 组）。
-- UI 验收追修（2026-12-28，工作树未提交）：全量重跑通过：unit 132 断言、audit-core 31 项、audit-lifecycle 55 项、audit-ui 36 组、`ui-client` 25 组；Electron 四套再次退出码 0，分别输出 `SMOKE OK`、`PLUGIN SMOKE OK`、`S2 RUN OK`、`COMPACTION ENGINE OK`（日志 `.selftest/ux-final/`）。`ui-client` 新增 3 组覆盖统一申请审批页（两类申请同页加载、类型标签、合计徽标、筛选与英文界面，旧双页签移除）、详情弹窗的滚动结构与非活跃人工记忆不显示有用/没用（活跃记录仍显示且可编辑），以及面板头部为标题/动作分组提供可收缩布局。头部修改针对英文标题说明变长后整组动作被 flex-wrap 挤到下一行：标题块改为可收缩的弹性项，语言、同步状态和刷新作为右对齐动作组；窄屏媒体规则仍允许动作组内部换行。该项为结构与 CSS 规则回归，真实 Electron 视觉与弹窗滚动仍需重载后面板实测。系统通知本轮仅只读调研社区插件与 Electron/Web 能力，未改代码、未装插件；初步方案待 owner 商量，见 requirements v15 追记。
-- DSH 内审批轻提示（2026-12-28，工作树未提交）：筛选真实待审批合并/拆分申请的最小快照，`approvalNotices.list` 只返回 `enabled`、`total` 和按创建时间新到旧排列的 `key` / `kind` / `id` / `createdAt`，不返回正文、摘要、来源记忆 id 或内部指纹；拒绝/批准后在下一次轮询时移除。新增 `uiApprovalNotify`（默认开启）只控制显示，设置与 `dashboard.configFields` 元数据同步；`unit` 132 断言（配置键 61→62、可见字段 57→58）与 `audit-ui` 37 组通过。`ui-client` 27 组覆盖倒计时→状态条→全部已读、本地已读持久化与重新挂载不重复弹、新申请再次提示、配置关闭、英文界面、点击发送 `layout.selectPanel` 到申请审批页（含面板尚未挂载时先记录跳转目标）、下一次轮询移除与已读隐藏、定时器卸载清理。Electron 四套于 2026-12-28 再次验证退出码 0（日志 `.selftest/notify-electron-final/`），`git diff --check` 通过。该功能纯页内 CSS/DOM 与轮询，不发系统通知、不申请权限、不新增后台常驻进程；滚屏/窗口缩放视觉与真实 DSH 窗口内点击跳转尚待实机验收。
-- B4 跨运行断点续跑与 A3 运行页入口（2026-12-28，工作树未提交，待 owner 验收）：最终离线全量通过：`unit` 132 断言、`audit-core` 31 项、`audit-lifecycle` 55 项、`audit-ui` 43 组、`ui-client` 30 组；B4 专项 `audit-b4-core` 31 项、`audit-b4-wal` 23 项、`audit-b4-resume` 12 项、`audit-b4-wal-recovery` 11 项；真实子进程四阶段 `audit-b4-cross-process` 通过（写库前中断→新进程对账并续第 2 次尝试；已报告但未收尾→新进程完成收尾且不再调模型、旧 attempt 写入被拒）。Electron Node 24.22.3 带 asar loader 重跑 `e2e`、`plugin-smoke`、`s2-run`、`compaction-engine` 均退出码 0（日志 `.selftest/v16-b4-final/`）。独立只读复核无阻断/高危问题；其修订已关闭 `reported` 可被清理降级为 `interrupted`、已存在 intent 被启动对账绕过的两处高危，并补写前意图长度/崩溃循环回归。最终护栏语义为：成功落盘的 `memory_report` 保持 `completed`，若同一 attempt 随后采样到超额用量，只标 `runs.ledger`/run 的 `guardPaused`、暂停后续调用并按既有自动退避/熔断记账，不把已完成报告改成另一终态。`s2-run` 旧断言随 D1 口径更新：未调用 `memory_report` 的 agent 结束记为 `interrupted`（可续），不再伪装为 `completed`。已知限制：`memory_update` 的结果已写入记忆但回执未落盘时，恢复以库内值为准，不重放同参更新，计数归属可能略少；写前意图与业务写之间依赖单宿主单写者前提，不提供跨宿主互斥；`unknown`/冲突需要核对时停在 `needs-review`，owner 可核对后继续或放弃，不自动放行；模型已花 token 不保证退回。运行页新增中断、待核对、护栏确认与继续操作已有离线交互覆盖，真实 Electron 面板视觉与人工续跑操作仍待验收。
+- UI 验收追修（2026-12-28，已提交 `7d47432`）：全量重跑通过：unit 132 断言、audit-core 31 项、audit-lifecycle 55 项、audit-ui 36 组、`ui-client` 25 组；Electron 四套再次退出码 0，分别输出 `SMOKE OK`、`PLUGIN SMOKE OK`、`S2 RUN OK`、`COMPACTION ENGINE OK`（日志 `.selftest/ux-final/`）。`ui-client` 新增 3 组覆盖统一申请审批页（两类申请同页加载、类型标签、合计徽标、筛选与英文界面，旧双页签移除）、详情弹窗的滚动结构与非活跃人工记忆不显示有用/没用（活跃记录仍显示且可编辑），以及面板头部为标题/动作分组提供可收缩布局。头部修改针对英文标题说明变长后整组动作被 flex-wrap 挤到下一行：标题块改为可收缩的弹性项，语言、同步状态和刷新作为右对齐动作组；窄屏媒体规则仍允许动作组内部换行。该项为结构与 CSS 规则回归，真实 Electron 视觉与弹窗滚动仍需重载后面板实测。系统通知本轮仅只读调研社区插件与 Electron/Web 能力，未改代码、未装插件；初步方案待 owner 商量，见 requirements v15 追记。
+- DSH 内审批轻提示（2026-12-28，已提交 `7d47432`）：筛选真实待审批合并/拆分申请的最小快照，`approvalNotices.list` 只返回 `enabled`、`total` 和按创建时间新到旧排列的 `key` / `kind` / `id` / `createdAt`，不返回正文、摘要、来源记忆 id 或内部指纹；拒绝/批准后在下一次轮询时移除。新增 `uiApprovalNotify`（默认开启）只控制显示，设置与 `dashboard.configFields` 元数据同步；`unit` 132 断言（配置键 61→62、可见字段 57→58）与 `audit-ui` 37 组通过。`ui-client` 27 组覆盖倒计时→状态条→全部已读、本地已读持久化与重新挂载不重复弹、新申请再次提示、配置关闭、英文界面、点击发送 `layout.selectPanel` 到申请审批页（含面板尚未挂载时先记录跳转目标）、下一次轮询移除与已读隐藏、定时器卸载清理。Electron 四套于 2026-12-28 再次验证退出码 0（日志 `.selftest/notify-electron-final/`），`git diff --check` 通过。该功能纯页内 CSS/DOM 与轮询，不发系统通知、不申请权限、不新增后台常驻进程；滚屏/窗口缩放视觉与真实 DSH 窗口内点击跳转尚待实机验收。
+- B4 跨运行断点续跑与 A3 运行页入口（2026-12-28，已提交 `7d47432`；真实 GUI 视觉与人工续跑操作仍待验收）：最终离线全量通过：`unit` 132 断言、`audit-core` 31 项、`audit-lifecycle` 55 项、`audit-ui` 43 组、`ui-client` 30 组；B4 专项 `audit-b4-core` 31 项、`audit-b4-wal` 23 项、`audit-b4-resume` 12 项、`audit-b4-wal-recovery` 11 项；真实子进程四阶段 `audit-b4-cross-process` 通过（写库前中断→新进程对账并续第 2 次尝试；已报告但未收尾→新进程完成收尾且不再调模型、旧 attempt 写入被拒）。Electron Node 24.22.3 带 asar loader 重跑 `e2e`、`plugin-smoke`、`s2-run`、`compaction-engine` 均退出码 0（日志 `.selftest/v16-b4-final/`）。独立只读复核无阻断/高危问题；其修订已关闭 `reported` 可被清理降级为 `interrupted`、已存在 intent 被启动对账绕过的两处高危，并补写前意图长度/崩溃循环回归。最终护栏语义为：成功落盘的 `memory_report` 保持 `completed`，若同一 attempt 随后采样到超额用量，只标 `runs.ledger`/run 的 `guardPaused`、暂停后续调用并按既有自动退避/熔断记账，不把已完成报告改成另一终态。`s2-run` 旧断言随 D1 口径更新：未调用 `memory_report` 的 agent 结束记为 `interrupted`（可续），不再伪装为 `completed`。已知限制：`memory_update` 的结果已写入记忆但回执未落盘时，恢复以库内值为准，不重放同参更新，计数归属可能略少；写前意图与业务写之间依赖单宿主单写者前提，不提供跨宿主互斥；`unknown`/冲突需要核对时停在 `needs-review`，owner 可核对后继续或放弃，不自动放行；模型已花 token 不保证退回。运行页新增中断、待核对、护栏确认与继续操作已有离线交互覆盖，真实 Electron 面板视觉与人工续跑操作仍待验收。
 - **真实模型隔离自测记录（2026-12-24）**：使用 `D:\agent\memory\.selftest\dsh-home` 作为独立 `DSH_HOME`、独立 `selftest` profile 和合成记忆数据；未修改 live profile/存储，未启用自动触发。默认 `s2Executor=dsh` 通过真实 DSH headless CLI 和后端模型 `magpie/group/free` 跑通：隔离 `runs` 中的 idle 运行 `run-my1nb167-sa7q5l` 以 3 次真实模型请求完成（`memory_get`、`memory_b_plan`、`memory_report`，共 25549 tokens），停止后无额外请求，`runs.ledger.phase=reported`、`taskSessionId` 非空，报告内容与持久回执一致；自动候选链在该隔离库另生成了 3 条已审计候选和对应记忆，S2 正确识别无需重复写入。`s2Executor=worker` 由脚本 `D:\agent\memory\.selftest\real-worker-idle.mjs` 用合成候选调用真实后端模型、真实纯 Node 子进程与真实工具/台账：运行 `run-my1mt8x6-221v14` 经 6 次请求完成并计费 40327 tokens（`memory_search+memory_source`、`memory_save`、`memory_update`、`memory_close_candidate`、`memory_b_plan`、`memory_report` 各一次），写入一条置信度 0.9 的合成记忆，关闭 C1/audited 与 C2/rejected 两条候选并建立一条 B 计划；`runs.ledger` 有 4 个写/计划成功回执、2 条已关候选、1 条已读原文、最后为 `reported`，无持久化错误，真实响应报告后未再请求。自测发现并修复了默认 DSH 路径的四个问题：待处理候选在上游审计后未自动触发 idle（现自动入队）；新台账 `taskSessionId` 默认空串覆盖运行会话（现补正并保留既有非空值）；默认 DSH 工具覆盖层暴露的候选短编号/序号与底层事件指针口径不同（现统一规范化）；长原文第一页的 `nextCursor` 初版仅在工具程序返回值里、没进入模型可见的工具结果，导致模型无法续读且重复首读会再次灌整段（现 `render` 附加续读提示，重复未完成读取只回报已读进度与下一页游标）。针对最后一项，另用隔离 `dsh-home-p2` 写入合成长规范原文并预置一条 `pending` 合成候选（只测 S2 分页，不代表自动识别该文），经真实 headless DSH CLI 与真实 `magpie/group/free` 复跑：`run-my1qefny-6pfk53` 在 6 次请求、111416 tokens 内完成，两次 `memory_source` 分别读第 1、2 页，随后 `memory_save`、`memory_update`、`memory_b_plan`、`memory_close_candidate`、`memory_report` 各实际执行；落盘原文记忆 2315 字、候选转 `audited`、台账 `phase=reported`、报告后 hook 中止任务且运行保持 `completed`。详细结果保存在 `D:\agent\memory\.selftest\real-worker-idle-result.json` 与 `D:\agent\memory\.selftest\dsh-real-3.log`；隔离 p2 记录见 `D:\agent\memory\.selftest\dsh-page-run4.out`；隔离自测未验证自动定时触发、GUI 面板操作或线上配置切换。
 - 目录：`src/` 宿主实现（config、config-meta、llm、hooks、store、ui-bridge、s2/、recall/、tools/ 等）；`client.js` 浏览器面板与样式；`cordis.patch.yml` 插件包声明；`test/` 测试。无构建产物，修改后直接跑测试。
 

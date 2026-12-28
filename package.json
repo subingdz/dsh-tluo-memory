@@ -31,6 +31,7 @@
   "files": [
     "src",
     "client.js",
+    "doc",
     "cordis.patch.yml",
     "README.md",
     "LICENSE"
