@@ -165,7 +165,7 @@ export function createMergeProposalApi({ store }) {
     })
   }
 
-  async function request({ keepId, mergeIds, content, summary, reason = '', requestedBy = 's2' } = {}) {
+  async function request({ id, keepId, mergeIds, content, summary, reason = '', requestedBy = 's2' } = {}) {
     if (!store.mergeproposals) throw new Error('merge proposal table is unavailable')
     return withKey(LOCK, async () => {
       const keep = String(keepId || '').trim()
@@ -202,7 +202,7 @@ export function createMergeProposalApi({ store }) {
       )
       if (existing) return existing
       const rec = {
-        id: 'mprop-' + randomUUID(),
+        id: typeof id === 'string' && id.trim() ? id.trim() : 'mprop-' + randomUUID(),
         keepId: keep,
         mergeIds: ids,
         content: text,

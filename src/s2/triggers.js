@@ -79,6 +79,10 @@ export function registerS2Triggers(ctx, { runner: scheduler, store, config }) {
   ticker = setInterval(() => {
     scheduler.tickBacklog().catch((err) => warn(ctx, 'backlog tick', err))
     scheduler.tickTimer().catch((err) => warn(ctx, 'timer tick', err))
+    // 自动续跑：只处理 origin=auto、interrupted、blockedBy=null 的运行；boot 不自动续。
+    if (typeof scheduler.tickResume === 'function') {
+      scheduler.tickResume().catch((err) => warn(ctx, 'resume tick', err))
+    }
   }, TICK_MS)
   if (typeof ticker.unref === 'function') ticker.unref()
 

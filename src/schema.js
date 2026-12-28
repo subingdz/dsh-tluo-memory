@@ -162,6 +162,75 @@ export const findingSchema = z.object({
   dismissNote: z.string().nullable().default(null),
 })
 
+/**
+ * B4 跨运行断点续跑的可选元数据（stage 1）。全部字段带默认值/可空，
+ * 旧 run 行（没有 origin/task/resume）必须继续 parse 成功。
+ *
+ * completion 是“完成提交”的幂等载荷：run 进入 completed 后，由
+ * store.applyRunCompletion 依据它推进/清除 s2state 的扫描水位。
+ */
+export const runCompletionSchema = z
+  .object({
+    kind: z.enum(['timer', 'backlog', 'manual-all']).nullable().optional().default(null),
+    scanCursorBefore: z.string().nullable().optional().default(null),
+    scanCursorAfter: z.string().nullable().optional().default(null),
+    scanDone: z.boolean().optional().default(false),
+    doneAt: z.number().nullable().optional().default(null),
+    fullScanDone: z.boolean().optional().default(false),
+    backlogDone: z.boolean().optional().default(false),
+    applyAfter: z.number().nullable().optional().default(null),
+    appliedAt: z.number().nullable().optional().default(null),
+  })
+  .passthrough()
+
+export const runLeaseSchema = z
+  .object({
+    attempt: z.number().int().positive(),
+    owner: z.string().default(''),
+    since: z.number().default(0),
+  })
+  .passthrough()
+
+export const runResumeSchema = z
+  .object({
+    version: z.number().int().positive().default(1),
+    /** 已开始的执行次数；下一次 claim 得到 attempts+1。 */
+    attempts: z.number().int().nonnegative().default(0),
+    stopReason: z.string().nullable().optional().default(null),
+    interruptedAt: z.number().nullable().optional().default(null),
+    blockedBy: z.enum(['usage-guard', 'needs-review']).nullable().optional().default(null),
+    /** 仅活跃 attempt 持有；否则 null。 */
+    lease: runLeaseSchema.nullable().optional().default(null),
+    completion: runCompletionSchema.nullable().optional().default(null),
+    /** 启动对账补写 completed 的时刻（与 endedAt 的真实结束语义分开）。 */
+    finalizedAt: z.number().nullable().optional().default(null),
+  })
+  .passthrough()
+  .nullable()
+  .optional()
+
+const ledgerUsageCounterSchema = z.object({
+  calls: z.number().nonnegative().default(0),
+  tokens: z.number().nonnegative().default(0),
+  inputTokens: z.number().nonnegative().default(0),
+  outputTokens: z.number().nonnegative().default(0),
+  cacheReadTokens: z.number().nonnegative().default(0),
+  cacheWriteTokens: z.number().nonnegative().default(0),
+})
+
+/** 台账 v2 的累计用量（跨 attempt）；byKind 保留旧 meter 的分桶（可选）。 */
+const ledgerUsageSchema = z
+  .object({
+    calls: z.number().nonnegative().default(0),
+    tokens: z.number().nonnegative().default(0),
+    inputTokens: z.number().nonnegative().default(0),
+    outputTokens: z.number().nonnegative().default(0),
+    cacheReadTokens: z.number().nonnegative().default(0),
+    cacheWriteTokens: z.number().nonnegative().default(0),
+    byKind: z.record(z.string(), z.any()).optional(),
+  })
+  .default({})
+
 /** 一次主流程运行的留痕，用于汇报与排查。 */
 export const runSchema = z.object({
   id: z.string(),
@@ -172,7 +241,16 @@ export const runSchema = z.object({
    */
   role: z.string().nullable().default(null),
   scope: z.string(),
-  status: z.enum(['running', 'completed', 'partial', 'failed', 'skipped']),
+  status: z.enum(['running', 'completed', 'partial', 'failed', 'skipped', 'interrupted']),
+  /** B4：最初由自动触发还是 owner 手动发起；旧记录没有该字段。 */
+  origin: z.enum(['auto', 'owner']).nullable().optional(),
+  /**
+   * B4：原始任务输入快照（只存 JSON 数据：role/scope/cwd/sessionIds/
+   * revisions/pending/batch 等）。缺失或残缺时该 run 不可续，只按旧语义处理。
+   */
+  task: z.any().nullable().optional(),
+  /** B4：attempt 次数、租约、停因/阻断与完成提交载荷；旧记录没有该字段。 */
+  resume: runResumeSchema,
   /**
    * 外层会话批次（目前仅自动全库整理按游标跨轮分批）。记录该次运行开始时
    * 的页序号/总页数快照；旧 run、单批任务和会话/工作区整理为 null。
@@ -283,6 +361,10 @@ export const runSchema = z.object({
       receipts: z.record(z.string(), z.any()).default({}),
       sourceReads: z.record(z.string(), z.any()).default({}),
       sourceCursors: z.record(z.string(), z.any()).default({}),
+      /** B4 台账 v2：跨 attempt 累计的模型用量（旧 v1 台账缺省为全 0）。 */
+      usage: ledgerUsageSchema,
+      /** B4 台账 v2：未决/待核对的副作用意图（键 = receiptKey）；旧 v1 台账缺省 {}。 */
+      intents: z.record(z.string(), z.any()).default({}),
       updatedAt: z.number().default(0),
     })
     .nullable()
@@ -692,6 +774,9 @@ export const DOMAIN_NAME = 'tluo_memory'
  *
  * v9：新增 `splitproposals` 人工记忆拆分申请表（2026-12-26）。追加式：读旧文件（含 v8）
  * 缺表当空表，新记录字段由 zod default 补齐；1–8 均可兼容读取。
+ * v9 同时带 B4 跨运行续跑的可选 run 字段（status='interrupted'、origin/task/resume）
+ * 与 ledger v2 的 usage/intents：只新增可选/带默认字段，无新表，旧行仍可读，
+ * 因此不再上调 DOMAIN_VERSION（保持 9）。
  *
  * 更早：v3 = `memories` 加 `keywords` + `embedding` 改对象（ARCHITECTURE 8.1.1）。
  */

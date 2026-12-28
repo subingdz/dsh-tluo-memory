@@ -1088,8 +1088,57 @@ window.__ModuleLoader__.load({
     const SCOPE_LABEL = { global: '全局', workspace: '工作区', session: '会话' };
     const VALIDITY_LABEL = { valid: '有效', stale: '已过时', invalid: '已失效' };
     const RECALL_LABEL = { active: '常驻 A', passive: '按需 B', unlisted: '未列入索引' };
-    const RUN_STATUS = { completed: '已完成', partial: '部分完成', failed: '失败', skipped: '已跳过', running: '运行中', queued: '排队中' };
+    const RUN_STATUS = { completed: '已完成', partial: '部分完成', failed: '失败', skipped: '已跳过', running: '运行中', queued: '排队中', interrupted: '已中断' };
     const ROLE_LABEL = { idle: '会话整理', backlog: '工作区整理', timer: '全库整理' };
+    // B4：中断运行的停因/拒绝原因映射为双语，不把内部 reason code 直接展示给用户。
+    const RUN_STOP_REASON = {
+      'usage-guard': ['护栏暂停', 'Usage-guard pause'],
+      'needs-review': ['待人工核对', 'Needs review'],
+      maintenance: ['插件维护/重启中断', 'Interrupted by plugin maintenance or restart'],
+      restart: ['插件重启中断', 'Interrupted by a plugin restart'],
+      'plugin-restart': ['插件重启中断', 'Interrupted by a plugin restart'],
+      shutdown: ['宿主关闭中断', 'Interrupted by host shutdown'],
+      'host-shutdown': ['宿主关闭中断', 'Interrupted by host shutdown'],
+      error: ['运行出错中断', 'Interrupted by an error'],
+      timeout: ['运行超时中断', 'Interrupted by a timeout'],
+      cancelled: ['运行已取消', 'Run cancelled'],
+      abandoned: ['运行已放弃', 'Run abandoned'],
+      'owner-abandon': ['已被 owner 放弃', 'Abandoned by the owner'],
+    };
+    const RUN_REJECT_REASON = {
+      'already-running': ['已有整理任务正在运行', 'Another tidying run is already running'],
+      'already-reported': ['该运行已经完成上报，无法继续', 'This run has already been reported and cannot continue'],
+      'usage-guard': ['记忆模型调用处于护栏暂停中，请先确认本次花费', 'Memory calls are paused by the usage guard; confirm this usage first'],
+      'needs-review': ['上次写操作结果不确定，请先重新核对', 'The previous write result is uncertain; recheck it first'],
+      'not-resumable': ['该运行当前不可继续', 'This run cannot be continued right now'],
+      'not-found': ['未找到该运行记录', 'The run record was not found'],
+      'manual-only': ['只能由 owner 手动继续', 'Only the owner can continue this run manually'],
+      'not-interrupted': ['该运行已不在中断状态', 'This run is no longer interrupted'],
+      busy: ['整理任务正忙，请稍后再试', 'Tidying is busy; try again shortly'],
+      unavailable: ['当前宿主不支持该操作', 'This operation is unavailable in this host'],
+    };
+    function runBilingualText(map, code) {
+      if (typeof code !== 'string' || !Object.prototype.hasOwnProperty.call(map, code)) return null;
+      const pair = map[code];
+      return uiLanguage === 'en' ? pair[1] : pair[0];
+    }
+    function runStopReasonText(code) {
+      return runBilingualText(RUN_STOP_REASON, code) || tr('运行被中断', 'The run was interrupted');
+    }
+    function runRejectText(r) {
+      const mapped = runBilingualText(RUN_REJECT_REASON, r && r.reason);
+      const detail = r && typeof r.detail === 'string' ? r.detail.trim() : '';
+      if (mapped) return mapped + (detail ? tr('：', ': ') + detail : '');
+      if (detail) return detail;
+      return tr('请求未被接受', 'The request was not accepted');
+    }
+    function runBlockedReasonText(r) {
+      const resume = r && r.resume && typeof r.resume === 'object' ? r.resume : null;
+      const blocked = resume && resume.blockedBy;
+      if (blocked === 'usage-guard' || (r && r.guardBlocked)) return runBilingualText(RUN_REJECT_REASON, 'usage-guard');
+      if (blocked === 'needs-review' || (r && r.reviewable)) return runBilingualText(RUN_REJECT_REASON, 'needs-review');
+      return runBilingualText(RUN_REJECT_REASON, 'not-resumable');
+    }
     const DOMAIN_LABEL = { owner: '用户全局（owner）', team: '团队（team）', project: '项目（project）', agent: '智能体（agent）', task: '任务会话（task）' };
     const ORIGIN_LABEL = { owner: 'owner 人工', derived: 'derived 系统' };
     const CONFIDENCE_BAND_LABEL = { high: '确认正确', medium: '好像正确', low: '较低' };
@@ -1728,8 +1777,24 @@ window.__ModuleLoader__.load({
         : '今日折算用量 ' + fmtTokens(equivalent.day || 0) + '，预期约 ' + fmtTokens(plannedDay.units || plannedDay.tokens || 0) +
           '；本月折算 ' + fmtTokens(equivalent.month || 0) + '，预期约 ' + fmtTokens(plannedMonth.units || plannedMonth.tokens || 0) +
           '（等效输入 token）。按未缓存输入×1、缓存读×0.25、缓存写×1.25、输出×5 折算；这是识别异常用的保守估计，不等同模型服务商实际账单。大幅偏高时暂停记忆模型调用。';
+      const resumeSummary = s2.resumeSummary && typeof s2.resumeSummary === 'object' ? s2.resumeSummary : null;
+      const interruptedCount = resumeSummary ? (Number(resumeSummary.interrupted) || 0) : 0;
+      const readyToResume = resumeSummary ? (Number(resumeSummary.canResume) || 0) : 0;
+      const guardBlockedCount = resumeSummary ? (Number(resumeSummary.guardBlocked) || 0) : 0;
+      const needsReviewCount = resumeSummary ? (Number(resumeSummary.needsReview) || 0) : 0;
       return h('div', { className: 'tluo-mem-stack' },
         h(RoleStatusStrip, { s2, recentRuns: data.recentRuns }),
+        interruptedCount > 0
+          ? h('div', { className: 'tluo-mem-banner ' + (guardBlockedCount > 0 || needsReviewCount > 0 ? 'tluo-mem-banner-warn' : 'tluo-mem-banner-info') },
+              h('strong', null, tr(
+                '有 ' + interruptedCount + ' 条被中断的整理运行等待处理。',
+                interruptedCount + (interruptedCount === 1 ? ' interrupted tidying run needs' : ' interrupted tidying runs need') + ' attention.')),
+              h('span', null, tr(
+                '现在可直接继续 ' + readyToResume + ' 条；被护栏暂停待确认花费 ' + guardBlockedCount + ' 条；需要人工核对 ' + needsReviewCount + ' 条。继续运行不会自动确认花费，确认花费也不会自动续跑；两步都在「整理运行」页完成。',
+                'Ready to resume now: ' + readyToResume + '; paused by the usage guard, awaiting usage confirmation: ' + guardBlockedCount + '; needing manual review: ' + needsReviewCount + '. Resuming never confirms usage automatically, and confirming usage never resumes a run automatically; both steps are on the Runs tab.')),
+              h(Btn, { size: 'sm', tone: 'primary', onClick: () => openTab('runs') },
+                readyToResume > 0 ? tr('前往运行页继续', 'Open Runs to continue') : tr('前往运行页处理', 'Open Runs to handle')))
+          : null,
         !s2.autoTriggers || !s2.enabled
           ? h('div', { className: 'tluo-mem-banner tluo-mem-banner-warn' },
               h('strong', null, '自动整理当前未完全开启。'),
@@ -2875,11 +2940,12 @@ window.__ModuleLoader__.load({
     }
 
     // ------------------------------------------------------------------ 整理运行
-    function RunsTab({ data, refresh, flash }) {
+    function RunsTab({ data, refresh, flash, runsRevision }) {
       const [runs, setRuns] = useState(data.recentRuns || []);
       const [loading, setLoading] = useState(false);
       const [error, setError] = useState('');
       const [busy, setBusy] = useState(false);
+      const [rowBusy, setRowBusy] = useState('');
       const [scope, setScope] = useState('workspace');
       const [cwd, setCwd] = useState((data.workspaces && data.workspaces[0] && data.workspaces[0].path) || '');
       const [sessionId, setSessionId] = useState('');
@@ -2893,11 +2959,15 @@ window.__ModuleLoader__.load({
       const snapshot = s2.snapshot ?? null;
       const load = useCallback(async () => {
         setLoading(true); setError('');
-        try { setRuns(await rpc('runs.list', { limit: 50 })); }
-        catch (err) { setError((err && err.message) || String(err)); }
+        try {
+          const rows = await rpc('runs.list', { limit: 50 });
+          setRuns(Array.isArray(rows) ? rows : []);
+          return rows;
+        }
+        catch (err) { setError((err && err.message) || String(err)); return null; }
         finally { setLoading(false); }
       }, []);
-      useEffect(() => { load(); }, [load]);
+      useEffect(() => { load(); }, [load, runsRevision]);
       useEffect(() => { if (data.recentRuns && runs.length === 0) setRuns(data.recentRuns); }, [data.recentRuns]);
       async function start() {
         const pausedNotice = paused
@@ -2926,6 +2996,161 @@ window.__ModuleLoader__.load({
           setTimeout(() => { load(); refresh(); }, 1200);
         } catch (err) { setError((err && err.message) || String(err)); flash(raw((err && err.message) || String(err)), 'bad'); }
         finally { setBusy(false); }
+      }
+      const guardInfo = state.usageGuard && typeof state.usageGuard === 'object' ? state.usageGuard : null;
+      function rowKey(id, kind) { return String(id) + ':' + kind; }
+      // B4：每条中断运行的两个步骤严格分开——「确认花费」(usage.ack) 与「继续运行」(run.resume) 互不触发。
+      async function resumeRun(r) {
+        if (rowBusy) return;
+        setRowBusy(rowKey(r.id, 'resume')); setError('');
+        try {
+          const res = await rpc('run.resume', { runId: r.id });
+          if (!res || res.accepted === false) {
+            flash(raw(tr('无法继续该运行：', 'Could not resume this run: ') + runRejectText(res)), 'bad');
+          } else {
+            flash(raw(tr('继续运行已受理：服务端会排队执行该运行，并不代表已经完成。', 'Resume accepted: the server will queue this run; it is not finished yet.')));
+          }
+          await load(); refresh();
+        } catch (err) {
+          const msg = (err && err.message) || String(err);
+          setError(msg); flash(raw(msg), 'bad');
+        } finally { setRowBusy(''); }
+      }
+      async function confirmUsageForRun(r) {
+        if (rowBusy) return;
+        const reason = guardInfo ? usageGuardReason(guardInfo) : '';
+        const ok = window.confirm(tr(
+          '确认本次异常花费并恢复记忆模型调用？\n\n这会接受当前实际用量为新的预期基线，并解除全局护栏暂停；若自动触发已开启，自动整理也会恢复。\n\n注意：这不是继续运行。确认成功后，仍需点击该运行记录的「继续运行」才会续跑。'
+            + (reason ? '\n\n护栏原因：' + reason : ''),
+          'Confirm this unusual usage and resume memory model calls?\n\nThis accepts the current actual usage as the new forecast baseline and lifts the global usage-guard pause; auto-tidying also resumes if it is enabled.\n\nNote: this does not resume the run. After confirming, you still need to click "Resume run" on this run to continue it.'
+            + (reason ? '\n\nGuard reason: ' + reason : '')));
+        if (!ok) return;
+        setRowBusy(rowKey(r.id, 'ack')); setError('');
+        try {
+          await rpc('usage.ack', {});
+          flash(raw(tr('已确认本次花费并解除护栏暂停；请点击该运行的「继续运行」来续跑（确认花费不会自动续跑）。', 'Usage confirmed and the guard pause lifted; click "Resume run" on this run to continue (confirming usage does not resume it).')));
+          const rows = await load();
+          const fresh = Array.isArray(rows) ? rows.find((x) => x && x.id === r.id) : null;
+          if (fresh && fresh.status === 'interrupted' && fresh.canResume !== true) {
+            const why = runBlockedReasonText(fresh);
+            flash(raw(tr('已确认花费，但该运行仍不能继续：', 'Usage confirmed, but this run still cannot continue: ') + (why || tr('原因未知', 'reason unknown'))), 'bad');
+          }
+          refresh();
+        } catch (err) {
+          flash(raw(tr('恢复调用失败：', 'Could not resume memory calls: ') + ((err && err.message) || String(err))), 'bad');
+        } finally { setRowBusy(''); }
+      }
+      async function recheckRun(r) {
+        if (rowBusy) return;
+        setRowBusy(rowKey(r.id, 'recheck')); setError('');
+        try {
+          const res = await rpc('run.recheck', { runId: r.id });
+          if (!res || res.accepted === false) {
+            flash(raw(tr('重新核对失败：', 'Recheck failed: ') + runRejectText(res)), 'bad');
+          } else {
+            const review = res.review && typeof res.review === 'object' ? res.review : null;
+            const remaining = review ? Math.max(0, Math.floor(Number(review.remaining) || 0)) : 0;
+            if (remaining > 0) {
+              flash(raw(tr('核对完成，但仍有 ' + remaining + ' 个写操作结果不确定，仍需人工核对。', 'Recheck finished, but ' + remaining + (remaining === 1 ? ' write result is' : ' write results are') + ' still uncertain and still need review.')), 'bad');
+            } else {
+              flash(raw(tr('核对完成；若没有其他阻断，现在可以继续运行该记录。', 'Recheck finished; if nothing else blocks it, you can now resume this run.')));
+            }
+          }
+          await load(); refresh();
+        } catch (err) {
+          const msg = (err && err.message) || String(err);
+          setError(msg); flash(raw(msg), 'bad');
+        } finally { setRowBusy(''); }
+      }
+      async function abandonRun(r) {
+        if (rowBusy) return;
+        const ok = window.confirm(tr(
+          '放弃本次运行？\n\n该运行会被标记为失败，未完成的工作不会继续；之后将无法再继续、核对或恢复它。此操作不可恢复。',
+          'Abandon this run?\n\nThis run will be marked as failed and its unfinished work will not continue; it can no longer be resumed, rechecked, or recovered. This cannot be undone.'));
+        if (!ok) return;
+        setRowBusy(rowKey(r.id, 'abandon')); setError('');
+        try {
+          const res = await rpc('run.abandon', { runId: r.id });
+          if (!res || res.accepted === false) {
+            flash(raw(tr('无法放弃该运行：', 'Could not abandon this run: ') + runRejectText(res)), 'bad');
+          } else {
+            flash(raw(tr('已放弃本次运行；它不会再被继续或恢复。', 'Run abandoned; it will not be continued or recovered.')));
+          }
+          await load(); refresh();
+        } catch (err) {
+          const msg = (err && err.message) || String(err);
+          setError(msg); flash(raw(msg), 'bad');
+        } finally { setRowBusy(''); }
+      }
+      function renderRunRow(r) {
+        const resume = r.resume && typeof r.resume === 'object' ? r.resume : null;
+        const blockedBy = resume && (resume.blockedBy === 'usage-guard' || resume.blockedBy === 'needs-review')
+          ? resume.blockedBy
+          : (r.reviewable === true ? 'needs-review' : (r.guardBlocked === true ? 'usage-guard' : null));
+        const interrupted = r.status === 'interrupted';
+        const attempts = resume && Number(resume.attempts) > 0 ? Math.floor(Number(resume.attempts)) : 0;
+        const originText = r.origin === 'auto' ? tr('自动触发', 'Auto') : (r.origin === 'owner' ? tr('owner 手动', 'Owner manual') : '');
+        const attemptText = attempts > 0 ? tr('第 ' + attempts + ' 次尝试', 'Attempt ' + attempts) : '';
+        const headParts = [attemptText, originText, resume ? runStopReasonText(resume.stopReason) : ''].filter(Boolean);
+        const completionPending = !!(resume && resume.completionPending === true);
+        const canResume = interrupted && r.canResume === true && blockedBy === null;
+        const showGuard = interrupted && blockedBy === 'usage-guard';
+        const showReview = interrupted && (blockedBy === 'needs-review' || r.reviewable === true);
+        const showAbandon = interrupted && r.abandonable !== false;
+        const showStuck = interrupted && !canResume && !showGuard && !showReview;
+        const pending = resume && Array.isArray(resume.pendingIntents) ? resume.pendingIntents : [];
+        const reviewCount = resume && Number(resume.reviewCount) > 0 ? Math.floor(Number(resume.reviewCount)) : pending.length;
+        const pendingText = pending.length > 0
+          ? tr('待核对写操作（共 ' + Math.max(reviewCount, pending.length) + ' 项，显示 ' + pending.length + ' 项）：', 'Pending writes needing review (' + Math.max(reviewCount, pending.length) + ' total, showing ' + pending.length + '): ')
+            + pending.map((it) => {
+              const tool = it && typeof it.tool === 'string' && it.tool ? it.tool : tr('未知工具', 'unknown tool');
+              const at = it && Number(it.at) > 0 ? ' · ' + fmtDate(it.at) : '';
+              return tool + at;
+            }).join(tr('；', '; '))
+          : '';
+        const busyNow = !!rowBusy;
+        const badgeItems = [
+          [T(RUN_STATUS[r.status] || r.status || '—'), r.status === 'completed' ? 'good' : r.status === 'failed' ? 'bad' : (r.status === 'running' || r.status === 'interrupted') ? 'warn' : 'neutral'],
+          [T(ROLE_LABEL[r.role] || r.role || '—'), 'info'],
+        ];
+        if (attempts > 0) badgeItems.push([attemptText, 'neutral']);
+        if (originText) badgeItems.push([originText, 'neutral']);
+        const showActions = canResume || showAbandon;
+        return h('div', { className: 'tluo-mem-run-row', key: r.id },
+          h('div', { className: 'tluo-mem-row' },
+            h('span', { className: 'tluo-mem-mono tluo-mem-small' }, raw(r.id || '—')),
+            h(Badges, { items: badgeItems })),
+          h('div', { className: 'tluo-mem-small' },
+            raw(fmtDate(r.startedAt) + (r.endedAt ? tr(' · 用时 ', ' · duration ') + fmtDuration(r.endedAt - r.startedAt) : '') + tr(' · 改动 ', ' · changes ') + (r.changes ?? 0) + tr(' · 发现 ', ' · findings ') + (r.findings ?? 0) + (r.scan ? tr(' · 扫描 ', ' · scanned ') + r.scan.scanned + (r.scan.error ? tr('（错误：', ' (error: ') + r.scan.error + tr('）', ')') : '') : '') + (r.side?.tidy?.failedBatches ? tr(' · 整理失败 ', ' · tidy failures: ') + r.side.tidy.failedBatches + tr(' 批（', ' batches (') + (r.side.tidy.error || tr('未知错误', 'unknown error')) + tr('）', ')') : ''))),
+          resume && headParts.length ? h('div', { className: 'tluo-mem-small' }, raw(tr('恢复信息：', 'Recovery: ') + headParts.join(' · '))) : null,
+          completionPending
+            ? h('div', { className: 'tluo-mem-muted tluo-mem-small' }, tr('上次运行的收尾上报尚未应用，服务端会补应用。', 'The previous run’s completion report has not been applied yet; the server will apply it.'))
+            : null,
+          r.usage ? h('div', { className: 'tluo-mem-muted tluo-mem-small' }, raw(tr('用量：', 'Usage: ') + usageLine(r.usage) + (r.usage.byKind && Object.keys(r.usage.byKind).length ? tr('。环节：', '. Steps: ') + kindLine(r.usage.byKind) : ''))) : null,
+          r.detail ? h('div', { className: 'tluo-mem-muted tluo-mem-small' }, raw(r.detail)) : null,
+          showGuard
+            ? h('div', { className: 'tluo-mem-banner tluo-mem-banner-warn' },
+                h('div', null, tr('护栏暂停，请先确认本次花费', 'Usage guard paused; confirm this usage first')),
+                h('div', { className: 'tluo-mem-actions' },
+                  h(Btn, { size: 'sm', onClick: () => { confirmUsageForRun(r); }, disabled: busyNow }, tr('确认花费', 'Confirm usage')),
+                  h('span', { className: 'tluo-mem-muted tluo-mem-small' }, tr('确认成功后这里会出现「继续运行」按钮；确认花费本身不会续跑。', 'After confirming, a "Resume run" button appears here; confirming usage never resumes the run by itself.'))))
+            : null,
+          showReview
+            ? h('div', { className: 'tluo-mem-banner tluo-mem-banner-warn' },
+                h('div', null, tr('需要人工核对：上次写操作结果不确定', 'Manual review needed: the previous write result is uncertain')),
+                pendingText ? h('div', { className: 'tluo-mem-muted tluo-mem-small' }, raw(pendingText)) : null,
+                h('div', { className: 'tluo-mem-actions' },
+                  h(Btn, { size: 'sm', onClick: () => { recheckRun(r); }, disabled: busyNow }, tr('重新核对', 'Recheck')),
+                  h('span', { className: 'tluo-mem-muted tluo-mem-small' }, tr('由服务端核对这些写操作的真实结果；不会强行重试，也不会假定未生效。', 'The server checks what these writes actually did; nothing is force-retried and nothing is assumed not to have happened.'))))
+            : null,
+          showStuck
+            ? h('div', { className: 'tluo-mem-muted tluo-mem-small' }, tr('该中断运行当前不能继续：恢复信息不完整或尚未达到续跑条件。', 'This interrupted run cannot be continued right now: recovery metadata is incomplete or resume conditions are not met.'))
+            : null,
+          showActions
+            ? h('div', { className: 'tluo-mem-actions' },
+                canResume ? h(Btn, { size: 'sm', tone: 'primary', onClick: () => { resumeRun(r); }, disabled: busyNow }, tr('继续运行', 'Resume run')) : null,
+                showAbandon ? h(Btn, { size: 'sm', tone: 'danger', onClick: () => { abandonRun(r); }, disabled: busyNow }, tr('放弃本次运行', 'Abandon run')) : null)
+            : null);
       }
       return h('div', { className: 'tluo-mem-stack' },
         h('div', { className: 'tluo-mem-banner ' + (s2.autoTriggers ? 'tluo-mem-banner-info' : 'tluo-mem-banner-warn') },
@@ -2968,14 +3193,7 @@ window.__ModuleLoader__.load({
         error ? h(ErrorBox, { message: error, onRetry: () => { load(); refresh(); } }) : null,
         h(Card, { title: '最近整理运行（最多 50 条）', sub: '只展示元数据，不展示 prompt 或模型输出原文。',
           actions: h(Btn, { size: 'sm', onClick: () => { load(); refresh(); }, disabled: loading }, loading ? '加载中…' : '刷新') },
-          runs.length === 0 ? h(Empty) : h('div', { className: 'tluo-mem-list-sm' }, runs.map((r) => h('div', { className: 'tluo-mem-run-row', key: r.id },
-            h('div', { className: 'tluo-mem-row' },
-              h('span', { className: 'tluo-mem-mono tluo-mem-small' }, raw(r.id || '—')),
-              h(Badges, { items: [[T(RUN_STATUS[r.status] || r.status || '—'), r.status === 'completed' ? 'good' : r.status === 'failed' ? 'bad' : r.status === 'running' ? 'warn' : 'neutral'], [T(ROLE_LABEL[r.role] || r.role || '—'), 'info']] })),
-            h('div', { className: 'tluo-mem-small' },
-              raw(fmtDate(r.startedAt) + (r.endedAt ? tr(' · 用时 ', ' · duration ') + fmtDuration(r.endedAt - r.startedAt) : '') + tr(' · 改动 ', ' · changes ') + (r.changes ?? 0) + tr(' · 发现 ', ' · findings ') + (r.findings ?? 0) + (r.scan ? tr(' · 扫描 ', ' · scanned ') + r.scan.scanned + (r.scan.error ? tr('（错误：', ' (error: ') + r.scan.error + tr('）', ')') : '') : '') + (r.side?.tidy?.failedBatches ? tr(' · 整理失败 ', ' · tidy failures: ') + r.side.tidy.failedBatches + tr(' 批（', ' batches (') + (r.side.tidy.error || tr('未知错误', 'unknown error')) + tr('）', ')') : ''))),
-            r.usage ? h('div', { className: 'tluo-mem-muted tluo-mem-small' }, raw(tr('用量：', 'Usage: ') + usageLine(r.usage) + (r.usage.byKind && Object.keys(r.usage.byKind).length ? tr('。环节：', '. Steps: ') + kindLine(r.usage.byKind) : ''))) : null,
-            r.detail ? h('div', { className: 'tluo-mem-muted tluo-mem-small' }, raw(r.detail)) : null)))));
+          runs.length === 0 ? h(Empty) : h('div', { className: 'tluo-mem-list-sm' }, runs.map((r) => renderRunRow(r)))));
     }
 
     // ------------------------------------------------------------------ 遗忘清理
@@ -3506,6 +3724,7 @@ window.__ModuleLoader__.load({
       const [error, setError] = useState('');
       const [notice, setNotice] = useState(null);
       const [acking, setAcking] = useState(false);
+      const [runsRevision, setRunsRevision] = useState(0);
       const noticeTimer = useRef(null);
       const requestSeq = useRef(0);
       const rootRef = useRef(null);
@@ -3561,6 +3780,9 @@ window.__ModuleLoader__.load({
           await rpc('usage.ack');
           flash('已确认本次用量；后续调用将按新的预期基线重新统计。', 'ok');
           await load();
+          // 让已挂载的运行页立刻重新拉取：确认花费后若存在已解除护栏的中断运行，
+          // 其「继续运行」按钮应在当前视图直接出现，不需要用户再猜下一步。
+          setRunsRevision((n) => n + 1);
         } catch (err) {
           flash(tr('恢复调用失败：', 'Could not resume memory calls: ') + ((err && err.message) || String(err)), 'bad');
         } finally {
@@ -3598,7 +3820,7 @@ window.__ModuleLoader__.load({
         return h('button', { key: t.id, type: 'button', className: 'tluo-mem-tab' + (tab === t.id ? ' tluo-mem-tab-active' : ''), onClick: () => openTab(t.id), 'aria-current': tab === t.id ? 'page' : undefined },
           t.label, badge ? h('span', { className: 'tluo-mem-tab-badge' }, badge) : null);
       });
-      const props = { data, refresh, flash, openTab };
+      const props = { data, refresh, flash, openTab, runsRevision };
       let body = null;
       if (tab === 'overview') body = h(OverviewTab, props);
       else if (tab === 'memories') body = h(MemoriesTab, { data, refresh, flash, openTab, initialFilter: memoryFilter });

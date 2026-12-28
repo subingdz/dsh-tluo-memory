@@ -248,7 +248,7 @@ export function createSplitProposalApi({ store }) {
    * agent 提交拆分申请。只接受 origin='owner' 的活跃人工记忆；校验全部通过才写一条 pending，
    * 不触碰任何记忆。完全相同的 parts 对同一源条/同一版本重复提交时复用已有 pending（幂等）。
    */
-  async function request({ sourceId, parts, reason = '', requestedBy = 's2' } = {}) {
+  async function request({ id, sourceId, parts, reason = '', requestedBy = 's2' } = {}) {
     requireTable()
     return withKey(LOCK, async () => {
       const sid = String(sourceId ?? '').trim()
@@ -271,7 +271,7 @@ export function createSplitProposalApi({ store }) {
         return { ...prev }
       }
       const rec = {
-        id: 'sprop-' + randomUUID(),
+        id: typeof id === 'string' && id.trim() ? id.trim() : 'sprop-' + randomUUID(),
         sourceId: sid,
         sourceVersion: src.version,
         sourceFingerprint: fingerprint,

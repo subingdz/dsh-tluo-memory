@@ -5,6 +5,58 @@ import { FEEDBACK_LOCK_KEY, creditOfScore, penaltyOfScore, round4 } from './rein
 import { emptyForgetCounts, forgetTokens, redactText } from './forget.js'
 import { dutyBucketsFor, emptyDutyBuckets, usageDuty } from './usage-duty.js'
 import { equivalentTokens, plannedEquivalent } from './usage-guard.js'
+import { isDeepStrictEqual } from 'node:util'
+import { meterToLedgerUsage, normalizeLedger } from './s2/ledger.js'
+
+/** B4：返回给调用方的 run 记录做深拷贝，避免调用方改动 store 内的对象。 */
+function cloneRunRecord(run) {
+  if (run == null) return run
+  try {
+    return JSON.parse(JSON.stringify(run))
+  } catch {
+    return run
+  }
+}
+
+/**
+ * B4：run 是否带完整的跨运行恢复元数据。
+ * 旧行/半截快照（缺 role/scope/sessionIds/pending 或 resume.version 不是 1）
+ * 一律不可续，不能凭猜测补快照。
+ */
+function hasCompleteRecoveryMetadata(run) {
+  if (!run || typeof run !== 'object') return false
+  const task = run.task
+  if (!task || typeof task !== 'object' || Array.isArray(task)) return false
+  if (typeof task.role !== 'string' || !task.role.trim()) return false
+  if (typeof task.scope !== 'string' || !task.scope.trim()) return false
+  if (!Array.isArray(task.sessionIds)) return false
+  if (!Array.isArray(task.pending)) return false
+  const resume = run.resume
+  if (!resume || typeof resume !== 'object' || Array.isArray(resume)) return false
+  if (resume.version !== 1) return false
+  return true
+}
+
+/** B4：台账里是否还有未决/待核对的副作用意图。 */
+function hasPendingIntents(run) {
+  const intents = run?.ledger?.intents
+  return Boolean(intents && typeof intents === 'object' && !Array.isArray(intents) && Object.keys(intents).length > 0)
+}
+
+/**
+ * B4 prune：只允许淘汰终态历史。running/interrupted 永远保留；
+ * completed 且仍有待应用 completion（completion 存在但 appliedAt 为空）也保留。
+ * 没有 completion 的旧 completed 记录按终态历史处理。
+ */
+function isPrunableRun(run) {
+  if (!run || typeof run !== 'object') return false
+  if (run.status === 'running' || run.status === 'interrupted') return false
+  if (run.status === 'completed') {
+    const completion = run.resume?.completion
+    if (completion && !completion.appliedAt) return false
+  }
+  return true
+}
 
 /**
  * Acquire several withKey lock chains at once, in a fixed (sorted) order, and run
@@ -821,7 +873,7 @@ export class Store {
   }
 
   /** 拆分：原条标 mergedInto 指向第一条拆出的，拆出的各条独立。源条与新建各条同一锁域、先校验后写入。 */
-  async splitMemory({ sourceId, parts, sessionId, actor = 'system' }) {
+  async splitMemory({ sourceId, parts, sessionId, actor = 'system', partIds }) {
     const srcKey = String(sourceId ?? '')
     const list = Array.isArray(parts) ? parts : []
     if (!srcKey) throw new Error('splitMemory: sourceId is required')
@@ -838,6 +890,19 @@ export class Store {
         if (!p || typeof p.content !== 'string' || !p.content.trim()) throw fail('splitMemory: each part needs content')
         if (p.domain && p.domain !== src.domain) throw fail(`splitMemory: part domain ${p.domain} differs from source ${src.domain}`)
       }
+      let plannedIds = null
+      if (partIds !== undefined) {
+        if (!Array.isArray(partIds) || partIds.length !== list.length) {
+          throw fail('splitMemory: partIds length does not match parts')
+        }
+        plannedIds = partIds.map((id) => String(id ?? ''))
+        if (plannedIds.some((id) => !id) || new Set(plannedIds).size !== plannedIds.length) {
+          throw fail('splitMemory: partIds must be unique non-empty ids')
+        }
+        if (plannedIds.some((id) => this.memories.get(id))) {
+          throw fail('splitMemory: a planned part id already exists; refusing to overwrite an existing memory')
+        }
+      }
       if (src.mergedInto || src.archivedAt || src.validity === 'invalid' || src.validity === 'stale') {
         throw fail(`memory ${srcKey} is no longer active and cannot be split`)
       }
@@ -848,8 +913,10 @@ export class Store {
       }
       const created = []
       try {
-        for (const p of list) {
+        for (let i = 0; i < list.length; i++) {
+          const p = list[i]
           const rec = await this.createMemory({
+            id: plannedIds ? plannedIds[i] : undefined,
             domain: p.domain || src.domain,
             domainKey: p.domainKey || src.domainKey,
             content: p.content,
@@ -1280,7 +1347,9 @@ export class Store {
       removed.candidates = drop.size
     }
 
-    const runs = [...this.runs.entries()].map(([id, r]) => ({ id, r }))
+    // B4：可续/运行中/待提交 completion 的记录永不参与淘汰，也不占 runsMax 名额；
+    // runsMax 只约束可清理的终态历史（旧 completed/failed/skipped/partial）。
+    const runs = [...this.runs.entries()].filter(([, r]) => isPrunableRun(r)).map(([id, r]) => ({ id, r }))
     if (runs.length > runsMax) {
       runs.sort((a, b) => (b.r.startedAt || 0) - (a.r.startedAt || 0))
       const ids = runs.slice(runsMax).map((x) => x.id)
@@ -1430,6 +1499,549 @@ export class Store {
       await this.runs.update(id, () => ({ ...cur, ledger: next }))
       return next
     })
+  }
+
+  /**
+   * B4：原子认领一次 interrupted run 的续跑。检查与写入都在 run 锁内完成；
+   * 业务拒绝用返回值表达（不抛异常）。
+   *
+   * 成功：{ok:true, run, attempt, owner}
+   * 拒绝：{ok:false, reason, detail, guard?}
+   * reason: not-found | already-running | not-resumable | already-reported |
+   *         needs-review | usage-guard | manual-only
+   *
+   * reviewPending 仅供内部对账在重新核对意图后使用；对外（UI/手动继续）不得传。
+   */
+  async claimRunResume(runId, { owner, mode = 'manual', now = Date.now(), reviewPending = false } = {}) {
+    const id = String(runId ?? '')
+    return withKey('run:' + id, async () => {
+      const cur = this.runs.get(id)
+      if (!cur) return { ok: false, reason: 'not-found', detail: '运行记录不存在' }
+      if (cur.status === 'running') return { ok: false, reason: 'already-running', detail: '该运行已被认领，正在执行' }
+      if (cur.status !== 'interrupted') {
+        return { ok: false, reason: 'not-resumable', detail: `当前状态 ${String(cur.status)} 不可续跑` }
+      }
+      if (cur.ledger && cur.ledger.phase === 'reported') {
+        return { ok: false, reason: 'already-reported', detail: '台账已报告完成，不再续跑，等待/执行完成收尾' }
+      }
+      if (!hasCompleteRecoveryMetadata(cur)) {
+        return { ok: false, reason: 'not-resumable', detail: '缺少完整的任务快照或恢复元数据，不能按同一 run 续跑' }
+      }
+      if (mode !== 'manual' && mode !== 'auto') {
+        return { ok: false, reason: 'not-resumable', detail: `未知的续跑模式：${String(mode)}` }
+      }
+      const resume = cur.resume && typeof cur.resume === 'object' ? cur.resume : {}
+      const blocked = resume.blockedBy
+      if (blocked === 'needs-review' && reviewPending !== true) {
+        return { ok: false, reason: 'needs-review', detail: '存在未决/待核对的写操作，需先核对完成' }
+      }
+      if (blocked && blocked !== 'usage-guard' && blocked !== 'needs-review') {
+        return { ok: false, reason: 'needs-review', detail: `存在未知阻断 ${String(blocked)}，未核对前不能继续` }
+      }
+      // 全局护栏暂停是事实源：即使 blockedBy/停因是空的，也不能放行续跑。
+      const guard = this.getS2State()?.usageGuard || null
+      if (guard?.paused === true) {
+        return {
+          ok: false,
+          reason: 'usage-guard',
+          detail: '护栏已暂停，请先核对花费并完成显式确认',
+          guard: cloneRunRecord(guard),
+        }
+      }
+      if (mode === 'auto' && cur.origin !== 'auto') {
+        return { ok: false, reason: 'manual-only', detail: 'owner 发起的运行只能手动继续' }
+      }
+      const prevAttempts = Math.max(0, Math.floor(Number(resume.attempts) || 0))
+      const attempt = prevAttempts + 1
+      const nextResume = {
+        ...resume,
+        version: 1,
+        attempts: attempt,
+        stopReason: null,
+        blockedBy: null,
+        // 不清历史中断时刻；保留 task/ledger/completion。
+        interruptedAt: resume.interruptedAt ?? null,
+        lease: { attempt, owner: String(owner || ''), since: now },
+        completion: resume.completion ?? null,
+      }
+      const next = { ...cur, status: 'running', resume: nextResume }
+      await this.runs.update(id, () => next)
+      return { ok: true, run: cloneRunRecord(next), attempt, owner: nextResume.lease.owner }
+    })
+  }
+
+  /**
+   * B4：仅当当前租约仍属于 attempt 时，把 running 收为 interrupted。
+   * 不写假 endedAt（保持 null/原值）、不改 ledger/task、不递增 attempts。
+   * 返回 {ok:true, run} 或 {ok:false, reason:'stale-attempt'|'not-found'|'not-running'}。
+   */
+  async markRunInterrupted(runId, attempt, { reason, blockedBy = null, now = Date.now(), detail = null, usage = null, findings, changes, scan, side } = {}) {
+    const id = String(runId ?? '')
+    return withKey('run:' + id, async () => {
+      const cur = this.runs.get(id)
+      if (!cur) return { ok: false, reason: 'not-found' }
+      if (cur.status !== 'running') return { ok: false, reason: 'not-running' }
+      const resume = cur.resume && typeof cur.resume === 'object' ? cur.resume : null
+      const lease = resume?.lease
+      const attemptNum = Number(attempt)
+      const leaseMatches = Boolean(lease) && Number.isFinite(attemptNum) && Number(lease.attempt) === attemptNum
+      // attempts 是已开始的次数，正常情况下与当前租约 attempt 相同。
+      const attemptsMatch = resume?.attempts == null || Number(resume.attempts) === attemptNum
+      if (!leaseMatches || !attemptsMatch) return { ok: false, reason: 'stale-attempt' }
+      if (cur.ledger && typeof cur.ledger === 'object' && cur.ledger.phase === 'reported') {
+        return { ok: false, reason: 'already-reported' }
+      }
+      const block = blockedBy === 'needs-review' || blockedBy === 'usage-guard' ? blockedBy : null
+      const nextResume = {
+        ...(resume || {}),
+        version: resume?.version ?? 1,
+        attempts: resume?.attempts ?? attemptNum,
+        stopReason: reason != null ? String(reason) : null,
+        blockedBy: block,
+        interruptedAt: now,
+        lease: null,
+        completion: resume?.completion ?? null,
+      }
+      const next = {
+        ...cur,
+        status: 'interrupted',
+        detail: detail != null ? String(detail) : (cur.detail ?? null),
+        endedAt: cur.endedAt ?? null,
+        resume: nextResume,
+        // 可选：中断时一并保存跨 attempt 累计用量快照；不传则保留 cur.usage。
+        ...(usage && typeof usage === 'object' && !Array.isArray(usage) ? { usage: meterToLedgerUsage(usage) } : {}),
+        // 中断不是“什么都没发生”：已扫描/变更/归档的只读汇总随本次 fence 一起落盘，
+        // 否则进程重启或 UI 回读时看不到中断前已经完成的 tidy/side 结果。
+        ...(findings !== undefined ? { findings: Math.max(0, Math.floor(Number(findings) || 0)) } : {}),
+        ...(changes !== undefined ? { changes: Math.max(0, Math.floor(Number(changes) || 0)) } : {}),
+        ...(scan !== undefined ? { scan: cloneRunRecord(scan) } : {}),
+        ...(side !== undefined ? { side: cloneRunRecord(side) } : {}),
+      }
+      await this.runs.update(id, () => next)
+      return { ok: true, run: cloneRunRecord(next) }
+    })
+  }
+
+  /**
+   * B4：owner 显式放弃一次中断的运行。
+   * 仅 status==='interrupted' 可放弃；status -> failed，endedAt=now（明确动作的真实
+   * 时刻），resume.stopReason='abandoned'，清 blockedBy/lease，写 finalizedAt=now；
+   * ledger/task 原样保留供审计，不删数据。业务拒绝不抛异常。
+   */
+  async abandonInterruptedRun(runId, { now = Date.now(), owner = 'owner' } = {}) {
+    void owner
+    const id = String(runId ?? '')
+    return withKey('run:' + id, async () => {
+      const cur = this.runs.get(id)
+      if (!cur) return { ok: false, reason: 'not-found' }
+      if (cur.status !== 'interrupted') return { ok: false, reason: 'not-resumable' }
+      const prevResume = cur.resume && typeof cur.resume === 'object' ? cur.resume : {}
+      const detail = typeof cur.detail === 'string' && cur.detail.trim() ? cur.detail : 'abandoned by owner'
+      const resume = {
+        ...prevResume,
+        version: prevResume.version ?? 1,
+        stopReason: 'abandoned',
+        blockedBy: null,
+        lease: null,
+        finalizedAt: now,
+      }
+      const next = { ...cur, status: 'failed', detail, endedAt: now, resume }
+      await this.runs.update(id, () => next)
+      return { ok: true, run: cloneRunRecord(next) }
+    })
+  }
+
+  /**
+   * B4：对 interrupted run 重新核对未决意图。
+   * 仅 status==='interrupted' 可调用；mutate 收到的是台账副本（隔离，mutate 抛错
+   * 时 store 内记录不被改坏，fail-closed），签名 `async mutate(rawLedgerOrNull, run)`
+   * 返回下一 ledger 或 null/undefined（视为不改）；返回值 normalize 成 v2 后写回。
+   * 若仍有未解决 intents（intents 非空）→ blockedBy='needs-review'、stopReason='intent-unknown'；
+   * 若无 intents 且原 blockedBy==='needs-review' → 清 blockedBy，stopReason 为
+   * 'intent-unknown' 时清 null；status 仍 interrupted，不改 lease/attempts。
+   * 返回 {ok:true, run, blocked, blockedBy, result, ledger}（blocked 为布尔）。
+   * 不吞 mutate 抛出的错。
+   */
+  async recheckInterruptedRun(runId, mutate, { now = Date.now() } = {}) {
+    void now
+    const id = String(runId ?? '')
+    return withKey('run:' + id, async () => {
+      const cur = this.runs.get(id)
+      if (!cur) return { ok: false, reason: 'not-found' }
+      if (cur.status !== 'interrupted') return { ok: false, reason: 'not-resumable' }
+      const inputLedger = cur.ledger == null ? null : cloneRunRecord(cur.ledger)
+      // 不 catch：mutate 抛错必须上抛且不改行（fail-closed）。
+      const result = await mutate(inputLedger, cloneRunRecord(cur))
+      const meta = {
+        runId: id,
+        taskSessionId: (cur.ledger && cur.ledger.taskSessionId) || '',
+        role: (cur.ledger && cur.ledger.role) || cur.role || '',
+      }
+      const nextLedger = result == null ? (cur.ledger ?? null) : normalizeLedger(result, meta)
+      const intents = nextLedger && typeof nextLedger === 'object' ? nextLedger.intents : null
+      const hasIntents = Boolean(
+        intents && typeof intents === 'object' && !Array.isArray(intents) && Object.keys(intents).length > 0,
+      )
+      const prevResume = cur.resume && typeof cur.resume === 'object' ? cur.resume : {}
+      const resume = { ...prevResume }
+      if (hasIntents) {
+        resume.blockedBy = 'needs-review'
+        resume.stopReason = 'intent-unknown'
+      } else if (prevResume.blockedBy === 'needs-review') {
+        resume.blockedBy = null
+        if (prevResume.stopReason === 'intent-unknown') resume.stopReason = null
+      }
+      const ledgerChanged = result != null && !isDeepStrictEqual(cur.ledger ?? null, nextLedger)
+      const resumeChanged = !isDeepStrictEqual(prevResume, resume)
+      let finalRun = cur
+      if (ledgerChanged || resumeChanged) {
+        finalRun = { ...cur, resume, ...(ledgerChanged ? { ledger: nextLedger } : {}) }
+        await this.runs.update(id, () => finalRun)
+      }
+      return {
+        ok: true,
+        run: cloneRunRecord(finalRun),
+        blocked: Boolean(resume.blockedBy),
+        blockedBy: resume.blockedBy ?? null,
+        result,
+        ledger: nextLedger,
+      }
+    })
+  }
+
+  /**
+   * B4 fenced 台账写：仅当当前租约属于 attempt（给了 options.owner 时还须匹配
+   * owner）才执行 mutate。不匹配抛错并带 code='STALE_ATTEMPT'；run 不存在抛
+   * code='RUN_NOT_FOUND'。mutate 返回 null/undefined 表示不改（返回原台账）。
+   * 旧 updateRunLedger 保持不变，供旧流程使用。
+   */
+  async updateRunLedgerForAttempt(runId, attempt, mutate, options = {}) {
+    const id = String(runId ?? '')
+    const owner = options && typeof options === 'object' ? options.owner : undefined
+    return withKey('run:' + id, async () => {
+      const cur = this.runs.get(id)
+      if (!cur) {
+        const err = new Error(`run not found: ${id}`)
+        err.code = 'RUN_NOT_FOUND'
+        throw err
+      }
+      const lease = cur.resume?.lease
+      const attemptNum = Number(attempt)
+      const attemptMatches = Boolean(lease) && Number.isFinite(attemptNum) && Number(lease.attempt) === attemptNum
+      const ownerMatches = owner === undefined || owner === null || String(lease?.owner ?? '') === String(owner)
+      if (!attemptMatches || !ownerMatches) {
+        const err = new Error(
+          `stale attempt for run ${id}: expected lease attempt ${lease?.attempt ?? 'none'}, got ${String(attempt)}`,
+        )
+        err.code = 'STALE_ATTEMPT'
+        throw err
+      }
+      const next = mutate(cur.ledger ?? null)
+      if (next == null) return cur.ledger ?? null
+      await this.runs.update(id, () => ({ ...cur, ledger: next }))
+      return next
+    })
+  }
+
+  /**
+   * B4：仅当当前租约属于 attempt 时写入终态/收尾 patch，并清 resume.lease。
+   * 旧 attempt 的收尾不能污染新 attempt；返回 {ok:true, run} 或 {ok:false, reason}。
+   * endedAt 用 patch.endedAt（number）或当前时刻；resume 元数据（含 completion）保留。
+   */
+  async finishRunAttempt(runId, attempt, patch = {}) {
+    const id = String(runId ?? '')
+    return withKey('run:' + id, async () => {
+      const cur = this.runs.get(id)
+      if (!cur) return { ok: false, reason: 'not-found' }
+      const lease = cur.resume?.lease
+      const attemptNum = Number(attempt)
+      if (!lease || !Number.isFinite(attemptNum) || Number(lease.attempt) !== attemptNum) {
+        return { ok: false, reason: 'stale-attempt' }
+      }
+      if (cur.status !== 'running') return { ok: false, reason: 'not-running' }
+      const patchRow = patch && typeof patch === 'object' ? patch : {}
+      if (cur.ledger && typeof cur.ledger === 'object' && cur.ledger.phase === 'reported' && patchRow.status !== 'completed') {
+        // 已提交报告是终态事实；不能用 interrupted/failed 覆盖，收尾必须走 finishReportedRun。
+        return { ok: false, reason: 'already-reported' }
+      }
+      const prevResume = cur.resume && typeof cur.resume === 'object' ? cur.resume : null
+      const patchResume = patchRow.resume && typeof patchRow.resume === 'object' ? patchRow.resume : null
+      let resume = prevResume
+      if (prevResume || patchResume) {
+        resume = { ...(prevResume || {}), ...(patchResume || {}), lease: null }
+      }
+      if (patchRow.resume === null) resume = null
+      const endedAt = typeof patchRow.endedAt === 'number' ? patchRow.endedAt : Date.now()
+      const next = { ...cur, ...patchRow, endedAt, ...(resume ? { resume } : {}) }
+      await this.runs.update(id, () => next)
+      return { ok: true, run: cloneRunRecord(next) }
+    })
+  }
+
+  /**
+   * B4：把台账已 reported 但尚未收尾的 run 补齐为 completed。
+   * - 只改 run，不应用 completion 游标（由 applyRunCompletion 负责）。
+   * - 幂等：已 completed 且字段一致时 changed=false。
+   * - 旧 ledger 没有 usage 时保留现有 run.usage 或 null，不伪造 0。
+   * - endedAt 用报告时刻（或现在），另记 resume.finalizedAt=now；
+   *   已是 completed 的记录保留已有 endedAt/detail/finalizedAt，避免覆盖更好的信息。
+   */
+  async finishReportedRun(runId, { now = Date.now() } = {}) {
+    const id = String(runId ?? '')
+    return withKey('run:' + id, async () => {
+      const cur = this.runs.get(id)
+      if (!cur) return { ok: false, changed: false, run: null, reason: 'not-found' }
+      if (!cur.ledger || typeof cur.ledger !== 'object' || cur.ledger.phase !== 'reported') {
+        return { ok: false, changed: false, run: cloneRunRecord(cur), reason: 'not-reported' }
+      }
+      if (cur.status !== 'running' && cur.status !== 'completed' && cur.status !== 'interrupted') {
+        return { ok: false, changed: false, run: cloneRunRecord(cur), reason: 'bad-status' }
+      }
+      const prevResume = cur.resume && typeof cur.resume === 'object' ? cur.resume : {}
+      const summary = cur.ledger.report && typeof cur.ledger.report.summary === 'string' ? cur.ledger.report.summary : ''
+      const keepExistingDetail = cur.status === 'completed' && typeof cur.detail === 'string' && cur.detail.trim()
+      const detail = keepExistingDetail ? cur.detail : summary.trim() ? summary : (cur.detail ?? null)
+      const rawChanges = Number(cur.ledger.changes)
+      const changes = Number.isFinite(rawChanges) ? Math.max(0, Math.floor(rawChanges)) : (Number(cur.changes) || 0)
+      const rawUsage = cur.ledger.usage
+      const usage = rawUsage && typeof rawUsage === 'object' ? meterToLedgerUsage(rawUsage) : (cur.usage ?? null)
+      const reportAt = Number(cur.ledger.report?.at)
+      const endedAt =
+        cur.status === 'completed' && typeof cur.endedAt === 'number'
+          ? cur.endedAt
+          : Number.isFinite(reportAt) && reportAt > 0
+            ? reportAt
+            : now
+      const resume = {
+        ...prevResume,
+        version: prevResume.version ?? 1,
+        attempts: Number.isFinite(Number(prevResume.attempts)) ? Math.max(0, Math.floor(Number(prevResume.attempts))) : 1,
+        stopReason: null,
+        interruptedAt: prevResume.interruptedAt ?? null,
+        blockedBy: null,
+        lease: null,
+        completion: prevResume.completion ?? null,
+        finalizedAt: prevResume.finalizedAt ?? now,
+      }
+      const next = { ...cur, status: 'completed', detail, changes, usage, endedAt, resume }
+      const changed =
+        cur.status !== 'completed' ||
+        cur.detail !== detail ||
+        cur.changes !== changes ||
+        !isDeepStrictEqual(cur.usage ?? null, usage) ||
+        cur.endedAt !== endedAt ||
+        !isDeepStrictEqual(cur.resume ?? null, resume)
+      if (!changed) return { ok: true, changed: false, run: cloneRunRecord(cur) }
+      await this.runs.update(id, () => next)
+      return { ok: true, changed: true, run: cloneRunRecord(next) }
+    })
+  }
+
+  /**
+   * B4：启动对账（可替代 index 的 reapOrphanRuns 调用，旧方法保留给旧测试）。
+   *
+   * - running + ledger.phase==='reported'：补齐 completed（不改 task/ledger）；
+   * - running + ledger.phase==='working' + 完整恢复元数据：转 interrupted（进程退出），
+   *   有未决 intents 时 blockedBy='needs-review'；不写假 endedAt；
+   * - running + 无完整快照/旧数据：按旧语义 skipped + orphaned；
+   * - 已 interrupted：不改状态/不重置 interruptedAt；完整的可续记录若仍有 intents
+   *   且 blockedBy 不是 needs-review，补标 needs-review；
+   * - completed 但 completion 尚未应用：按 applyAfter 幂等补应用 completion。
+   *
+   * 返回 {reported, interrupted, orphaned, needsReview, failed} 计数；
+   * 单条坏记录 catch 计入 failed，不让整个启动失败。
+   */
+  async reconcileRunsOnBoot({ now = Date.now(), owner = 'boot' } = {}) {
+    void owner
+    const result = { reported: 0, interrupted: 0, orphaned: 0, needsReview: 0, failed: 0 }
+    const ids = [...this.runs.entries()].map(([id]) => id)
+    for (const id of ids) {
+      let action = null
+      try {
+        action = await withKey('run:' + id, async () => {
+          const cur = this.runs.get(id)
+          if (!cur) return null
+          if (cur.status === 'running') {
+            if (cur.ledger && typeof cur.ledger === 'object' && cur.ledger.phase === 'reported') {
+              return { type: 'reported' }
+            }
+            if (
+              hasCompleteRecoveryMetadata(cur) &&
+              cur.ledger &&
+              typeof cur.ledger === 'object' &&
+              cur.ledger.phase === 'working'
+            ) {
+              const pending = hasPendingIntents(cur)
+              const prevResume = cur.resume && typeof cur.resume === 'object' ? cur.resume : {}
+              const leaseAttempt = Number(prevResume.lease?.attempt)
+              const attempts = Number.isFinite(Number(prevResume.attempts))
+                ? Math.max(0, Math.floor(Number(prevResume.attempts)))
+                : Number.isFinite(leaseAttempt) && leaseAttempt > 0
+                  ? Math.floor(leaseAttempt)
+                  : 1
+              const resume = {
+                ...prevResume,
+                version: 1,
+                attempts,
+                stopReason: prevResume.stopReason || 'process-exit',
+                interruptedAt: now,
+                blockedBy: pending ? 'needs-review' : null,
+                lease: null,
+                completion: prevResume.completion ?? null,
+              }
+              const next = {
+                ...cur,
+                status: 'interrupted',
+                detail: pending
+                  ? 'interrupted: process ended before this run finished; pending write intents need review'
+                  : 'interrupted: process ended before this run finished',
+                endedAt: cur.endedAt ?? null,
+                resume,
+              }
+              await this.runs.update(id, () => next)
+              return { type: 'interrupted' }
+            }
+            const next = {
+              ...cur,
+              status: 'skipped',
+              detail: 'orphaned: process ended before this run finished',
+              endedAt: cur.endedAt ?? null,
+              orphanedAt: now,
+            }
+            await this.runs.update(id, () => next)
+            return { type: 'orphaned' }
+          }
+          // 旧版本可能在报告已提交后误标为 interrupted（或启动对账在 finishReportedRun 前中断）。
+          // 台账 phase=reported 优先，修复为 completed，再由下方统一幂等应用 completion。
+          if (
+            cur.status === 'interrupted' &&
+            cur.ledger &&
+            typeof cur.ledger === 'object' &&
+            cur.ledger.phase === 'reported'
+          ) {
+            return { type: 'reported' }
+          }
+          if (cur.status === 'interrupted' && hasCompleteRecoveryMetadata(cur) && hasPendingIntents(cur)) {
+            if (cur.resume?.blockedBy !== 'needs-review') {
+              const next = {
+                ...cur,
+                resume: {
+                  ...(cur.resume && typeof cur.resume === 'object' ? cur.resume : {}),
+                  blockedBy: 'needs-review',
+                },
+              }
+              await this.runs.update(id, () => next)
+            }
+          }
+          return null
+        })
+      } catch {
+        result.failed++
+        continue
+      }
+      if (!action) continue
+      try {
+        if (action.type === 'reported') {
+          const finished = await this.finishReportedRun(id, { now })
+          if (finished.ok && finished.changed) result.reported++
+        } else if (action.type === 'interrupted') {
+          result.interrupted++
+        } else if (action.type === 'orphaned') {
+          result.orphaned++
+        }
+      } catch {
+        result.failed++
+      }
+    }
+    // 已 completed 但 completion 尚未应用（含上面刚补齐的 reported run）：
+    // 在锁外调用 applyRunCompletion；applyAfter 未到的保持未应用。
+    const allIds = [...this.runs.entries()].map(([id]) => id)
+    for (const id of allIds) {
+      try {
+        const run = this.runs.get(id)
+        if (run && run.status === 'completed' && run.resume?.completion && !run.resume.completion.appliedAt) {
+          await this.applyRunCompletion(id, { now })
+        }
+      } catch {
+        result.failed++
+      }
+    }
+    for (const [, run] of this.runs.entries()) {
+      if (run && run.status === 'interrupted' && run.resume?.blockedBy === 'needs-review') result.needsReview++
+    }
+    return result
+  }
+
+  /**
+   * B4：把 completed run 的 resume.completion 幂等应用到 s2state。
+   * 只处理 status==='completed'、completion.appliedAt 为空且 applyAfter 已到/为空。
+   *
+   * - timer：若当前 lastScanCursor 仍等于 scanCursorBefore（或都为 null）才写
+   *   scanCursorAfter（null 表示整圈结束），不倒退别人已推进的游标；
+   *   scanDone 时置 lastFullScanAt=doneAt||now 并清 lastCollectError。
+   * - backlog：置 lastBacklogScanAt=doneAt||now，清 lastCollectError。
+   * - manual-all：fullScanDone 时置 lastFullScanAt=doneAt||now，lastScanCursor=null。
+   *
+   * 先写 s2state，再在 run 锁内写回 completion.appliedAt=Date.now()。
+   * 返回 {applied:boolean, run?, state?}；不会给 interrupted/未完成 run 应用。
+   */
+  async applyRunCompletion(runId, { now = Date.now() } = {}) {
+    const id = String(runId ?? '')
+    const snapshot = this.runs.get(id)
+    if (!snapshot) return { applied: false, reason: 'not-found' }
+    if (snapshot.status !== 'completed') {
+      return { applied: false, run: cloneRunRecord(snapshot), reason: 'not-completed' }
+    }
+    const completion = snapshot.resume?.completion
+    if (!completion || typeof completion !== 'object') {
+      return { applied: false, run: cloneRunRecord(snapshot), reason: 'no-completion' }
+    }
+    if (completion.appliedAt) {
+      return { applied: false, run: cloneRunRecord(snapshot), reason: 'already-applied', state: this.getS2State() }
+    }
+    const applyAfter = completion.applyAfter
+    if (typeof applyAfter === 'number' && Number.isFinite(applyAfter) && applyAfter > now) {
+      return { applied: false, run: cloneRunRecord(snapshot), reason: 'not-due' }
+    }
+    const state = this.getS2State()
+    const patch = {}
+    const kind = completion.kind || null
+    const doneAt =
+      Number.isFinite(Number(completion.doneAt)) && Number(completion.doneAt) > 0 ? Number(completion.doneAt) : now
+    if (kind === 'timer') {
+      const before = completion.scanCursorBefore ?? null
+      const after = completion.scanCursorAfter ?? null
+      const current = state.lastScanCursor ?? null
+      if (current === before) patch.lastScanCursor = after
+      if (completion.scanDone === true) {
+        patch.lastFullScanAt = doneAt
+        patch.lastCollectError = null
+      }
+    } else if (kind === 'backlog') {
+      patch.lastBacklogScanAt = doneAt
+      patch.lastCollectError = null
+    } else if (kind === 'manual-all') {
+      if (completion.fullScanDone === true) {
+        patch.lastFullScanAt = doneAt
+        patch.lastScanCursor = null
+      }
+    }
+    if (Object.keys(patch).length > 0) await this.setS2State(patch)
+    const appliedAt = Date.now()
+    let updated = null
+    await withKey('run:' + id, async () => {
+      const cur = this.runs.get(id)
+      if (!cur || cur.status !== 'completed') return
+      const comp = cur.resume?.completion
+      if (!comp || typeof comp !== 'object' || comp.appliedAt) return
+      const next = { ...cur, resume: { ...cur.resume, completion: { ...comp, appliedAt } } }
+      await this.runs.update(id, () => next)
+      updated = next
+    })
+    if (!updated) {
+      return { applied: false, run: cloneRunRecord(this.runs.get(id) ?? snapshot), state: this.getS2State() }
+    }
+    return { applied: true, run: cloneRunRecord(updated), state: this.getS2State() }
   }
 
   /**

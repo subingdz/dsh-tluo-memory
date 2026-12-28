@@ -178,6 +178,7 @@ export function createUiBridge({
       && !(Number(r.orphanedAt) > 0)
       && typeof r.detail === 'string'
       && r.detail.startsWith('orphaned:');
+    const recovery = publicRecovery(r)
     return {
       id: r.id,
       role: runRole(r),
@@ -191,7 +192,110 @@ export function createUiBridge({
       orphanedAt: r.orphanedAt || (legacyOrphan ? r.endedAt || null : null),
       scan: r.scan ? { scanned: r.scan.scanned || 0, error: text(r.scan.error, 200) || null } : null,
       usage: r.usage || null,
+      origin: recovery.origin,
+      resumable: recovery.resumable,
+      canResume: recovery.canResume,
+      reviewable: recovery.reviewable,
+      recheckAvailable: recovery.recheckAvailable,
+      abandonable: recovery.abandonable,
+      guardBlocked: recovery.guardBlocked,
+      reviewBlocked: recovery.reviewBlocked,
+      resume: recovery.resume,
     }
+  }
+
+  /**
+   * B4：跨运行续跑的公开恢复视图。只做白名单投影：
+   * - 不返回 lease.owner / task.pending / task.sessionIds / task.cwd 等原始任务数据；
+   * - ledger.intents 只取 tool 与 at，不返回 receiptKey / args / allocatedId / pre 等；
+   * - 全局护栏只读取、不修改存储。
+   */
+  function readUsageGuard() {
+    try {
+      const state = store && typeof store.getS2State === 'function' ? store.getS2State() : null
+      const guard = state && state.usageGuard && typeof state.usageGuard === 'object' ? state.usageGuard : null
+      return { paused: !!guard && guard.paused === true, guard }
+    } catch {
+      return { paused: false, guard: null }
+    }
+  }
+
+  function publicRecovery(r) {
+    const raw = r && typeof r === 'object' ? r : {}
+    const resume = raw.resume && typeof raw.resume === 'object' && !Array.isArray(raw.resume) ? raw.resume : null
+    const task = raw.task && typeof raw.task === 'object' && !Array.isArray(raw.task) ? raw.task : null
+    const ledger = raw.ledger && typeof raw.ledger === 'object' && !Array.isArray(raw.ledger) ? raw.ledger : null
+    const interrupted = raw.status === 'interrupted'
+    const attemptsRaw = resume ? Number(resume.attempts) : 0
+    const attempts = Number.isFinite(attemptsRaw) && attemptsRaw > 0 ? Math.floor(attemptsRaw) : 0
+    const stopReason = resume && typeof resume.stopReason === 'string' && resume.stopReason.trim()
+      ? text(resume.stopReason.trim(), 80)
+      : null
+    const storedBlocked = resume && (resume.blockedBy === 'usage-guard' || resume.blockedBy === 'needs-review')
+      ? resume.blockedBy
+      : null
+    const intentMap = ledger && ledger.intents && typeof ledger.intents === 'object' && !Array.isArray(ledger.intents)
+      ? ledger.intents
+      : null
+    const intentEntries = intentMap
+      ? Object.keys(intentMap).map((key) => intentMap[key]).filter((it) => it && typeof it === 'object' && !Array.isArray(it))
+      : []
+    const pendingIntents = intentEntries.slice(0, 5).map((it) => {
+      const at = Number(it.at)
+      return {
+        tool: typeof it.tool === 'string' && it.tool.trim() ? text(it.tool.trim(), 80) : 'unknown',
+        at: Number.isFinite(at) && at > 0 ? at : null,
+      }
+    })
+    const guard = readUsageGuard()
+    // 存储里的 usage-guard 阻断只有在该 run 关联护栏（阻断或停因）且全局护栏仍暂停时才算数；
+    // 确认花费（usage.ack）之后视图立刻恢复为未阻断。
+    const guardBlocked = guard.paused && (storedBlocked === 'usage-guard' || stopReason === 'usage-guard')
+    // 未消除的未知/未决副作用意图一律 fail-closed：即使 blockedBy 尚未写回也按人工核对处理。
+    const reviewBlocked = interrupted && (storedBlocked === 'needs-review' || intentEntries.length > 0)
+    const taskComplete = !!task
+      && typeof task.role === 'string' && task.role.trim().length > 0
+      && typeof task.scope === 'string' && task.scope.trim().length > 0
+      && Array.isArray(task.sessionIds)
+      && Array.isArray(task.pending)
+    const versionOk = !!resume && resume.version === 1
+    const phase = ledger && typeof ledger.phase === 'string' ? ledger.phase : null
+    const resumable = interrupted && phase !== 'reported' && taskComplete && versionOk && !reviewBlocked
+    const reviewable = interrupted && reviewBlocked
+    const blockedBy = guardBlocked ? 'usage-guard' : (reviewBlocked ? 'needs-review' : null)
+    const canResume = resumable && blockedBy === null && !guard.paused
+    const completion = resume && resume.completion && typeof resume.completion === 'object' && !Array.isArray(resume.completion)
+      ? resume.completion
+      : null
+    const completionPending = !!(completion && !completion.appliedAt)
+    const interruptedAtRaw = resume ? Number(resume.interruptedAt) : 0
+    return {
+      origin: raw.origin === 'auto' || raw.origin === 'owner' ? raw.origin : null,
+      resume: resume
+        ? {
+            attempts,
+            stopReason,
+            blockedBy,
+            interruptedAt: Number.isFinite(interruptedAtRaw) && interruptedAtRaw > 0 ? interruptedAtRaw : null,
+            reviewCount: intentEntries.length,
+            pendingIntents,
+            completionPending,
+          }
+        : null,
+      resumable,
+      canResume,
+      reviewable,
+      recheckAvailable: reviewable,
+      abandonable: interrupted,
+      guardBlocked,
+      reviewBlocked,
+    }
+  }
+
+  function allRunRecords() {
+    const table = store?.runs
+    if (!table || typeof table.entries !== 'function') return []
+    return [...table.entries()].map(([, r]) => r).filter((r) => r && typeof r === 'object')
   }
 
   function recentRuns(limit = 20) {
@@ -201,6 +305,51 @@ export function createUiBridge({
       .map(([, r]) => publicRun(r))
       .sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0))
       .slice(0, Math.max(1, Math.min(100, limit)))
+  }
+
+  /**
+   * B4：运行页列表。最近的运行（按 limit 截断）之外，必须并入所有仍然活跃的记录：
+   * running / interrupted，以及仍待应用 completion 的 completed。
+   * 否则一个较早的中断记录会被 recent 截断隐藏，owner 无法核对、放弃或继续。
+   */
+  function listRuns(limit = 50) {
+    const wanted = Math.max(1, Math.min(100, Math.floor(Number(limit) || 20)))
+    const out = []
+    const seen = new Set()
+    const push = (r) => {
+      const id = r && r.id != null ? String(r.id) : ''
+      if (id && seen.has(id)) return
+      if (id) seen.add(id)
+      out.push(r)
+    }
+    for (const r of recentRuns(wanted)) push(r)
+    for (const raw of allRunRecords()) {
+      if (!(raw.status === 'running' || raw.status === 'interrupted' || isUnappliedCompletion(raw))) continue
+      push(publicRun(raw))
+    }
+    return out
+      .sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0))
+      .slice(0, 100)
+  }
+
+  function isUnappliedCompletion(r) {
+    const completion = r && r.resume && r.resume.completion
+    return r?.status === 'completed' && !!completion && typeof completion === 'object' && !completion.appliedAt
+  }
+
+  /** 总览护栏/中断提示用的轻量计数；中断记录从不计入“上次已结束”。 */
+  function resumeSummary() {
+    const out = { interrupted: 0, resumable: 0, canResume: 0, guardBlocked: 0, needsReview: 0, reviewable: 0 }
+    for (const raw of allRunRecords()) {
+      if (raw.status !== 'interrupted') continue
+      const view = publicRun(raw)
+      out.interrupted += 1
+      if (view.resumable) out.resumable += 1
+      if (view.canResume) out.canResume += 1
+      if (view.guardBlocked) out.guardBlocked += 1
+      if (view.reviewable) { out.needsReview += 1; out.reviewable += 1 }
+    }
+    return out
   }
 
   /**
@@ -476,6 +625,8 @@ export function createUiBridge({
         snapshot: runState.snapshot,
         // 与上方当前进程快照分开：这些是持久化的“上次已结束运行”结果。
         lastFinishedByRole: finishedByRole,
+        // B4：需要 owner 处理的中断运行数量（护栏阻断 / 人工核对 / 可直接继续）。
+        resumeSummary: resumeSummary(),
         lastRun: lastRun
           ? {
               runId: lastRun.runId,
@@ -788,7 +939,7 @@ export function createUiBridge({
     },
 
     async 'runs.list'({ limit } = {}) {
-      return recentRuns(Number(limit) || 20)
+      return listRuns(Number(limit) || 20)
     },
 
     async 'run.start'({ scope = 'workspace', sessionId = '', cwd = '' } = {}) {
@@ -809,6 +960,69 @@ export function createUiBridge({
       const guard = await store.ackUsageGuard(Date.now())
       if (!guard) throw new Error('usage guard is not active')
       return { acknowledgedAt: guard.acknowledgedAt, guard }
+    },
+
+    // B4：续跑/核对/放弃只转发给 scheduler 的 runner，各自独立；
+    // 不调用 maintenance.trigger，不隐式 acknowledge usage guard。
+    // 业务性拒绝一律返回结构化 accepted=false（而不是 HTTP 400）。
+    async 'run.resume'({ runId } = {}) {
+      const id = requireRunId(runId)
+      requireResumeHost('resumeRun', 'run resume is unavailable in this host')
+      const r = await runner.resumeRun({ runId: id, mode: 'manual' })
+      const ok = !!(r && r.ok === true)
+      const attemptRaw = Number(r && r.attempt)
+      return {
+        accepted: ok,
+        status: ok ? 'queued' : 'rejected',
+        reason: optionalLabel(r && r.reason, 80),
+        detail: optionalLabel(r && r.detail, 500),
+        attempt: Number.isFinite(attemptRaw) && attemptRaw > 0 ? Math.floor(attemptRaw) : null,
+      }
+    },
+
+    async 'run.recheck'({ runId } = {}) {
+      const id = requireRunId(runId)
+      requireResumeHost('recheckRun', 'run recheck is unavailable in this host')
+      const r = await runner.recheckRun({ runId: id })
+      const ok = !!(r && r.ok === true)
+      const rawReview = r && r.review && typeof r.review === 'object' && !Array.isArray(r.review) ? r.review : null
+      let review = null
+      if (rawReview) {
+        const unknownList = Array.isArray(rawReview.unknown) ? rawReview.unknown.slice(0, 20) : []
+        const unknown = unknownList.map((it) => {
+          if (typeof it === 'string') return { tool: text(it, 80) || 'unknown', at: null }
+          const at = Number(it && it.at)
+          return {
+            tool: it && typeof it.tool === 'string' && it.tool.trim() ? text(it.tool.trim(), 80) : 'unknown',
+            at: Number.isFinite(at) && at > 0 ? at : null,
+          }
+        })
+        const remainingRaw = Number(rawReview.remaining)
+        const remaining = Number.isFinite(remainingRaw) && remainingRaw >= 0
+          ? Math.floor(remainingRaw)
+          : unknownList.length
+        review = { remaining, unknown }
+      }
+      return {
+        accepted: ok,
+        status: ok ? (typeof r.status === 'string' && r.status ? text(r.status, 40) : 'reviewed') : 'rejected',
+        reason: optionalLabel(r && r.reason, 80),
+        detail: optionalLabel(r && r.detail, 500),
+        review,
+      }
+    },
+
+    async 'run.abandon'({ runId } = {}) {
+      const id = requireRunId(runId)
+      requireResumeHost('abandonRun', 'run abandon is unavailable in this host')
+      const r = await runner.abandonRun({ runId: id })
+      const ok = !!(r && r.ok === true)
+      return {
+        accepted: ok,
+        status: ok ? (typeof r.status === 'string' && r.status ? text(r.status, 40) : 'abandoned') : 'rejected',
+        reason: optionalLabel(r && r.reason, 80),
+        detail: optionalLabel(r && r.detail, 500),
+      }
     },
 
     async 'feedback.summary'() {
@@ -853,6 +1067,21 @@ export function createUiBridge({
       }
       return { status: 'saved', changed }
     },
+  }
+
+  function requireRunId(runId) {
+    if (typeof runId !== 'string' || !runId.trim()) throw new Error('runId is required')
+    return runId.trim()
+  }
+
+  function optionalLabel(value, max) {
+    if (typeof value !== 'string' || !value.trim()) return null
+    return text(value.trim(), max)
+  }
+
+  function requireResumeHost(method, message) {
+    if (!maintenance) throw new Error('memoryMaintenance service is unavailable')
+    if (!runner || typeof runner[method] !== 'function') throw new Error(message)
   }
 
   async function dispatch(action, payload) {

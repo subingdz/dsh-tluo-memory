@@ -4691,13 +4691,13 @@ t('S2 ledger: normalizes old/malformed records and is accepted by the durable ru
   })
   assert.equal(oldRun.ledger, undefined, 'existing runs without a ledger remain valid')
   const parsed = runSchema.parse({ ...oldRun, ledger: emptyLedger({ runId: 'run-old', taskSessionId: 'task', role: 'idle' }) })
-  assert.equal(parsed.ledger.version, 1)
+  assert.equal(parsed.ledger.version, 2)
   const malformed = normalizeLedger({ version: 99, phase: 'hacked', changes: -3, receipts: [], sourceReads: 'bad' })
-  assert.equal(malformed.version, 1)
+  assert.equal(malformed.version, 2)
   assert.equal(malformed.phase, 'working')
   assert.equal(malformed.changes, 0)
   assert.deepEqual(malformed.receipts, {})
-  assert.equal(ledgerOf({ ledger: null }).version, 1)
+  assert.equal(ledgerOf({ ledger: null }).version, 2)
   assert.equal(
     normalizeLedger({ taskSessionId: '' }, { taskSessionId: 'task-generated-later' }).taskSessionId,
     'task-generated-later',

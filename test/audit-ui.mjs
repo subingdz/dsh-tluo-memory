@@ -2353,5 +2353,276 @@ await ta('approvalNotices.list 汇总真实待审批合并/拆分，按新到旧
 })
 
 // ===========================================================================
+// B4 跨运行断点续跑：真实 bridge 的公开恢复视图、runs.list 合并、续跑/核对/放弃转发
+// ===========================================================================
+console.log('[audit-ui: B4 跨运行续跑 UI/API 接线]')
+
+function b4Run(id, over = {}) {
+  return {
+    id,
+    role: 'backlog',
+    trigger: 'timer',
+    scope: 'workspace',
+    status: 'interrupted',
+    origin: 'auto',
+    startedAt: 100,
+    endedAt: null,
+    task: {
+      role: 'backlog', scope: 'workspace', cwd: 'D:\\secret-cwd',
+      sessionIds: ['sess-secret'], pending: [{ secret: 'pending-secret' }],
+    },
+    resume: { version: 1, attempts: 2, stopReason: 'usage-guard', blockedBy: 'usage-guard', interruptedAt: 150, completion: null },
+    ledger: { phase: 'intent', intents: {} },
+    lease: { owner: 'lease-owner-secret', until: 999999 },
+    changes: 0, findings: 0, detail: 'stopped: usage-guard',
+    ...over,
+  }
+}
+
+await ta('publicRun 白名单：不泄露 lease/task/intent 参数，旧记录缺字段保守为不可续跑', async () => {
+  const store = v3store()
+  await store.setS2State({ usageGuard: { paused: true, reason: 'usage spike' } })
+  await store.runs.put('r-guard', b4Run('r-guard'))
+  await store.runs.put('r-legacy', {
+    id: 'r-legacy', role: 'idle', trigger: 'idle', status: 'interrupted', startedAt: 50, changes: 1,
+    task: { role: 'idle', scope: 'workspace', cwd: 'D:\\secret-cwd', sessionIds: [], pending: [] },
+  })
+  const bridge = createUiBridge({ store, config: configSnapshot({}) })
+  const rows = await bridge.handlers['runs.list']({ limit: 50 })
+  const wire = JSON.stringify(rows)
+  for (const secret of ['lease-owner-secret', 'secret-cwd', 'sess-secret', 'pending-secret', 'args-secret', 'rk-secret']) {
+    assert.equal(wire.includes(secret), false, `公开运行视图不泄露 ${secret}`)
+  }
+  const guardRow = rows.find((r) => r.id === 'r-guard')
+  assert.deepEqual(Object.keys(guardRow).sort(), [
+    'abandonable', 'batch', 'canResume', 'changes', 'detail', 'endedAt', 'findings', 'guardBlocked', 'id',
+    'origin', 'orphanedAt', 'recheckAvailable', 'resumable', 'resume', 'reviewBlocked', 'reviewable', 'role',
+    'scan', 'startedAt', 'status', 'usage',
+  ])
+  assert.equal(guardRow.resumable, true)
+  assert.equal(guardRow.canResume, false, '护栏暂停时不可点继续')
+  assert.equal(guardRow.guardBlocked, true)
+  assert.equal(guardRow.resume.blockedBy, 'usage-guard')
+  assert.equal(guardRow.resume.attempts, 2)
+  assert.equal(guardRow.resume.stopReason, 'usage-guard')
+  assert.equal(guardRow.abandonable, true)
+  const legacy = rows.find((r) => r.id === 'r-legacy')
+  assert.equal(legacy.resume, null, '旧记录没有 resume 时保持 null（保守默认，不伪造 attempts）')
+  assert.equal(legacy.resumable, false)
+  assert.equal(legacy.canResume, false)
+  assert.equal(legacy.origin, null, '旧记录 origin 缺失时为 null，不按 trigger 猜')
+  // 查看运行列表不应改写存储中的护栏
+  assert.equal(store.getS2State().usageGuard.paused, true, '读视图不修改护栏状态')
+})
+
+await ta('needs-review 记录：resumable=false、reviewable/recheckAvailable=true、pendingIntents 只投影工具名与时间', async () => {
+  const store = v3store()
+  await store.runs.put('r-review', b4Run('r-review', {
+    resume: { version: 1, attempts: 3, stopReason: 'needs-review', blockedBy: 'needs-review', interruptedAt: 160, completion: null },
+    ledger: {
+      phase: 'intent',
+      intents: {
+        k1: { tool: 'memory.write', at: 1400, args: { secret: 'args-secret' }, receiptKey: 'rk-secret' },
+        k2: { tool: 'memory.delete', at: 1450, args: { secret: 'args-secret-2' } },
+      },
+    },
+  }))
+  const bridge = createUiBridge({ store, config: configSnapshot({}) })
+  const row = (await bridge.handlers['runs.list']({ limit: 50 }))[0]
+  assert.equal(row.status, 'interrupted')
+  assert.equal(row.resumable, false, '有未决意图时不能直接续跑')
+  assert.equal(row.canResume, false)
+  assert.equal(row.reviewable, true)
+  assert.equal(row.recheckAvailable, true)
+  assert.equal(row.reviewBlocked, true)
+  assert.equal(row.abandonable, true)
+  assert.equal(row.resume.blockedBy, 'needs-review')
+  assert.equal(row.resume.reviewCount, 2)
+  assert.deepEqual(row.resume.pendingIntents, [
+    { tool: 'memory.write', at: 1400 },
+    { tool: 'memory.delete', at: 1450 },
+  ])
+  const wire = JSON.stringify(row)
+  for (const secret of ['args-secret', 'rk-secret', 'lease-owner-secret', 'pending-secret', 'secret-cwd']) {
+    assert.equal(wire.includes(secret), false, `needs-review 视图不泄露 ${secret}`)
+  }
+})
+
+await ta('lastFinishedByRole 排除 interrupted；resumeSummary 正确计数；runs.list 保留被 recent 截断的旧中断记录', async () => {
+  const store = v3store()
+  await store.setS2State({ usageGuard: { paused: false } })
+  await store.runs.put('r-done-old', {
+    id: 'r-done-old', role: 'backlog', trigger: 'timer', status: 'completed', startedAt: 100, endedAt: 120, changes: 1, findings: 0,
+  })
+  await store.runs.put('r-done-new', {
+    id: 'r-done-new', role: 'backlog', trigger: 'timer', status: 'completed', startedAt: 200, endedAt: 220, changes: 1, findings: 0,
+  })
+  await store.runs.put('r-int-newer', b4Run('r-int-newer', { startedAt: 300 }))
+  for (let i = 0; i < 24; i++) {
+    await store.runs.put('r-fill-' + i, {
+      id: 'r-fill-' + i, role: 'idle', trigger: 'idle', status: 'completed', startedAt: 1000 + i, endedAt: 1005 + i,
+    })
+  }
+  await store.runs.put('r-int-ancient', b4Run('r-int-ancient', { startedAt: 1, role: 'timer' }))
+  const bridge = createUiBridge({ store, config: configSnapshot({}) })
+  const dash = await bridge.handlers.dashboard()
+  assert.equal(dash.s2.lastFinishedByRole.backlog.id, 'r-done-new', 'interrupted 不冒充“上次已结束”')
+  assert.equal(dash.s2.lastFinishedByRole.timer, null, 'timer 只有中断记录时没有上次已结束')
+  assert.equal(dash.recentRuns.some((r) => r.id === 'r-int-ancient'), false, 'recent 20 截断不包含最老的中断记录')
+  assert.deepEqual(dash.s2.resumeSummary, { interrupted: 2, resumable: 2, canResume: 2, guardBlocked: 0, needsReview: 0, reviewable: 0 })
+
+  const rows = await bridge.handlers['runs.list']({ limit: 20 })
+  const ids = rows.map((r) => r.id)
+  assert.equal(new Set(ids).size, ids.length, 'id 去重')
+  assert.ok(ids.includes('r-int-ancient'), '旧中断记录必须保留，可核对/放弃/继续')
+  assert.ok(ids.includes('r-int-newer'))
+  assert.equal(rows.length <= 100, true, '总数上限 100')
+  for (let i = 1; i < rows.length; i++) {
+    assert.ok((rows[i - 1].startedAt || 0) >= (rows[i].startedAt || 0), '按 startedAt 降序')
+  }
+  assert.ok(rows.length > 20, '活跃记录在 limit 之外并入')
+})
+
+await ta('usage.ack 后公开视图解除护栏阻断并可继续，但仍不改变 needs-review；run.resume 不隐式 ack', async () => {
+  const store = v3store()
+  await store.setS2State({ usageGuard: { paused: true, reason: 'usage spike', suspicious: true } })
+  await store.runs.put('r-guard', b4Run('r-guard'))
+  await store.runs.put('r-review', b4Run('r-review', {
+    resume: { version: 1, attempts: 1, stopReason: 'needs-review', blockedBy: 'needs-review', interruptedAt: 160, completion: null },
+    ledger: { phase: 'intent', intents: { k1: { tool: 'memory.write', at: 1400 } } },
+  }))
+  const calls = []
+  let triggers = 0
+  const runner = {
+    async resumeRun(arg) { calls.push(['resumeRun', arg]); return { ok: false, reason: 'usage-guard', detail: 'guard paused' } },
+    async recheckRun(arg) { calls.push(['recheckRun', arg]); return { ok: true, review: { remaining: 0, unknown: [] } } },
+    async abandonRun(arg) { calls.push(['abandonRun', arg]); return { ok: true } },
+  }
+  const bridge = createUiBridge({ store, config: configSnapshot({}), runner, maintenance: { trigger() { triggers++ } } })
+  // 护栏暂停时即使调 resume 也由 runner 拒绝；handler 不 ack、不触发 maintenance
+  const rejected = await bridge.handlers['run.resume']({ runId: 'r-guard' })
+  assert.deepEqual(rejected, { accepted: false, status: 'rejected', reason: 'usage-guard', detail: 'guard paused', attempt: null })
+  assert.equal(store.getS2State().usageGuard.paused, true, 'run.resume 不得隐式确认花费')
+  assert.equal(triggers, 0, 'run.resume 不得调用 maintenance.trigger')
+  assert.deepEqual(calls, [['resumeRun', { runId: 'r-guard', mode: 'manual' }]])
+
+  // 确认花费只走 usage.ack；成功后护栏阻断消失、继续按钮条件成立
+  await bridge.handlers['usage.ack']()
+  const rows = await bridge.handlers['runs.list']({ limit: 50 })
+  const guard = rows.find((r) => r.id === 'r-guard')
+  assert.equal(guard.resume.blockedBy, null)
+  assert.equal(guard.guardBlocked, false)
+  assert.equal(guard.resumable, true)
+  assert.equal(guard.canResume, true)
+  const review = rows.find((r) => r.id === 'r-review')
+  assert.equal(review.resume.blockedBy, 'needs-review', '确认花费不会清掉人工核对阻断')
+  assert.equal(review.canResume, false)
+  assert.equal(review.reviewable, true)
+})
+
+await ta('run.resume/recheck/abandon 结构化契约：业务拒绝 accepted=false、不泄露 review 细节、缺 runner 抛错', async () => {
+  const store = v3store()
+  const calls = []
+  const runner = {
+    async resumeRun(arg) {
+      calls.push(['resumeRun', arg])
+      return arg.runId === 'r-ok'
+        ? { ok: true, attempt: 3, detail: 'queued by scheduler' }
+        : { ok: false, reason: 'already-running', detail: 'executor holds lease' }
+    },
+    async recheckRun(arg) {
+      calls.push(['recheckRun', arg])
+      if (arg.runId === 'r-ok') return { ok: true, review: { remaining: 2, unknown: [{ tool: 'memory.write', at: 1400, args: { secret: 'args-secret' } }, 'memory.delete', { args: { hack: 1 } }] } }
+      return { ok: false, reason: 'still-pending', detail: 'recheck offline', review: null }
+    },
+    async abandonRun(arg) {
+      calls.push(['abandonRun', arg])
+      return arg.runId === 'r-ok' ? { ok: true, status: 'failed' } : { ok: false, reason: 'not-interrupted', detail: 'already finished' }
+    },
+  }
+  const bridge = createUiBridge({ store, config: configSnapshot({}), runner, maintenance: { trigger() { throw new Error('must not trigger maintenance') } } })
+
+  const okResume = await bridge.handlers['run.resume']({ runId: 'r-ok' })
+  assert.deepEqual(okResume, { accepted: true, status: 'queued', reason: null, detail: 'queued by scheduler', attempt: 3 })
+  const noResume = await bridge.handlers['run.resume']({ runId: 'r-no' })
+  assert.deepEqual(noResume, { accepted: false, status: 'rejected', reason: 'already-running', detail: 'executor holds lease', attempt: null })
+
+  const recheckOk = await bridge.handlers['run.recheck']({ runId: 'r-ok' })
+  assert.equal(recheckOk.accepted, true)
+  assert.equal(recheckOk.review.remaining, 2)
+  assert.deepEqual(recheckOk.review.unknown, [
+    { tool: 'memory.write', at: 1400 },
+    { tool: 'memory.delete', at: null },
+    { tool: 'unknown', at: null },
+  ])
+  assert.equal(JSON.stringify(recheckOk).includes('args-secret'), false, 'review.unknown 只投影 tool/at')
+  assert.equal(JSON.stringify(recheckOk).includes('hack'), false)
+  const recheckNo = await bridge.handlers['run.recheck']({ runId: 'r-no' })
+  assert.deepEqual(recheckNo, { accepted: false, status: 'rejected', reason: 'still-pending', detail: 'recheck offline', review: null })
+
+  const abandonOk = await bridge.handlers['run.abandon']({ runId: 'r-ok' })
+  assert.deepEqual(abandonOk, { accepted: true, status: 'failed', reason: null, detail: null })
+  const abandonNo = await bridge.handlers['run.abandon']({ runId: 'r-no' })
+  assert.deepEqual(abandonNo, { accepted: false, status: 'rejected', reason: 'not-interrupted', detail: 'already finished' })
+
+  assert.deepEqual(calls, [
+    ['resumeRun', { runId: 'r-ok', mode: 'manual' }],
+    ['resumeRun', { runId: 'r-no', mode: 'manual' }],
+    ['recheckRun', { runId: 'r-ok' }],
+    ['recheckRun', { runId: 'r-no' }],
+    ['abandonRun', { runId: 'r-ok' }],
+    ['abandonRun', { runId: 'r-no' }],
+  ])
+  assert.equal(store.getS2State().usageGuard, undefined, '三个 handler 都不写护栏/状态')
+
+  // 入参校验
+  for (const action of ['run.resume', 'run.recheck', 'run.abandon']) {
+    await assert.rejects(() => bridge.handlers[action]({}), /runId is required/)
+    await assert.rejects(() => bridge.handlers[action]({ runId: '   ' }), /runId is required/)
+    await assert.rejects(() => bridge.handlers[action]({ runId: 42 }), /runId is required/)
+  }
+  // 宿主能力缺失时明确抛错，不静默成功
+  const noRunner = createUiBridge({ store, config: configSnapshot({}) })
+  await assert.rejects(() => noRunner.handlers['run.resume']({ runId: 'x' }), /unavailable|service/)
+  await assert.rejects(() => noRunner.handlers['run.recheck']({ runId: 'x' }), /unavailable|service/)
+  await assert.rejects(() => noRunner.handlers['run.abandon']({ runId: 'x' }), /unavailable|service/)
+  const noMaintenance = createUiBridge({ store, config: configSnapshot({}), runner })
+  await assert.rejects(() => noMaintenance.handlers['run.resume']({ runId: 'x' }), /unavailable|service/)
+  const partialRunner = createUiBridge({ store, config: configSnapshot({}), runner: { resumeRun: runner.resumeRun }, maintenance: {} })
+  await assert.rejects(() => partialRunner.handlers['run.recheck']({ runId: 'x' }), /unavailable|service/)
+  await assert.rejects(() => partialRunner.handlers['run.abandon']({ runId: 'x' }), /unavailable|service/)
+})
+
+await ta('client.js 静态接线：中断状态、双语操作区、确认花费与继续运行分离、总览入口', () => {
+  for (const needle of [
+    "interrupted: '已中断'",
+    "'Interrupted'",
+    "rpc('run.resume', { runId: r.id })",
+    "rpc('run.recheck', { runId: r.id })",
+    "rpc('run.abandon', { runId: r.id })",
+    "rpc('usage.ack', {})",
+    'canResume',
+    'guardBlocked',
+    'resumeSummary',
+    'runsRevision',
+    '前往运行页继续',
+    '确认花费',
+    '重新核对',
+    '放弃本次运行',
+    '护栏暂停，请先确认本次花费',
+    '需要人工核对：上次写操作结果不确定',
+  ]) {
+    assert.ok(CLIENT_SOURCE.includes(needle) || CLIENT_SOURCE.includes(needle.replace(/^'|'$/g, '')), `client.js 应包含 ${needle}`)
+  }
+  // 确认花费的处理函数不得调用 run.resume；继续运行的处理函数不得调用 usage.ack
+  const ackFn = CLIENT_SOURCE.slice(CLIENT_SOURCE.indexOf('async function confirmUsageForRun'), CLIENT_SOURCE.indexOf('async function recheckRun'))
+  assert.ok(ackFn.length > 0)
+  assert.equal(ackFn.includes("rpc('run.resume'"), false, '确认花费不得自动续跑')
+  const resumeFn = CLIENT_SOURCE.slice(CLIENT_SOURCE.indexOf('async function resumeRun'), CLIENT_SOURCE.indexOf('async function confirmUsageForRun'))
+  assert.ok(resumeFn.length > 0)
+  assert.equal(resumeFn.includes("rpc('usage.ack'"), false, '继续运行不得隐式确认花费')
+})
+
+// ===========================================================================
 console.log(failures.length ? `\nAUDIT UI TESTS FAILED (${failures.length} failed, ${pass} passed)` : `\nAUDIT UI TESTS OK — ${pass} groups passed.`)
 if (failures.length) process.exitCode = 1

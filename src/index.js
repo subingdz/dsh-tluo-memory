@@ -163,12 +163,37 @@ export async function apply(ctx, config) {
   let runner = null
   let maintenance = null
   if (config.s2Enabled !== false) {
-    // 先把上一进程遗留的 running 收掉：运行态只在内存里，进程没了就没人推进这些记录。
+    // 启动对账（B4）：running + ledger.phase==='reported' → completed；running + 未报告 →
+    // interrupted（可续跑）；缺恢复元数据的旧 running → orphaned/skipped。不调用模型。
+    // 同时幂等应用已完成但尚未落游标的 completion；旧 store 退回 reapOrphanRuns。
     try {
-      const n = await store.reapOrphanRuns()
-      if (n) info(ctx, `reaped ${n} orphaned run(s) from a previous process`)
+      if (typeof store.reconcileRunsOnBoot === 'function') {
+        const rep = await store.reconcileRunsOnBoot({ now: Date.now() })
+        if (rep && (rep.reported || rep.interrupted || rep.orphaned || rep.needsReview)) {
+          info(
+            ctx,
+            `boot run reconcile: reported=${rep.reported || 0} interrupted=${rep.interrupted || 0} orphaned=${rep.orphaned || 0} needsReview=${rep.needsReview || 0}`,
+          )
+        }
+        if (typeof store.applyRunCompletion === 'function' && store.runs && typeof store.runs.entries === 'function') {
+          for (const [id, run] of store.runs.entries()) {
+            if (!run || run.status !== 'completed') continue
+            const comp = run.resume && typeof run.resume === 'object' ? run.resume.completion : null
+            if (!comp || comp.appliedAt) continue
+            try {
+              const ap = await store.applyRunCompletion(id, { now: Date.now() })
+              if (ap && ap.applied) info(ctx, `applied pending completion for ${id}`)
+            } catch (err) {
+              warn(ctx, 'apply pending completion', err)
+            }
+          }
+        }
+      } else if (typeof store.reapOrphanRuns === 'function') {
+        const n = await store.reapOrphanRuns()
+        if (n) info(ctx, `reaped ${n} orphaned run(s) from a previous process`)
+      }
     } catch (err) {
-      warn(ctx, 'reap orphan runs', err)
+      warn(ctx, 'reconcile runs on boot', err)
     }
     runner = makeScheduler({ ctx, store, config, defineTool })
     // 只用 DSH 内置 compaction 服务：按 S2 会话各自的实际路由窗口判断，

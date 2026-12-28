@@ -257,9 +257,9 @@ const r = await runOnce({
 })
 
 // 收工判据回归：假 agent 的 whenIdle() 在活动未起时立刻返回，若 runOnce 只等一次
-// 就认定收工，这里会读到 turn/end 之前的状态（status 仍是 running / lastTurnEnd 为 null），
-// 从而 failed 或 reported=false。必须等它真正安静下来才算完成。
-assert.equal(r.status, 'completed', 'run should complete: ' + r.detail)
+// 就认定收工，这里会读到 turn/end 之前的状态（status 仍是 running / lastTurnEnd 为 null）。
+// B4 之后「没有调用 memory_report」属于已中断、可续，不再伪装为正常完成。
+assert.equal(r.status, 'interrupted', 'unreported run should be interrupted: ' + r.detail)
 assert.ok(
   captured.agent.session.snapshotEvents().some((e) => e.type === 'turn/end'),
   'runOnce must have observed the turn/end, not returned early',
@@ -343,9 +343,9 @@ assert.deepEqual(archived, [disposed[0]], 'the task session must be archived, an
 // runs 表留痕
 const runRows = [...tables.runs.entries()]
 assert.equal(runRows.length, 1)
-assert.equal(runRows[0][1].status, 'completed')
+assert.equal(runRows[0][1].status, 'interrupted')
 
-// ── 2b) 收尾状态判定：已收尾的一律算 completed ────────────────────────
+// ── 2b) 收尾状态判定：旧版纯函数对本地事件收尾的分类保持兼容 ──────────
 // 线上事故：一次运行合并了 20 多组重复、改了 107 处，只因超过 600 秒超时，
 // 异常冒到 catch 里把状态覆盖成 skipped，报告还留在 detail 里却像"什么都没做"。
 // 超时下限是 60 秒（见 runner 里的 Math.max(60000, ...)），用配置造不出超时，

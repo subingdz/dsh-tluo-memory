@@ -1132,7 +1132,7 @@ await t('P2#12 outer abort before core completes: status skipped, no tidy call, 
   })
 })
 
-await t('P2#12 timeout before core completes: status failed, no tidy, side.tidy skipped timeout', async () => {
+await t('P2#12 timeout before core completes: status interrupted (resumable), no tidy, side.tidy skipped timeout', async () => {
   await withFastTimers(async () => {
     const { store, tables } = makeStore()
     put(store, baseMem('m-slow', { keywords: [], domain: 'project', domainKey: 'D:\\open' }))
@@ -1147,12 +1147,12 @@ await t('P2#12 timeout before core completes: status failed, no tidy, side.tidy 
     } finally {
       await scheduler.disposeAll()
     }
-    assert.equal(r.status, 'failed', JSON.stringify({ detail: r.detail, warnings: fx.warnings }))
+    assert.equal(r.status, 'interrupted', JSON.stringify({ detail: r.detail, warnings: fx.warnings }))
     assert.equal(fx.calls.tidy.length, 0)
     assert.deepEqual(r.side.tidy, { applied: 0, total: 0, skipped: true, reason: 'timeout' })
     assert.notEqual(store.getProgress('s1')?.lastRevision, 'r1')
     const saved = Array.from(tables.runs.map.values()).at(-1)
-    assert.equal(saved.status, 'failed')
+    assert.equal(saved.status, 'interrupted')
     assert.equal(saved.side.tidy.reason, 'timeout')
   })
 })
@@ -1415,7 +1415,7 @@ await t('P2#14 full ctx never falls back to live-only sessions when sessionQuery
   assert.equal(liveCalls, 1)
 })
 
-await t('usage guard: each S2 task uses a fresh agent; spending far above forecast pauses and backs off', async () => {
+await t('usage guard: an already reported task stays completed, but overspend pauses future work and backs off', async () => {
   const { store } = makeStore()
   const fx = makeSchedulerFixture({
     tidyStream: constStream({ ops: [] }),
@@ -1425,8 +1425,10 @@ await t('usage guard: each S2 task uses a fresh agent; spending far above foreca
   const scheduler = makeScheduler({ ctx: fx.ctx, store, config, defineTool: (spec) => spec })
   try {
     const first = await scheduler.tickTimer()
-    assert.equal(first.status, 'failed', JSON.stringify({ detail: first?.detail, usage: first?.usage }))
-    assert.equal(first.status, 'failed')
+    // memory_report 的台账 phase=reported 是终态事实，报告后才发现超支不能把运行降级；
+    // 但超支原因和自动退避必须保留（旧测试在 B4 前断言 failed，B4 第一版改成 interrupted 后卡死）。
+    assert.equal(first.status, 'completed', JSON.stringify({ detail: first?.detail, usage: first?.usage }))
+    assert.equal(first.status, 'completed')
     assert.match(String(first.detail), /usage guard paused/)
     assert.equal(first.usage.tokens, 1000000)
     assert.equal(first.usage.calls, 1)
@@ -1645,7 +1647,7 @@ await t('usage guard: scan spending can pause and abort before the main agent re
   const scheduler = makeScheduler({ ctx: fx.ctx, store, config, defineTool: (spec) => spec })
   try {
     const r = await scheduler.tickTimer()
-    assert.equal(r.status, 'failed')
+    assert.equal(r.status, 'interrupted')
     assert.match(String(r.detail), /usage guard paused/)
     assert.equal(r.usage.tokens, 1000000)
     assert.equal(r.usage.calls, 1)

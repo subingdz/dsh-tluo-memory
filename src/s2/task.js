@@ -22,6 +22,8 @@ const BASE_STATE_FIELDS = new Set([
   'startedAt',
   'runId',
   'ledger',
+  'attempt',
+  'recoverySummary',
 ])
 
 // scheduler.js resets `archived` itself around the archive step of each run; it is
@@ -53,6 +55,8 @@ export function createState() {
     startedAt: 0,
     runId: '',
     ledger: emptyLedger(),
+    attempt: 0,
+    recoverySummary: '',
     ...toolStateDefaults(),
   }
 }
@@ -90,6 +94,9 @@ export function resetState(state, next) {
   state.report = state.ledger.report
     ? { summary: state.ledger.report.summary, skipped: state.ledger.report.skipped }
     : null
+  // B4：续跑尝试序号（旧任务/旧测试为 0）与恢复说明（只含台账事实，不含旧对话）。
+  state.attempt = Math.max(0, Math.floor(Number(src.attempt) || 0))
+  state.recoverySummary = typeof src.recoverySummary === 'string' && src.recoverySummary.trim() ? src.recoverySummary.trim() : ''
   Object.assign(state, toolStateDefaults())
   return state
 }
@@ -111,6 +118,10 @@ export function scopeText(state) {
   }
   lines.push('', '程序台账（本次运行事实，独立于对话与压缩）：')
   lines.push(ledgerText(state))
+  if (state.recoverySummary) {
+    lines.push('', '断点续跑说明（同一运行继续）：')
+    lines.push(state.recoverySummary)
+  }
   return lines.join('\n')
 }
 
@@ -155,6 +166,10 @@ export function buildTaskPrompt({ role, state, config, material }) {
   parts.push(loadPrompt(role.task).trim())
 
   parts.push('## 本次任务')
+  if (state.recoverySummary) {
+    parts.push('## 断点续跑说明（同一运行继续）')
+    parts.push(state.recoverySummary)
+  }
   parts.push(role.id === 'idle' ? '范围：单个会话' : role.id === 'backlog' ? '范围：单个工作区' : '范围：全库')
   if (state.cwd) parts.push('工作区：' + state.cwd)
   parts.push('会话数：' + state.sessionIds.length)

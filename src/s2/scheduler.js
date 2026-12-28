@@ -1,7 +1,14 @@
 import { makeSingleton } from './queue.js'
 import { ROLES } from './roles.js'
 import { createState, resetState, buildTaskPrompt } from './task.js'
-import { emptyLedger, normalizeLedger } from './ledger.js'
+import {
+  accumulateLedgerUsage,
+  emptyLedger,
+  ledgerOf,
+  meterToLedgerUsage,
+  mutateLedger,
+  normalizeLedger,
+} from './ledger.js'
 
 /** 把 pickSessions 结果里的 revision 收成 `{ sessionId: revision }`，交给材料层判"没变就不重读"。 */
 function revisionMap(list) {
@@ -49,6 +56,17 @@ function warn(ctx, tag, err) {
   }
 }
 
+/** 读取 run 原始记录（只读；兼容不同 store 形态）。 */
+function readRunRow(store, id) {
+  try {
+    if (typeof store.getRun === 'function') return store.getRun(id) || null
+    if (store.runs && typeof store.runs.get === 'function') return store.runs.get(id) || null
+  } catch {
+    /* ignore */
+  }
+  return null
+}
+
 /** run 只接收正整数轴、且序号不超过总数的批次快照；其余一律视作未分批。 */
 function validRunBatch(batch) {
   if (!batch || typeof batch !== 'object') return null
@@ -76,6 +94,189 @@ function pendingForTask(store, roleId, task) {
   }
   const cwd = roleId === 'backlog' ? String(task?.cwd || '') : ''
   return store.pendingCandidates(cwd)
+}
+
+/** 写意图/WAL 模块可能晚于本文件落盘：按需导入，缺失时退回保守处理。 */
+let intentsPromise = null
+function loadIntentsModule() {
+  if (!intentsPromise) {
+    intentsPromise = import('./intents.js').catch(() => null)
+  }
+  return intentsPromise
+}
+
+/** 只保留 JSON 安全、非密钥的纯数据字段（task 快照用）。 */
+const SNAPSHOT_SKIP_KEYS = new Set(['signal', 'apiKey', 'token', 'secret', 'authorization'])
+function plainJson(value, depth = 0) {
+  if (value == null) return value
+  if (typeof value === 'string' || typeof value === 'boolean') return value
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null
+  if (depth > 6) return undefined
+  if (Array.isArray(value)) {
+    return value.map((v) => {
+      const p = plainJson(v, depth + 1)
+      return p === undefined ? null : p
+    })
+  }
+  if (typeof value === 'object') {
+    const out = {}
+    for (const [k, v] of Object.entries(value)) {
+      if (SNAPSHOT_SKIP_KEYS.has(k)) continue
+      const p = plainJson(v, depth + 1)
+      if (p !== undefined) out[k] = p
+    }
+    return out
+  }
+  return undefined
+}
+
+/** 新 run 持久化的任务快照（scope/cwd/sessionIds/revisions/batch/原始 pending 顺序）。 */
+function makeTaskSnapshot(roleId, task, pending, batch) {
+  const src = task && typeof task === 'object' ? task : {}
+  return plainJson({
+    role: String(roleId || ''),
+    scope: String(src.scope ?? ''),
+    cwd: String(src.cwd ?? ''),
+    sessionIds: Array.isArray(src.sessionIds) ? src.sessionIds.map((s) => String(s)) : [],
+    revisions:
+      src.revisions && typeof src.revisions === 'object' && !Array.isArray(src.revisions)
+        ? Object.fromEntries(Object.entries(src.revisions).map(([k, v]) => [String(k), String(v)]))
+        : {},
+    batch: batch || null,
+    pending: Array.isArray(pending) ? pending : [],
+    collectError: typeof src.collectError === 'string' ? src.collectError : null,
+  })
+}
+
+/** completion 参数（写入 run.resume.completion，完成后由 store.applyRunCompletion 幂等应用）。 */
+function normalizeCompletion(raw, now = Date.now()) {
+  if (!raw || typeof raw !== 'object') return null
+  const kind = ['timer', 'backlog', 'manual-all'].includes(raw.kind) ? raw.kind : null
+  if (!kind) return null
+  const num = (v, d = null) => (typeof v === 'number' && Number.isFinite(v) ? v : d)
+  const str = (v) => (v == null ? null : String(v))
+  return {
+    kind,
+    scanCursorBefore: str(raw.scanCursorBefore),
+    scanCursorAfter: str(raw.scanCursorAfter),
+    scanDone: raw.scanDone === true,
+    doneAt: num(raw.doneAt, null),
+    fullScanDone: raw.fullScanDone === true,
+    backlogDone: raw.backlogDone === true,
+    applyAfter: num(raw.applyAfter, now),
+  }
+}
+
+const USAGE_FIELDS = ['calls', 'tokens', 'inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens']
+/** a - b（按字段与 byKind 逐项，负数按 0 处理）。无差值时返回 null。 */
+function usageSubtract(a, b) {
+  const out = {}
+  let any = false
+  for (const f of USAGE_FIELDS) {
+    const d = Math.max(0, (Number(a?.[f]) || 0) - (Number(b?.[f]) || 0))
+    out[f] = d
+    if (d > 0) any = true
+  }
+  const ak = a?.byKind && typeof a.byKind === 'object' ? a.byKind : {}
+  const bk = b?.byKind && typeof b.byKind === 'object' ? b.byKind : {}
+  const kinds = new Set([...Object.keys(ak), ...Object.keys(bk)])
+  if (kinds.size > 0) {
+    const byKind = {}
+    for (const k of kinds) {
+      const av = ak[k] || {}
+      const bv = bk[k] || {}
+      const entry = {}
+      for (const f of USAGE_FIELDS) {
+        const d = Math.max(0, (Number(av[f]) || 0) - (Number(bv[f]) || 0))
+        if (d > 0) {
+          entry[f] = d
+          any = true
+        }
+      }
+      if (Object.keys(entry).length > 0) byKind[k] = entry
+    }
+    if (Object.keys(byKind).length > 0) out.byKind = byKind
+  }
+  return any ? out : null
+}
+
+function usageEqual(a, b) {
+  const norm = (u) => {
+    const o = {}
+    for (const f of USAGE_FIELDS) o[f] = Number(u?.[f]) || 0
+    const k = u?.byKind && typeof u.byKind === 'object' ? Object.keys(u.byKind).sort() : []
+    o.byKind = k.map((name) => {
+      const e = u.byKind[name] || {}
+      return [name, USAGE_FIELDS.map((f) => Number(e[f]) || 0)]
+    })
+    return JSON.stringify(o)
+  }
+  return norm(a) === norm(b)
+}
+
+/** 续跑 prompt 的恢复说明（只含台账事实，不含旧对话/密钥）。 */
+function resumeSummaryText(state, attempt) {
+  const l = ledgerOf(state) || {}
+  const count = (m) => (m && typeof m === 'object' ? Object.keys(m).length : 0)
+  const lines = [
+    `这是同一个 run 的第 ${Math.max(2, Number(attempt) || 0)} 次尝试（断点续跑），不是新任务；请接着上次的进度继续。`,
+    `程序台账已恢复：已完成写操作回执 ${count(l.receipts)} 项，已读原文段 ${count(l.sourceReads)} 段，待处理候选 ${
+      Array.isArray(state.pending) ? state.pending.length : 0
+    } 条，未决写意图 ${count(l.intents)} 项。`,
+    '已成功执行过的写操作不要重做，台账里不确定的写操作不要重放，已经读过的原文不要重复读取。',
+    '之前尝试的对话不在本会话里，请以程序台账和本次材料为准；完成剩余工作后必须调用 memory_report 收尾。',
+  ]
+  return lines.join('\n')
+}
+
+/** 尽力从台账取待核对 intent 摘要（recheckRun 的 review 字段）。 */
+function intentEntries(ledger, intentsModule) {
+  const m = ledger?.intents && typeof ledger.intents === 'object' ? ledger.intents : {}
+  if (intentsModule && typeof intentsModule.intentSummary === 'function') {
+    try {
+      const list = intentsModule.intentSummary(ledger)
+      if (Array.isArray(list)) {
+        return list.map((e) => ({
+          tool: String(e?.tool || 'write'),
+          at: Number(e?.at) || 0,
+          ...(e?.state ? { state: String(e.state) } : {}),
+        }))
+      }
+    } catch {
+      /* fall through */
+    }
+  }
+  return Object.values(m).map((it) => ({
+    tool: String(it?.tool || 'write'),
+    at: Number(it?.at) || 0,
+  }))
+}
+
+/**
+ * 未完成（interrupted）尝试「已纳入材料」的 run 级恢复事实。
+ *
+ * 只按 runId 隔离地保存在上一次 fenced 中断提交成功之后：不写全局 progress.lastRevision
+ * （中断的运行永远不算把会话永久读完，owner 放弃后新 run 仍会正常覆盖这些会话），
+ * 只用于同一 run 的续跑 attempt 跳过上一次已完整纳入且 revision 未变的会话材料。
+ * 进程重启后此内存事实丢失属保守回退：材料会重新纳入（宁可重发，不漏处理），
+ * 恢复说明会提示以台账为准、不要重复已完成的读写。
+ */
+const runMaterialFacts = new Map()
+
+/**
+ * 只读检查：run 仍 running 且 lease 归指定 attempt（没有 run 记录/旧假 store 时视为通过）。
+ * 仅用于在收尾/外部写入前自检 lease，不能替代 store 的原子 fenced 校验。
+ */
+function leaseHeldBy(store, runId, attempt) {
+  const row = runId ? readRunRow(store, runId) : null
+  if (!row) return true
+  if (row.status !== 'running') return false
+  const lease = row.resume?.lease
+  if (!lease) return false
+  if (Number(lease.attempt) !== Number(attempt)) return false
+  const atts = row.resume?.attempts
+  if (atts != null && Number(atts) !== Number(attempt)) return false
+  return true
 }
 
 /**
@@ -206,7 +407,8 @@ class RoleSlot {
   }
 
   async submit(task) {
-    const key = this.role.id + ':' + (task.scope || '')
+    // 续跑任务的去重键是 runId（同一 run 只能排一次），新任务仍是 role:scope。
+    const key = task.pendingKey ? String(task.pendingKey) : this.role.id + ':' + (task.scope || '')
     if (this.pendingKeys.has(key)) return { status: 'skipped', detail: 'duplicate ' + key }
     this.pendingKeys.add(key)
     // owner 显式请求排在自动触发之前（同一角色槽内）；不抢占正在跑的那一轮。
@@ -222,554 +424,931 @@ class RoleSlot {
 
   async run(task) {
     const { ctx, store, config, role } = this
-    const startedAt = Date.now()
-    const runId = 'run-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8)
+    const resumed = task?.resume === true
+    const startedAt = resumed ? (Number(task.startedAt) || Date.now()) : Date.now()
+    const runId = resumed
+      ? String(task.runId || '')
+      : 'run-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8)
+    const attempt = resumed ? Math.max(1, Math.floor(Number(task.attempt) || 1)) : 1
     const timeoutMs = Math.max(60000, Number(config.s2RunTimeoutMs) || 600000)
     const stallMs = Math.max(60000, Number(config.s2TaskStallMs) || 1200000)
+    const origin = task?.origin === 'auto' ? 'auto' : 'owner'
+    // 旧存储/旧假 store 没有 fenced 台账写入：退回旧的非 fenced 写（attempt=0），原测试仍可跑。
+    const fenceAvailable = typeof store.updateRunLedgerForAttempt === 'function'
+    const completion = normalizeCompletion(task?.resumeCompletion, startedAt)
 
     this.running = true
     this.currentBatch = validRunBatch(task.batch)
     this.state.cwd = task.cwd || ''
     this.state.archived = 0
-    const runLedger = emptyLedger({ runId, taskSessionId: this.sessionId || '', role: role.id })
-    // 本轮干净状态：必须在可能失败的 ensure() 之前清掉上一轮遗留的 reported/report/changes，
-    // 否则常驻 agent 重建失败时 catch 会把上一轮的成功报告误判成本轮 completed。
-    const effectivePending = pendingForTask(store, role.id, task)
+    const effectivePending = resumed
+      ? (Array.isArray(task.pending) ? task.pending : [])
+      : pendingForTask(store, role.id, task)
+    const taskSnapshot = resumed
+      ? (task.runTask && typeof task.runTask === 'object'
+        ? plainJson(task.runTask)
+        : makeTaskSnapshot(role.id, task, effectivePending, this.currentBatch))
+      : makeTaskSnapshot(role.id, task, effectivePending, this.currentBatch)
+    const initialLedger = resumed
+      ? normalizeLedger(task.ledger, { runId, taskSessionId: task.taskSessionId || '', role: role.id })
+      : emptyLedger({ runId, taskSessionId: this.sessionId || '', role: role.id })
     resetState(this.state, {
       role: role.id,
-      taskSessionId: this.sessionId || '',
-      cwd: task.cwd,
+      taskSessionId: resumed ? '' : (this.sessionId || ''),
+      cwd: task.cwd || '',
       sessionIds: task.sessionIds,
       pending: effectivePending,
       findings: [],
       runId,
-      ledger: runLedger,
+      ledger: initialLedger,
+      attempt: fenceAvailable ? attempt : 0,
     })
 
     const scanDiag = { scanned: 0, batches: 0, failed: 0, splits: 0, error: null, route: null }
     let status = 'completed'
     let detail = null
     let materialProgress = null
+    let stopReason = null
+    let blockedBy = null
+    let modelStarted = false
+    let nudges = 0
+    let workerDetail = null
+    let failure = null
+    let guardHit = false
+    let guardAfterReport = false
+    let agentRef = null
+    let staleLease = false
 
-    try {
-      await store.startRun({
-        id: runId,
-        role: role.id,
-        trigger: role.id,
-        scope: task.scope || '',
-        status: 'running',
-        batch: this.currentBatch,
-        detail: null,
-        findings: 0,
-        changes: 0,
-        ledger: runLedger,
-        startedAt,
-        endedAt: null,
-      })
-    } catch (err) {
-      warn(ctx, 'startRun failed', err)
+    if (!resumed) {
+      try {
+        await store.startRun({
+          id: runId,
+          role: role.id,
+          trigger: role.id,
+          scope: task.scope || '',
+          status: 'running',
+          batch: this.currentBatch,
+          detail: null,
+          findings: 0,
+          changes: 0,
+          ledger: initialLedger,
+          startedAt,
+          endedAt: null,
+          origin,
+          task: taskSnapshot,
+          resume: {
+            version: 1,
+            attempts: 1,
+            stopReason: null,
+            interruptedAt: null,
+            blockedBy: null,
+            lease: { attempt: 1, owner: 'run', since: startedAt },
+            completion,
+          },
+        })
+      } catch (err) {
+        warn(ctx, 'startRun failed', err)
+        this.state.attempt = 0
+      }
     }
 
-    const ctl = new AbortController()
     let timedOut = false
+    const ctl = new AbortController()
     const timer = setTimeout(() => {
       timedOut = true
-      ctl.abort(new Error(`s2 ${role.id} task timeout after ${Math.round(timeoutMs / 1000)}s`))
+      ctl.abort(new Error(`s2 ${role.id} task timeout after ${timeoutMs / 1000}s`))
     }, timeoutMs)
-    // 触发方（例如测试或手动取消）也能打断这次任务。
-    const onOuterAbort = () => ctl.abort(task.signal?.reason || new Error('s2 task cancelled'))
-    if (task.signal) {
-      if (task.signal.aborted) onOuterAbort()
-      else task.signal.addEventListener('abort', onOuterAbort, { once: true })
+    const onOuterAbort = () => {
+      ctl.abort(task.signal?.reason || new Error('s2 task cancelled'))
     }
-    const meter = beginTask(this.ctx, { role: role.id, controller: ctl })
+    if (task.signal) task.signal.addEventListener('abort', onOuterAbort, { once: true })
+    const meter = beginTask(ctx, { role: role.id, controller: ctl })
     let startSeq = 0
     const usageState = { seen: new Set() }
     const sample = () =>
-      this.handle?.agent?.session
-        ? sampleAgentUsage(this.ctx, meter, this.handle.agent.session, startSeq, usageState)
-        : Promise.resolve()
+      agentRef?.session ? sampleAgentUsage(ctx, meter, agentRef.session, startSeq, usageState) : Promise.resolve()
     const assertActive = () => {
-      if (!ctl.signal.aborted) return
-      const reason = ctl.signal.reason
-      throw reason instanceof Error ? reason : new Error('s2 task aborted')
+      if (ctl.signal.aborted) {
+        const reason = ctl.signal.reason
+        throw reason instanceof Error ? reason : new Error('s2 task cancelled')
+      }
     }
 
     try {
       try {
-      const pre = await readBudget(this.ctx, { store, config })
-      if (pre.guard?.paused) {
-        throw new Error(`usage guard paused: ${pre.guard.reason || 'owner confirmation required'}`)
-      }
-      const handle = await this.ensure()
-      const agent = handle?.agent || null
+        const pre = await readBudget(ctx, { store, config })
+        if (pre.guard?.paused) {
+          guardHit = true
+          throw new Error(`usage guard paused: ${pre.guard.reason || 'owner confirmation required'}`)
+        }
+        // 续跑尝试先核对上一轮留下的写意图（WAL）：补回执、清可重放、标不确定。
+        // 不确定（或核对/落盘失败）时绝不调用模型，标 interrupted + needs-review。
+        if (resumed) {
+          const intentsModule = await loadIntentsModule()
+          const reconcileFn = intentsModule && typeof intentsModule.reconcileRunIntents === 'function' ? intentsModule.reconcileRunIntents : null
+          if (reconcileFn) {
+            let rr
+            try {
+              rr = await reconcileFn(store, this.state)
+            } catch (err) {
+              const e = new Error('intents reconcile failed: ' + String(err?.message || err))
+              e.code = 'INTENTS_RECONCILE_FAILED'
+              throw e
+            }
+            if (rr && rr.blocked) {
+              const e = new Error('pending write intents need review: ' + String(rr.summary || `${rr.remaining || 0} intent(s)`))
+              e.code = 'INTENTS_BLOCKED'
+              throw e
+            }
+          } else {
+            const left = ledgerOf(this.state)?.intents
+            if (left && typeof left === 'object' && Object.keys(left).length > 0) {
+              const e = new Error('pending write intents need review (intent reconciler unavailable)')
+              e.code = 'INTENTS_BLOCKED'
+              throw e
+            }
+          }
+        }
 
-      // ensure() 才生成一次性的任务会话 id。台账必须在此后同步到持久 run，
-      // 否则工具 provenance 与 runs.ledger.taskSessionId 对不上（真机实测为空串）。
-      if (this.sessionId && runLedger.taskSessionId !== this.sessionId) {
-        runLedger.taskSessionId = this.sessionId
-        runLedger.updatedAt = Date.now()
-        try {
-          if (typeof store.updateRunLedger === 'function') {
-            await store.updateRunLedger(runId, (raw) =>
-              normalizeLedger({ ...(raw || runLedger), taskSessionId: this.sessionId }, {
-                runId,
-                taskSessionId: this.sessionId,
-                role: role.id,
-              }),
+        const handle = await this.ensure()
+        const agent = handle?.agent || null
+        agentRef = agent
+        // 续跑/新跑都换用新的 taskSessionId；续跑时把新 sessionId 写回同一 run 的台账（fenced）。
+        if (this.sessionId) {
+          const curLedger = ledgerOf(this.state)
+          if (curLedger.taskSessionId !== this.sessionId) {
+            try {
+              if (this.state.attempt > 0 && typeof store.updateRunLedgerForAttempt === 'function') {
+                await mutateLedger(
+                  store,
+                  this.state,
+                  (ledger) => {
+                    ledger.taskSessionId = this.sessionId
+                  },
+                  { fencedAttempt: this.state.attempt, strict: true },
+                )
+              } else {
+                const base = { ...curLedger, taskSessionId: this.sessionId }
+                if (typeof store.updateRunLedger === 'function') {
+                  await store.updateRunLedger(runId, (raw) =>
+                    normalizeLedger(
+                      { ...(raw || base), taskSessionId: this.sessionId },
+                      { runId, taskSessionId: this.sessionId, role: role.id },
+                    ),
+                  )
+                }
+                if (this.state.ledger) this.state.ledger.taskSessionId = this.sessionId
+              }
+            } catch (err) {
+              if (resumed) throw err
+              warn(ctx, 'sync run taskSessionId failed', err)
+            }
+          }
+        }
+        // 进入工作前先自检：lease 已被夺走（对账/外部停止）就不再继续任何外部写入。
+        if (Number(this.state.attempt) > 0 && !leaseHeldBy(store, runId, attempt)) {
+          const e = new Error('lease lost; not advancing external state')
+          e.code = 'STALE_ATTEMPT'
+          throw e
+        }
+        // run 级恢复事实（仅内存、按 runId 隔离）：上次中断 attempt 已完整纳入材料的会话。
+        // 只在本 run 且 revision 未变时用来跳过重发；不写全局 progress.lastRevision。
+        const deliveredFacts = resumed ? runMaterialFacts.get(runId) : null
+        const deliveredRevs =
+          deliveredFacts && deliveredFacts.revisions && typeof deliveredFacts.revisions === 'object'
+            ? deliveredFacts.revisions
+            : null
+        const deliveredSkip = deliveredRevs
+          ? Object.keys(deliveredRevs).filter(
+              (sid) => String(task.revisions?.[sid] ?? '') !== '' && String(deliveredRevs[sid]) === String(task.revisions[sid]),
             )
+          : []
+        const materialRecoveryNote = resumed
+          ? deliveredSkip.length > 0
+            ? `上次尝试已纳入材料且未变化的会话本次不重发：${deliveredSkip.join(', ')}。`
+            : '上次尝试纳入的材料无法跨进程确认；若材料区再次出现已读会话原文，只作背景，不要重复读取或重复已完成的操作。'
+          : ''
+        const recoverySummary = resumed
+          ? [this.state.recoverySummary, resumeSummaryText(this.state, attempt), materialRecoveryNote].filter(Boolean).join('\n')
+          : (this.state.recoverySummary || '')
+        // resetState 会按原任务的 pending 顺序重建 C 编号别名（续跑绝不覆盖/清空进度）。
+        resetState(this.state, {
+          role: role.id,
+          taskSessionId: this.sessionId,
+          cwd: task.cwd,
+          sessionIds: task.sessionIds,
+          pending: effectivePending,
+          findings: store.openFindings().slice(0, 40),
+          runId,
+          ledger: ledgerOf(this.state),
+          attempt: fenceAvailable ? attempt : 0,
+          recoverySummary,
+        })
+
+        try {
+          if (typeof store.autoDismissMootFindings === 'function') {
+            const moot = await store.autoDismissMootFindings()
+            if (moot > 0) this.state.findings = store.openFindings().slice(0, 40)
           }
         } catch (err) {
-          warn(ctx, 'sync run taskSessionId failed', err)
+          warn(ctx, 'auto dismiss findings failed', err)
         }
-      }
+        assertActive()
 
-      resetState(this.state, {
-        role: role.id,
-        taskSessionId: this.sessionId,
-        cwd: task.cwd,
-        sessionIds: task.sessionIds,
-        pending: effectivePending,
-        findings: store.openFindings().slice(0, 40),
-        runId,
-        ledger: runLedger,
-      })
-
-      // 先由程序判掉"指控对象已经不在了"的结论（涉及的记忆全已失效/已合并）。
-      // 这类结论不该进提示词浪费模型的注意力，也不该指望模型去点"判掉"。
-      const moot = await store.autoDismissMootFindings()
-      if (moot > 0) this.state.findings = store.openFindings().slice(0, 40)
-
-      // 全库治理先做只读存量审查（不动数据，结论交给 agent 处理）。
-      if (role.id === 'timer' && config.auditEnabled !== false) {
-        try {
-          let auditCursor = null
+        // 旧一轮的收尾材料/审查：续跑尝试绝不重做（不重扫审查、不重存档、不重建任务快照）。
+        if (!resumed && role.id === 'timer' && typeof store.allMemories === 'function') {
+          const auditEnabled = config.auditEnabled !== false
+          let prevAuditCursor = null
           try {
-            const prevState = typeof store.getS2State === 'function' ? await store.getS2State() : null
-            if (typeof prevState?.auditCursor === 'string' && prevState.auditCursor) auditCursor = prevState.auditCursor
+            const st = typeof store.getS2State === 'function' ? await store.getS2State() : null
+            prevAuditCursor = st?.auditCursor ?? null
           } catch (err) {
             warn(ctx, 'read audit cursor failed', err)
           }
-          const scanResult = await runScan({
-            ctx,
-            store,
-            config,
-            runId,
-            memories: store.allMemories(),
-            signal: ctl.signal,
-            stats: scanDiag,
-            cursor: auditCursor,
-            meter,
-          })
-          // 增量审查游标：审完（含失败批次）的进度持久化到 s2state；中止/超时发生时
-          // runScan 返回的 nextCursor 停在上一个已尝试完的批次，绝不越过未审部分。
           try {
-            if (scanResult && typeof store.setS2State === 'function') {
-              const done = scanResult.done === true
-              const next = done ? null : scanResult.nextCursor ?? auditCursor
-              await store.setS2State({ auditCursor: next })
+            if (auditEnabled) {
+              const scanResult = await runScan({
+                ctx,
+                store,
+                config,
+                runId,
+                memories: store.allMemories(),
+                signal: ctl.signal,
+                stats: scanDiag,
+                cursor: prevAuditCursor,
+                meter,
+              })
+              const done = !scanResult?.nextCursor && !scanResult?.hasMore
+              const next = done ? null : (scanResult?.nextCursor ?? prevAuditCursor)
+              if (typeof store.setS2State === 'function') await store.setS2State({ auditCursor: next })
             }
           } catch (err) {
-            warn(ctx, 'persist audit cursor failed', err)
+            scanDiag.error = String(err?.message || err).slice(300)
+            warn(ctx, 'audit scan failed', err)
           }
-          await saveBacklogFindings({
-            store,
-            runId,
-            memories: store.allMemories(),
-            backlogDays: config.s2BacklogDays,
-          })
-          this.state.findings = store.openFindings().slice(0, 40)
-        } catch (err) {
-          scanDiag.error = String(err?.message || err).slice(0, 200)
-          warn(ctx, 'scan failed (task continues)', err)
+          assertActive()
+          try {
+            const arc = await archiveClosedWorkspaceMemories({ ctx, store })
+            this.state.archived = arc?.archived || 0
+          } catch (err) {
+            warn(ctx, 'archive failed', err)
+          }
+          assertActive()
         }
-      // 审查用量计入账本；护栏暂停或超时后不得再发主代理请求。
+
+        materialProgress = {}
+        // 给 buildMaterial 一个只读代理：resume 时把 run 级恢复事实伪装成「该会话读水位」，
+        // 让未变化的已纳入会话被跳过；不改全局 progress，不写入任何 store。
+        const materialStore =
+          deliveredRevs && deliveredSkip.length > 0
+            ? new Proxy(store, {
+                get(target, prop, receiver) {
+                  if (prop === 'getProgress') {
+                    return (sid) => {
+                      const base = typeof target.getProgress === 'function' ? target.getProgress(sid) : null
+                      const delivered = deliveredRevs[sid]
+                      if (delivered && String(task.revisions?.[sid] ?? '') === String(delivered)) {
+                        return { ...(base || {}), lastRevision: String(delivered) }
+                      }
+                      return base
+                    }
+                  }
+                  const v = Reflect.get(target, prop, receiver)
+                  return typeof v === 'function' ? v.bind(target) : v
+                },
+              })
+            : store
+        const reqBudget = this.requestBudget || dynamicRequestBudget(32768, config.s2AgentMaxOutputTokens)
+        const bare = buildTaskPrompt({ role, state: this.state, config, material: '' })
+        const promptCharLimit = reqBudget.promptChars
+        if (bare.length >= promptCharLimit - 600) {
+          throw new Error(`task prompt exceeds dynamic context budget (${bare.length}/${promptCharLimit} chars)`)
+        }
+        const configuredTotal = Math.max(4000, numberSetting(config.s2MaterialMaxChars, 90000))
+        const configuredPerSession = Math.max(2000, numberSetting(config.s2MaterialPerSessionChars, 20000))
+        const materialChars = Math.min(Math.max(600, promptCharLimit - bare.length), configuredTotal)
+        const materialTask = {
+          scope: task.scope || '',
+          cwd: task.cwd || '',
+          sessionIds: Array.isArray(task.sessionIds) ? task.sessionIds : [],
+          revisions: task.revisions && typeof task.revisions === 'object' ? task.revisions : {},
+          pending: effectivePending,
+          batch: this.currentBatch,
+        }
+        const material = await buildMaterial({
+          ctx,
+          store: materialStore,
+          config,
+          role,
+          task: materialTask,
+          progress: materialProgress,
+          limits: {
+            totalChars: materialChars,
+            perSessionChars: Math.min(materialChars, configuredPerSession),
+          },
+        })
+        const prompt = buildTaskPrompt({ role, state: this.state, config, material })
+        if (prompt.length > promptCharLimit) {
+          throw new Error(`built prompt exceeds dynamic context budget (${prompt.length}/${promptCharLimit} chars)`)
+        }
+        startSeq = agent?.session?.seq ?? 0
         assertActive()
+
+        if (this.useWorker) {
+          workerDetail = null
+          modelStarted = true
+          const r = await runWorkerLoop({
+            ctx,
+            config,
+            store,
+            role,
+            state: this.state,
+        route: { provider: this.requestBudget?.provider, model: this.requestBudget?.model },
+            prompt,
+            requestBudget: reqBudget,
+            meter,
+            signal: ctl.signal,
+            reasoningEffort: this.reasoningEffort,
+            timeoutMs: stallMs,
+          })
+          workerDetail = r?.detail ?? null
+          await sample()
+        } else {
+          await planModelUsage(ctx, meter, {
+            role: role.id,
+            kind: 'agent',
+            promptChars: prompt.length,
+            maxOutput: reqBudget.maxOutput,
+            calls: reliabilityPolicy().plannedAgentCalls,
+            now: Date.now(),
+          })
+          modelStarted = true
+          agent.followup({
+            role: 'user',
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: prompt }],
+          })
+          await waitIdle({ agent, startSeq, signal: ctl.signal, stallMs, onSample: sample })
+          let lastKind = lastTurnEnd(agent.session, startSeq)?.data?.reason?.kind
+          const reported = () => ledgerOf(this.state)?.phase === 'reported'
+          while (!reported() && nudges < 3 && !ctl.signal.aborted) {
+            if (lastKind === 'error' || lastKind === 'aborted') break
+            nudges++
+            const nudgeStart = agent.session?.seq ?? 0
+            const text =
+              lastKind === 'max-tokens'
+                ? '上一轮输出撞上了 maxTokens 被截断，memory_report 没有调用成功。请直接调用 memory_report 收尾（一句话总结本轮做了什么或为何无改动），不要再展开。'
+                : '你还没有调用 memory_report。本轮结束的唯一方式是调用一次 memory_report：即使什么都没改，也用一句话说明本轮无改动的原因。现在调用它，然后结束。'
+            assertActive()
+            await planModelUsage(ctx, meter, {
+              role: role.id,
+              kind: 'agent-nudge',
+              promptChars: text.length,
+              maxOutput: Math.min(2048, reqBudget.maxOutput),
+              calls: 2,
+              continueFrom: agent.session?.seq ?? 0,
+              now: Date.now(),
+            })
+            agent.followup({
+              role: 'user',
+              source: { kind: 'user' },
+              content: [{ type: 'text', text }],
+            })
+            const deadline = Date.now() + Math.min(600000, Math.max(60000, stallMs))
+            while (Date.now() < deadline && !reported() && !ctl.signal.aborted) {
+              await sample()
+              const done = lastTurnEnd(agent.session, nudgeStart)
+              if (done && agent.status === 'idle') break
+              await new Promise((r) => setTimeout(r, 500))
+            }
+            const done = lastTurnEnd(agent.session, nudgeStart)
+            if (!done) break
+            lastKind = done?.data?.reason?.kind
+          }
+          if (!reported()) warn(ctx, 'agent never called memory_report', new Error('no memory_report'))
+          await sample()
+        }
+      } catch (err) {
+        failure = err
+        guardHit = guardHit || /usage guard paused/i.test(String(err?.message || ''))
+        try {
+          this.handle?.agent?.cancel?.(new Error('s2 task stopped'))
+        } catch {
+          /* ignore */
+        }
+      } finally {
+        this.running = false
       }
 
-      // 工作区关闭 → 存档它的记忆（ARCHITECTURE 12.2.2）。放在建材料之前：
-      // 存档后的记忆不该再进这一轮的材料与召回。
-      if (role.id === 'timer') {
+      const ledgerNow = () => ledgerOf(this.state)
+      const reportedNow = ledgerNow()?.phase === 'reported'
+      const intentsLeft = () => {
+        const m = ledgerNow()?.intents
+        return Boolean(m && typeof m === 'object' && Object.keys(m).length > 0)
+      }
+      const codeOf = (err) => String(err?.code || '')
+      const messageOf = (err) => String(err?.message || err || '')
+      const guardNow = () => !!meter.exceeded || guardHit || /usage guard paused|budget guard/i.test(String(failure?.message || ''))
+
+      if (failure) {
+        await sample().catch(() => {})
+        const aborted = ctl.signal.aborted
+        const stalled = !!failure?.stalled
+        const errCode = codeOf(failure)
+        const message = messageOf(failure)
+        staleLease = errCode === 'STALE_ATTEMPT' || /stale attempt for run/i.test(message)
+        const ledgerWriteFailed =
+          ['LEDGER_NOT_PERSISTED', 'LEDGER_FENCE_UNAVAILABLE', 'RUN_NOT_FOUND'].includes(errCode) ||
+          this.state.ledgerBlocked === true ||
+          this.state.ledgerPersistError != null
+        if (staleLease) {
+          status = 'stale'
+          stopReason = 'stale-attempt'
+          detail = 'lease lost; not advancing external state'
+        } else if (reportedNow) {
+          // memory_report 已提交，台账 phase=reported 是权威结果；之后采样/护栏或收尾错误
+          // 不能把一个已经报告完成的运行降级为 interrupted。
+          status = 'completed'
+          // 但护栏若在报告之后才发现超支，仍需留下可见原因并进入自动退避；
+          // 否则下一次 tick 会在不知情的情况下继续花费。
+          if (guardNow() || errCode === 'USAGE_GUARD') {
+            guardAfterReport = true
+            detail = meter.exceeded ? String(meter.exceeded) : (message || 'usage guard paused')
+          } else {
+            detail = null
+          }
+        } else if (ledgerWriteFailed || intentsLeft() || errCode === 'INTENTS_BLOCKED' || errCode === 'INTENTS_RECONCILE_FAILED') {
+          status = 'interrupted'
+          stopReason = errCode === 'INTENTS_BLOCKED' || errCode === 'INTENTS_RECONCILE_FAILED' ? 'needs-review' : 'ledger-blocked'
+          blockedBy = 'needs-review'
+          detail = message
+        } else if (guardNow() || errCode === 'USAGE_GUARD') {
+          status = 'interrupted'
+          stopReason = 'usage-guard'
+          blockedBy = 'usage-guard'
+          detail = meter.exceeded ? String(meter.exceeded) : message
+        } else if (aborted && !timedOut) {
+          status = 'skipped'
+          stopReason = 'aborted'
+          detail = message || 'task cancelled'
+        } else if (timedOut) {
+          status = 'interrupted'
+          stopReason = 'timeout'
+          detail = `task timeout after ${Math.round((Date.now() - startedAt) / 1000)}s`
+        } else if (stalled) {
+          status = 'interrupted'
+          stopReason = 'stall'
+          detail = 'task stalled; agent cancelled and will be rebuilt'
+        } else if (!modelStarted) {
+          status = 'failed'
+          stopReason = 'setup-error'
+          detail = message
+        } else {
+          status = 'interrupted'
+          stopReason = 'turn-error'
+          detail = message
+        }
+        this.lastError = detail
+        warn(ctx, `task ended: ${status} (${role.id}-${attempt})`, failure)
+      } else {
+        if (reportedNow) {
+          status = 'completed'
+          if (guardNow()) {
+            guardAfterReport = true
+            detail = meter.exceeded ? String(meter.exceeded) : 'usage guard paused'
+          }
+        } else if (this.state.ledgerBlocked === true || this.state.ledgerPersistError != null || intentsLeft()) {
+          status = 'interrupted'
+          stopReason = 'ledger-blocked'
+          blockedBy = 'needs-review'
+          detail = this.state.ledgerPersistError
+            ? 'ledger write failed: ' + String(this.state.ledgerPersistError)
+            : 'pending write intents need review'
+        } else if (guardNow()) {
+          status = 'interrupted'
+          stopReason = 'usage-guard'
+          blockedBy = 'usage-guard'
+          detail = meter.exceeded ? String(meter.exceeded) : 'usage guard paused'
+        } else if (timedOut) {
+          status = 'interrupted'
+          stopReason = 'timeout'
+          detail = `task timeout after ${Math.round((Date.now() - startedAt) / 1000)}s`
+        } else if (workerDetail) {
+          status = 'interrupted'
+          stopReason = 'no-report'
+          detail = String(workerDetail)
+        } else {
+          const end = startSeq && agentRef?.session ? lastTurnEnd(agentRef.session, startSeq) : null
+          const rk = end?.data?.reason?.kind
+          status = 'interrupted'
+          stopReason = 'no-report'
+          detail =
+            rk === 'max-tokens'
+              ? `agent 输出撞上 maxTokens 被截断，补推 ${nudges} 次仍未调用 memory_report`
+              : 'agent finished without calling memory_report'
+          if (rk === 'error') {
+            stopReason = 'turn-error'
+            detail = 'turn ended with error: ' + String(end?.data?.reason?.error?.message || '').slice(0, 300)
+          } else if (rk === 'aborted') {
+            stopReason = 'aborted'
+            detail = 'turn aborted'
+          }
+        }
+      }
+
+      this.taskCount++
+      this.runs++
+      this.lastRequestBudget = this.requestBudget || null
+      await this.dispose()
+
+      // 跨 attempt 累计用量：每 attempt 结束把本次 meterUsage 合入 ledger.usage（fenced/strict）。
+      const ledgerBaseUsage = meterToLedgerUsage(ledgerNow()?.usage)
+      let mergedDelta = meterToLedgerUsage(null)
+      let mergeFailed = false
+      const mergeUsage = async () => {
+        if (status === 'stale' || !runId || !(Number(this.state.attempt) > 0)) return
+        const want = meterToLedgerUsage(meterUsage(meter))
+        // mergedDelta 记录本 attempt 已并入台账的部分；remaining 只补差，不重复累计。
+        const remaining = usageSubtract(want, mergedDelta)
+        if (!remaining) return
         try {
-          const arc = await archiveClosedWorkspaceMemories({ ctx, store })
-          if (arc.archived || arc.restored) {
-            this.state.archived = arc.archived || 0
+          if (typeof store.updateRunLedgerForAttempt === 'function') {
+            await mutateLedger(
+              store,
+              this.state,
+              (ledger) => {
+                ledger.usage = accumulateLedgerUsage(ledger.usage, remaining)
+                ledger.changes = Math.max(Number(ledger.changes) || 0, Number(this.state.changes) || 0)
+                ledger.closed = Math.max(Number(ledger.closed) || 0, Number(this.state.closed) || 0)
+                if (ledger.phase !== 'reported' && reportedNow) ledger.phase = 'reported'
+              },
+              { fencedAttempt: this.state.attempt, strict: true },
+            )
+          } else {
+            this.state.ledger = normalizeLedger(this.state.ledger, {
+              runId,
+              taskSessionId: this.state.taskSessionId || '',
+              role: role.id,
+            })
+            this.state.ledger.usage = accumulateLedgerUsage(this.state.ledger.usage, remaining)
+          }
+          mergedDelta = accumulateLedgerUsage(mergedDelta, remaining)
+        } catch (err) {
+          if (codeOf(err) === 'STALE_ATTEMPT' || /stale attempt for run/i.test(messageOf(err))) {
+            status = 'stale'
+            staleLease = true
+            warn(ctx, 'ledger fenced write rejected (stale attempt)', err)
+          } else {
+            mergeFailed = true
+            warn(ctx, 'ledger usage merge failed', err)
+          }
+        }
+      }
+
+      await mergeUsage()
+
+      const report = {
+        runId,
+        role: role.id,
+        status,
+        attempt,
+        batch: this.currentBatch,
+        detail: meter.exceeded ? detail : (this.state.report?.summary || detail || '（无报告）'),
+        changes: this.state.changes,
+        findings: this.state.findings.length,
+        scan: scanDiag,
+        usage: meterUsage(meter),
+        guardPaused: guardAfterReport,
+        startedAt,
+        endedAt: Date.now(),
+        taskCount: this.taskCount,
+      }
+      if (report.detail == null) report.detail = status === 'completed' ? '（无报告）' : String(stopReason || status || '')
+      this.lastRun = report
+      // 进入收尾前再自检 lease：被夺走时绝不做 tidy 等后续业务写入，也不推进任何外部状态。
+      // （单宿主假设：running 期间只有当前 attempt 持有 lease；这里防的是对账/人工停止把 lease 移走。）
+      if (status !== 'stale' && !staleLease && !leaseHeldBy(store, runId, attempt)) {
+        staleLease = true
+        status = 'stale'
+        stopReason = 'stale-attempt'
+        detail = 'lease lost; not advancing external state'
+        report.status = 'skipped'
+        report.detail = detail
+        warn(ctx, 'lease lost before tidy/terminal', new Error('lease lost'))
+      }
+      // 关键词整理（tidy）：只给 timer（全库治理）做；续跑只在真正完成时做。
+      // 总预算 s2RunTimeoutMs 覆盖到这里（timer 在最外层 finally 才清）。
+      const coreCompleted = status === 'completed'
+      let tidyApplied = 0
+      let tidySide = null
+      const setTidySide = (applied, total, skipped, reason, failedBatches = 0, error = '') => {
+        tidyApplied = applied || 0
+        tidySide = { applied: tidyApplied, total: total || 0, skipped: !!skipped, reason: reason || null }
+        if (failedBatches > 0) {
+          tidySide.failedBatches = failedBatches
+          tidySide.error = error || 'tidy failed'
+        }
+      }
+      if (role.id === 'timer' && typeof store.allMemories === 'function') {
+        const tidyCap = tidyLimit(config)
+        if (!coreCompleted) {
+          setTidySide(0, 0, true, timedOut ? 'timeout' : ctl.signal.aborted ? 'aborted' : 'core-incomplete')
+        } else if (tidyCap <= 0) {
+          setTidySide(0, 0, true, 'disabled')
+        } else if (ctl.signal.aborted) {
+          setTidySide(0, 0, true, timedOut ? 'timeout' : 'aborted')
+        } else {
+          let targets = []
+          try {
+            const need = store.allMemories().filter(needsTidy)
+            targets = need.slice(0, tidyCap)
+            if (targets.length === 0) {
+              setTidySide(0, 0, true, 'empty')
+            } else {
+              let r
+              try {
+                r = await runTidy({ ctx, store, config, memories: targets, signal: ctl.signal, meter })
+              } catch (err) {
+                warn(ctx, 'tidy failed', err)
+                r = { applied: 0, skipped: timedOut ? 'timeout' : ctl.signal.aborted ? 'aborted' : 'error' }
+              }
+              const applied = r?.applied || 0
+              let skipped = !!r?.skipped
+              let reason = r?.skipped ? String(r.skipped) : null
+              if (reason === 'aborted') reason = timedOut ? 'timeout' : 'aborted'
+              if (!skipped && ctl.signal.aborted) {
+                skipped = true
+                reason = timedOut ? 'timeout' : 'aborted'
+              }
+              setTidySide(applied, targets.length, skipped, reason, r?.failedBatches || 0, r?.error || '')
+            }
+          } catch (err) {
+            warn(ctx, 'tidy failed', err)
+            setTidySide(tidyApplied, targets.length, true, timedOut ? 'timeout' : ctl.signal.aborted ? 'aborted' : 'error')
+          }
+        }
+      }
+      if (tidySide) {
+        report.side = {
+          ...(report.side || {}),
+          keywords: tidyApplied,
+          archived: this.state.archived || 0,
+          tidy: tidySide,
+        }
+      } else if (this.state.archived) {
+        report.side = { ...(report.side || {}), keywords: 0, archived: this.state.archived }
+      }
+      // tidy 之后用量再合并一次（tidy 用同一个 meter）。
+      await mergeUsage()
+
+      report.usage = meterUsage(meter)
+      report.endedAt = Date.now()
+      // 本次尝试的完整用量（含 tidy）。合并失败时用作 run patch 的兜底累计值。
+      const totalNow = meterToLedgerUsage(report.usage)
+      const fullyMerged = usageEqual(mergedDelta, totalNow)
+      const cumulativeUsage = fullyMerged
+        ? meterToLedgerUsage(ledgerNow()?.usage)
+        : accumulateLedgerUsage(ledgerBaseUsage, totalNow)
+      report.usageCumulative = cumulativeUsage
+
+      const stale = status === 'stale' || staleLease
+      const finalStatus = status === 'stale' ? 'skipped' : status
+      report.status = finalStatus
+      if (stale) {
+        report.detail = 'lease lost; not advancing external state'
+        report.endedAt = Date.now()
+        return report
+      }
+
+      let persistOk = true
+      let finishedKind = 'none'
+      try {
+        if (status === 'completed') {
+          const endedAt = report.endedAt
+          const resumePatch = {
+            stopReason: null,
+            blockedBy: null,
+            interruptedAt: null,
+          }
+          if (completion) {
+            const doneAt = typeof completion.doneAt === 'number' ? completion.doneAt : endedAt
+            const applyAfter = typeof completion.applyAfter === 'number' ? completion.applyAfter : endedAt
+            resumePatch.completion = { ...completion, doneAt, applyAfter }
+          }
+          if (typeof store.finishRunAttempt === 'function' && Number(this.state.attempt) > 0 && runId) {
+            const res = await store.finishRunAttempt(runId, this.state.attempt, {
+              status: 'completed',
+              detail: report.detail,
+              findings: report.findings,
+              changes: report.changes,
+              scan: scanDiag,
+              usage: cumulativeUsage,
+              side: report.side || null,
+              endedAt,
+              resume: resumePatch,
+            })
+            if (res && res.ok === false) {
+              persistOk = false
+              staleLease = true
+              warn(ctx, 'finishRunAttempt rejected', new Error(String(res.reason || 'unknown')))
+            } else {
+              finishedKind = 'finish'
+            }
+          } else if (typeof store.finishRun === 'function') {
+            await store.finishRun(runId, {
+              status: 'completed',
+              detail: report.detail,
+              findings: report.findings,
+              changes: report.changes,
+              scan: scanDiag,
+              usage: cumulativeUsage,
+              side: report.side || null,
+              endedAt,
+            })
+            finishedKind = 'finish'
+          }
+        } else if (status === 'interrupted') {
+          if (typeof store.markRunInterrupted === 'function' && Number(this.state.attempt) > 0 && runId) {
+            const res = await store.markRunInterrupted(runId, this.state.attempt, {
+              reason: stopReason || 'interrupted',
+              blockedBy: blockedBy === 'usage-guard' || blockedBy === 'needs-review' ? blockedBy : null,
+              now: Date.now(),
+              detail: report.detail,
+              usage: cumulativeUsage,
+              findings: report.findings,
+              changes: report.changes,
+              scan: scanDiag,
+              side: report.side || null,
+            })
+            if (res && res.ok === false) {
+              persistOk = false
+              staleLease = true
+              warn(ctx, 'markRunInterrupted rejected', new Error(String(res.reason || 'unknown')))
+            } else {
+              finishedKind = 'interrupted'
+            }
+          } else if (typeof store.finishRun === 'function') {
+            await store.finishRun(runId, {
+              status: 'interrupted',
+              detail: report.detail,
+              findings: report.findings,
+              changes: report.changes,
+              scan: scanDiag,
+              usage: cumulativeUsage,
+              side: report.side || null,
+              endedAt: report.endedAt,
+            })
+            finishedKind = 'interrupted'
+          }
+        } else {
+          // failed / skipped：终态，租约仍归本 attempt 时用 finishRunAttempt 落 endedAt。
+          if (typeof store.finishRunAttempt === 'function' && Number(this.state.attempt) > 0 && runId) {
+            const resumePatch = {
+              stopReason: stopReason || status,
+              blockedBy: null,
+              interruptedAt: null,
+              finalizedAt: Date.now(),
+            }
+            const res = await store.finishRunAttempt(runId, this.state.attempt, {
+              status,
+              detail: report.detail,
+              findings: report.findings,
+              changes: report.changes,
+              scan: scanDiag,
+              usage: cumulativeUsage,
+              side: report.side || null,
+              endedAt: report.endedAt,
+              resume: resumePatch,
+            })
+            if (res && res.ok === false) {
+              persistOk = false
+              staleLease = true
+              warn(ctx, 'finishRunAttempt rejected', new Error(String(res.reason || 'unknown')))
+            } else {
+              finishedKind = 'terminal'
+            }
+          } else if (typeof store.finishRun === 'function') {
+            await store.finishRun(runId, {
+              status,
+              detail: report.detail,
+              findings: report.findings,
+              changes: report.changes,
+              scan: scanDiag,
+              usage: cumulativeUsage,
+              side: report.side || null,
+              endedAt: report.endedAt,
+            })
+            finishedKind = 'terminal'
+          }
+        }
+      } catch (err) {
+        persistOk = false
+        if (codeOf(err) === 'STALE_ATTEMPT' || /stale attempt for run/i.test(messageOf(err))) staleLease = true
+        warn(ctx, 'persist run terminal state failed', err)
+      }
+      if (persistOk && finishedKind === 'finish' && mergeFailed) {
+        // 台账合并失败但 finishRunAttempt 已写入兜底累计用量：记录提示。
+        warn(ctx, 'run usage stored via finish patch (ledger merge failed)', new Error('usage-merge-failed'))
+      }
+      report.endedAt = Date.now()
+
+      // 未完成尝试已纳入材料的事实：只有在 fenced 中断提交成功后才记入 run 级恢复事实；
+      // 不写全局 progress.lastRevision（中断不算永久读完），lease 失效时什么都不写。
+      if (persistOk && finishedKind === 'interrupted' && !staleLease && Number(this.state.attempt) > 0) {
+        const consumedNow = Array.isArray(materialProgress?.consumed) ? materialProgress.consumed : []
+        const revisions = {}
+        for (const sid of consumedNow) {
+          const rev = task.revisions?.[sid]
+          if (sid && rev) revisions[sid] = String(rev)
+        }
+        if (Object.keys(revisions).length > 0) runMaterialFacts.set(runId, { attempt, revisions })
+        else runMaterialFacts.delete(runId)
+      } else if (persistOk && !staleLease) {
+        runMaterialFacts.delete(runId)
+      }
+
+      // 只有真正完成且落库成功的 run 才推进全局副作用：completion 游标、强化、反馈折叠、遗忘。
+      const finalDone = status === 'completed' && persistOk && !staleLease
+      if (finalDone) {
+        // 已读会话的 revision 水位：只有真正完成且 fenced 终态提交成功的 attempt 才推进全局 progress。
+        // 中断/失败/被拒（STALE_ATTEMPT）/旧 attempt 绝不推进（续跑的重发控制见 runMaterialFacts）。
+        try {
+          const consumed = new Set(Array.isArray(materialProgress?.consumed) ? materialProgress.consumed : [])
+          for (const sid of task.sessionIds || []) {
+            if (!consumed.has(sid)) continue
+            const rev = task.revisions?.[sid]
+            if (rev && typeof store.setProgress === 'function') await store.setProgress(sid, { lastRevision: String(rev) })
+          }
+        } catch (err) {
+          warn(ctx, 'record revision failed', err)
+        }
+        runMaterialFacts.delete(runId)
+        // 幂等 completion 应用（防倒退）。旧 store 无此方法时保持旧行为（由触发端写游标）。
+        if (typeof store.applyRunCompletion === 'function') {
+          try {
+            await store.applyRunCompletion(runId, { now: Date.now() })
+          } catch (err) {
+            warn(ctx, 'applyRunCompletion failed', err)
+          }
+        } else if (
+          task.scope === 'manual:all' &&
+          !task.collectError &&
+          Array.isArray(task.sessionIds) &&
+          task.sessionIds.length > 0 &&
+          typeof store.setS2State === 'function'
+        ) {
+          try {
+            await store.setS2State({ lastFullScanAt: Date.now(), lastScanCursor: null })
+          } catch (err) {
+            warn(ctx, 'advance lastFullScanAt failed', err)
+          }
+        }
+        try {
+          const reinforced = await runReinforce({ store, config: this.config || config })
+          const line = reinforceSummaryLine(reinforced)
+          if (line) ctx?.logger?.info?.(`[tluo-memory] ${line}`)
+        } catch (err) {
+          warn(ctx, 'reinforce failed', err)
+        }
+        try {
+          if (typeof store.foldFeedback === 'function') {
+            const days = Number(this.config?.s2FeedbackRetentionDays)
+            const retentionMs = (Number.isFinite(days) && days > 0 ? days : 30) * 864e5
+            const folded = await store.foldFeedback({ retentionMs })
+            if (folded?.folded) {
+              ctx?.logger?.info?.(`[tluo-memory] folded feedback events=${folded.folded} memories=${folded.memories}`)
+            }
+          }
+        } catch (err) {
+          warn(ctx, 'fold feedback failed', err)
+        }
+        try {
+          const forgotten = await runAutoForget({ store, config: this.config || config })
+          const line = forgetSummaryLine(forgotten)
+          if (line) ctx?.logger?.info?.(`[tluo-memory] ${line}`)
+        } catch (err) {
+          warn(ctx, 'auto forget failed', err)
+        }
+      }
+      // 每次运行收尾顺手清一次增长型表（可安全 prune；中断也清）。
+      try {
+        if (typeof store.prune === 'function') {
+          const purged = await store.prune()
+          if (purged && (purged.candidates || purged.runs || purged.findings)) {
             ctx?.logger?.info?.(
-              `[tluo-memory] workspace archive sync: archived ${arc.archived || 0}, restored ${arc.restored || 0}`,
+              `[tluo-memory] pruned candidates=${purged.candidates} runs=${purged.runs} findings=${purged.findings}`,
             )
           }
-          if (arc.skipped || arc.error) {
-            warn(ctx, 'archive sync skipped/failed part', new Error(String(arc.skipped || arc.error)))
-          }
-        } catch (err) {
-          warn(ctx, 'archive closed workspaces failed', err)
-        }
-      }
-
-      materialProgress = {}
-      // 单次请求上下文预算是动态的：按本次实际路由模型的窗口分配输出、固定开销与输入材料。
-      const reqBudget = this.requestBudget || dynamicRequestBudget(32768, config.s2AgentMaxOutputTokens)
-      const bare = buildTaskPrompt({ role, state: this.state, config, material: '' })
-      const promptCharLimit = reqBudget.promptChars
-      if (bare.length >= promptCharLimit - 600) {
-        throw new Error(`task prompt exceeds dynamic context budget (${bare.length}/${promptCharLimit} chars)`)
-      }
-      const configuredTotal = Math.max(4000, numberSetting(config.s2MaterialMaxChars, 90000))
-      const configuredPerSession = Math.max(2000, numberSetting(config.s2MaterialPerSessionChars, 20000))
-      const materialChars = Math.min(Math.max(600, promptCharLimit - bare.length), configuredTotal)
-      const material = await buildMaterial({
-        ctx,
-        store,
-        config,
-        role,
-        task,
-        progress: materialProgress,
-        limits: {
-          totalChars: materialChars,
-          perSessionChars: Math.min(materialChars, configuredPerSession),
-        },
-      })
-      const prompt = buildTaskPrompt({ role, state: this.state, config, material })
-      if (prompt.length > promptCharLimit) {
-        throw new Error(`built prompt exceeds dynamic context budget (${prompt.length}/${promptCharLimit} chars)`)
-      }
-      startSeq = agent?.session?.seq ?? 0
-
-      assertActive()
-      if (this.useWorker) {
-        const r = await runWorkerLoop({
-          ctx,
-          config,
-          store,
-          role,
-          state: this.state,
-          route: { provider: this.requestBudget?.provider, model: this.requestBudget?.model },
-          prompt,
-          requestBudget: reqBudget,
-          meter,
-          signal: ctl.signal,
-          reasoningEffort: this.reasoningEffort,
-          timeoutMs: stallMs,
-        })
-        status = r.status
-        detail = r.detail
-        await sample()
-        if (meter.exceeded) {
-          status = 'failed'
-          detail = 'budget guard: ' + meter.exceeded
-        }
-      } else {
-      await planModelUsage(ctx, meter, {
-        role: role.id,
-        kind: 'agent',
-        promptChars: prompt.length,
-        maxOutput: reqBudget.maxOutput,
-        calls: reliabilityPolicy().plannedAgentCalls,
-        now: Date.now(),
-      })
-      agent.followup({ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: prompt }] })
-      await waitIdle({ agent, startSeq, signal: ctl.signal, stallMs, onSample: sample })
-
-      // 收尾补推。
-      //
-      // 实测两种收不了尾的情况：① 模型把"没发现问题"当成可以直接结束，忘了
-      // memory_report；② 一个 turn 里读得太多，输出撞上 maxTokens 被硬截断
-      // （2026-12-09 首次真机：连续 19 次 memory_get 后 turn/end=max-tokens）。
-      // 两种都不是失败，只是"这一轮被切断了"，正确反应是接着推它做完，
-      // 而不是记一句"没调 report"就当完成。最多推 3 次：再推下去就是模型的问题。
-      let nudges = 0
-      let lastKind = lastTurnEnd(agent.session, startSeq)?.data?.reason?.kind
-      while (!this.state.reported && nudges < 3 && !ctl.signal.aborted) {
-        if (lastKind === 'error' || lastKind === 'aborted') break
-        nudges++
-        const nudgeStart = agent.session?.seq ?? 0
-        const text =
-          lastKind === 'max-tokens'
-            ? '上一条回复被输出上限截断了，工作没做完。接着做：不要重复已经读过的记忆，直接处理剩下的，做完调用 memory_report 收尾。'
-            : '你还没有调用 memory_report。本轮结束的唯一方式是调用一次 memory_report：即使什么都没改，也用一句话说明本轮无改动的原因。现在调用它，然后结束。'
-        assertActive()
-        await planModelUsage(ctx, meter, {
-          role: role.id,
-          kind: 'agent-nudge',
-          promptChars: text.length,
-          maxOutput: reqBudget.maxOutput,
-          calls: 2,
-          now: Date.now(),
-        })
-        agent.followup({ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] })
-        // 补推的那一轮也得跑完才能判。实测一次 turn 要 100~300s，原来 120s 的
-        // 窗口会让刚发出去的补推被判成"没回应"（2026-12-09 只记了"补推 1 次"，
-        // 其实后面两轮都在跑）。上限取 stallMs，另封顶 10 分钟。
-        const deadline = Date.now() + Math.min(600_000, Math.max(60_000, stallMs))
-        while (Date.now() < deadline && !this.state.reported && !ctl.signal.aborted) {
-          await sample()
-          const e = lastTurnEnd(agent.session, nudgeStart)
-          if (e && agent.status === 'idle') break
-          await new Promise((r) => setTimeout(r, 500))
-        }
-        const done = lastTurnEnd(agent.session, nudgeStart)
-        if (!done) break
-        lastKind = done?.data?.reason?.kind
-      }
-      if (!this.state.reported) warn(ctx, 'agent never called memory_report', new Error('no report'))
-
-      const end = lastTurnEnd(agent.session, startSeq)
-      const reason = end?.data?.reason
-      if (this.state.reported) {
-        // memory_report 已在最后一步记录；随后的 hook 取消是为了阻止模型再发
-        // 一次请求，不能把这次收尾取消误判成任务被取消。
-        status = 'completed'
-      } else if (reason?.kind === 'error') {
-        status = 'failed'
-        detail = 'turn ended with error: ' + String(reason.error?.message || '').slice(0, 300)
-      } else if (reason?.kind === 'aborted') {
-        status = 'skipped'
-        detail = 'turn aborted'
-      } else if (!this.state.reported) {
-        status = 'completed'
-        detail =
-          reason?.kind === 'max-tokens'
-            ? `agent 输出撞上 maxTokens 被截断，补推 ${nudges} 次仍未调用 memory_report`
-            : 'agent finished without calling memory_report'
-      }
-      await sample()
-      if (meter.exceeded) {
-        status = 'failed'
-        detail = 'budget guard: ' + meter.exceeded
-      }
-      }
-    } catch (err) {
-      const aborted = ctl.signal.aborted
-      const stalled = !!err?.stalled
-      status = classifyRunEnd({
-        reported: this.state.reported,
-        timedOut,
-        aborted: aborted && !timedOut,
-        changes: this.state.changes,
-      })
-      if (stalled) detail = 'task stalled; agent cancelled and will be rebuilt'
-      else if (aborted) detail = `task timeout after ${Math.round((Date.now() - startedAt) / 1000)}s`
-      else detail = String(err?.message || err)
-      this.lastError = detail
-      await sample().catch(() => {})
-      if (meter.exceeded) {
-        status = 'failed'
-        detail = 'budget guard: ' + meter.exceeded
-        this.lastError = detail
-      }
-      // 卡死兜底：取消当前 turn 并丢弃这个 agent，下一次任务重建。
-      try {
-        this.handle?.agent?.cancel?.(new Error('s2 task stopped'))
-      } catch {
-        /* ignore */
-      }
-      await this.dispose()
-      warn(ctx, 'task ended: ' + status + ' (' + role.id + ')', err)
-    } finally {
-      this.running = false
-    }
-
-    this.taskCount++
-    this.runs++
-
-    // 记录本次窗口预算，并确保一次性会话已销毁（异常路径也会再次安全调用）。
-    this.lastRequestBudget = this.requestBudget || null
-    await this.dispose()
-
-    const report = {
-      runId,
-      role: role.id,
-      status,
-      batch: this.currentBatch,
-      detail: meter.exceeded ? detail : (this.state.report?.summary || detail || '（无报告）'),
-      changes: this.state.changes,
-      findings: this.state.findings.length,
-      scan: scanDiag,
-      usage: meterUsage(meter),
-      startedAt,
-      endedAt: Date.now(),
-      taskCount: this.taskCount,
-    }
-    // 存档是这轮开头做的，模型不知道，所以由程序记进 `side`（结构化字段，见 runSchema）：
-    // 2026-12-13 首轮 archivedAt 落了 6 条而 detail 一个字没提；之后把计数拼进 detail
-    // 才又被 200 字符渲染上限裁掉。2026-12-14 用户裁定改成结构化字段。
-    this.lastRun = report
-    // 关键词整理（tidy）：只给 timer（全库治理）做，且只补 keywords 为空的活记忆。
-    // 放在 finishRun 之前，好让"关键词 N 条"进 run 的 detail，事后排查看得见。
-    // 总预算 s2RunTimeoutMs 覆盖到这里（timer 在最外层 finally 才清）；单次 tidy 调用
-    // 固定最多 12 条（见 tidy.js），s2TidyBatchSize 是每轮总量上限。
-    const coreCompleted = status === 'completed'
-    let tidyApplied = 0
-    let tidySide = null
-    const setTidySide = (applied, total, skipped, reason, failedBatches = 0, error = '') => {
-      tidyApplied = applied || 0
-      tidySide = { applied: tidyApplied, total: total || 0, skipped: !!skipped, reason: reason || null }
-      // 模型/解析失败不能伪装成“正常无动作”。核心阶段仍保持 completed，
-      // 但 side.tidy 要能被最近运行记录和面板查到失败批数及首条原因。
-      if (failedBatches > 0) {
-        tidySide.failedBatches = failedBatches
-        tidySide.error = error || 'tidy failed'
-      }
-    }
-    if (role.id === 'timer' && typeof store.allMemories === 'function') {
-      const tidyCap = tidyLimit(config)
-      if (!coreCompleted) {
-        // 核心阶段没完成（failed/skipped/partial/timeout/outer abort）：不跑 tidy，
-        // 也不让 tidy 改写状态；记为因核心未完成而跳过。
-        setTidySide(0, 0, true, timedOut ? 'timeout' : ctl.signal.aborted ? 'aborted' : 'core-incomplete')
-      } else if (tidyCap <= 0) {
-        setTidySide(0, 0, true, 'disabled')
-      } else if (ctl.signal.aborted) {
-        // 核心阶段已 completed，超时/取消发生在进入 tidy 前：保持 completed，仅记跳过。
-        setTidySide(0, 0, true, timedOut ? 'timeout' : 'aborted')
-      } else {
-        let targets = []
-        try {
-          const need = store.allMemories().filter(needsTidy)
-          targets = need.slice(0, tidyCap)
-          if (targets.length === 0) {
-            setTidySide(0, 0, true, 'empty')
-          } else {
-            let r
-            try {
-              r = await runTidy({ ctx, store, config, memories: targets, signal: ctl.signal, meter })
-            } catch (err) {
-              warn(ctx, 'tidy failed', err)
-              r = { applied: 0, skipped: timedOut ? 'timeout' : ctl.signal.aborted ? 'aborted' : 'error' }
-            }
-            const applied = r?.applied || 0
-            let skipped = !!r?.skipped
-            let reason = r?.skipped ? String(r.skipped) : null
-            if (reason === 'aborted') reason = timedOut ? 'timeout' : 'aborted'
-            if (!skipped && ctl.signal.aborted) {
-              skipped = true
-              reason = timedOut ? 'timeout' : 'aborted'
-            }
-            setTidySide(applied, targets.length, skipped, reason, r?.failedBatches || 0, r?.error || '')
-          }
-        } catch (err) {
-          warn(ctx, 'tidy failed', err)
-          setTidySide(tidyApplied, targets.length, true, timedOut ? 'timeout' : ctl.signal.aborted ? 'aborted' : 'error')
-        }
-      }
-      // 关键：tidy 期间的超时/取消只记录在 side.tidy，绝不把已完成的核心阶段改成失败。
-    }
-    if (tidySide) {
-      // 计数进结构化字段，不拼 detail（ARCHITECTURE 12.3）。
-      report.side = {
-        ...(report.side || {}),
-        keywords: tidyApplied,
-        archived: this.state.archived || 0,
-        tidy: tidySide,
-      }
-    } else if (this.state.archived) {
-      report.side = { ...(report.side || {}), keywords: 0, archived: this.state.archived }
-    }
-    // 收尾（tidy/存档）可能又花掉几分钟；report.endedAt 必须在这之后再取，
-    // 否则状态页显示 433s、存储里却是 550s（2026-12-14 实测）。
-    // tidy 也使用本轮 meter，所以报告与落库的用量必须在它结束后再取最终值。
-    report.usage = meterUsage(meter)
-    report.endedAt = Date.now()
-    // 记下本次读过的历史会话 revision，下次日志没变就不重读（ARCHITECTURE §3）。
-    // 只给本轮材料里**真正完整纳入/确认未变化**的会话写水位：因 totalMax 溢出被截掉的
-    // 会话不在 consumed 里，下次仍会重读，不会被误跳过。
-    if (status === 'completed' || status === 'partial') {
-      try {
-        const consumed = new Set(Array.isArray(materialProgress?.consumed) ? materialProgress.consumed : [])
-        for (const sid of task.sessionIds || []) {
-          if (!consumed.has(sid)) continue
-          const rev = task.revisions?.[sid]
-          if (rev && typeof store.setProgress === 'function') await store.setProgress(sid, { lastRevision: String(rev) })
         }
       } catch (err) {
-        warn(ctx, 'record revision failed', err)
+        warn(ctx, 'prune failed', err)
       }
-    }
-    try {
-      await store.finishRun(runId, {
-        status,
-        detail: report.detail,
-        findings: report.findings,
-        changes: report.changes,
-        scan: scanDiag,
-        usage: report.usage,
-        side: report.side || null,
-        endedAt: report.endedAt,
-      })
-    } catch (err) {
-      warn(ctx, 'finishRun failed', err)
-    }
-    // 语义按用户裁定（2026-12-14）：`lastFullScanAt` = 上次**全量整理**，手动 all 也推进。
-    // 自动 timer 在 tickTimer 里按圈写（避免分页中途误标完成），手动 all 是整圈一次跑完。
-    // 手动全量只在本轮真正常规跑完、采集无错且确实带了会话时记整圈完成；
-    // 采集失败/空 sessionIds 不能把 lastFullScanAt 推成"刚扫完全库"。
-    if (
-      task.scope === 'manual:all' &&
-      status === 'completed' &&
-      !task.collectError &&
-      Array.isArray(task.sessionIds) &&
-      task.sessionIds.length > 0
-    ) {
-      try {
-        await store.setS2State({ lastFullScanAt: Date.now(), lastScanCursor: null })
-      } catch (err) {
-        warn(ctx, 'advance lastFullScanAt failed', err)
-      }
-    }
-    // 每次运行收尾顺手清一次增长型表（ARCHITECTURE 8.1.1 第 16 条）。
-    // 放在 finishRun 之后：清理失败不影响这次运行的结论。
-    try {
-      if (typeof store.prune === 'function') {
-        const purged = await store.prune()
-        if (purged.candidates || purged.runs || purged.findings) {
-          ctx?.logger?.info?.(
-            `[tluo-memory] pruned candidates=${purged.candidates} runs=${purged.runs} findings=${purged.findings}`,
-          )
-        }
-      }
-    } catch (err) {
-      warn(ctx, 'prune failed', err)
-    }
-    // ⑦ 加强（强化闭环）：每次 run 收尾按终身累计反馈折算 salience（正/负向双向）、
-    // 自动举旗（只挂 questioned）、自动晋升 unlisted→passive。纯程序、幂等、不调 LLM。
-    // 放在 foldFeedback 之前或之后都等价（折叠只搬行，不改变累计数）；先做强化再折叠。
-    try {
-      const reinforced = await runReinforce({ store, config: this.config || config })
-      const line = reinforceSummaryLine(reinforced)
-      if (line) ctx?.logger?.info?.(`[tluo-memory] ${line}`)
-    } catch (err) {
-      warn(ctx, 'reinforce failed', err)
-    }
-    // ⑥ 使用与反馈：过保留期的反馈事件先折叠成每条记忆终身汇总（feedbackstats）再删除。
-    try {
-      if (typeof store.foldFeedback === 'function') {
-        const days = Number(this.config?.s2FeedbackRetentionDays)
-        const retentionMs = (Number.isFinite(days) && days > 0 ? days : 30) * 864e5
-        const folded = await store.foldFeedback({ retentionMs })
-        if (folded?.folded) {
-          ctx?.logger?.info?.(
-            `[tluo-memory] folded feedback events=${folded.folded} memories=${folded.memories}`,
-          )
-        }
-      }
-    } catch (err) {
-      warn(ctx, 'fold feedback failed', err)
-    }
-    // ⑧ 遗忘：每次 run 收尾自动清理到期退场记忆（只动 derived 且未存档者）。
-    // 放在强化与反馈折叠之后：清理会连带删掉目标的反馈/台账行；失败只告警不影响本次运行。
-    try {
-      const forgotten = await runAutoForget({ store, config: this.config || config })
-      const line = forgetSummaryLine(forgotten)
-      if (line) ctx?.logger?.info?.(`[tluo-memory] ${line}`)
-    } catch (err) {
-      warn(ctx, 'auto forget failed', err)
-    }
+      if (!finalDone) report.side = report.side || null
       return report
-      } finally {
-        // 整个任务（含 tidy 与收尾）超时后才清计时器；同时摘掉外部取消监听。
-        clearTimeout(timer)
-        this.currentBatch = null
-        try {
+    } finally {
+      clearTimeout(timer)
+      this.currentBatch = null
+      try {
         if (task.signal && typeof onOuterAbort === 'function') task.signal.removeEventListener('abort', onOuterAbort)
       } catch {
         /* ignore */
@@ -835,7 +1414,7 @@ export function makeScheduler({ ctx, store, config, defineTool }) {
     if (typeof store.setS2State !== 'function' || typeof store.getS2State !== 'function') return r
     const state = store.getS2State()?.autoBackoff || {}
     const prev = state[kind] || { failures: 0, nextRetryAt: 0, circuitOpenUntil: 0, lastError: null, lastFailedAt: 0 }
-    if (r.status === 'completed') {
+    if (r.status === 'completed' && r.guardPaused !== true) {
       if (!prev.failures && !prev.nextRetryAt && !prev.circuitOpenUntil) return r
       const next = { ...state, [kind]: { failures: 0, nextRetryAt: 0, circuitOpenUntil: 0, lastError: null, lastFailedAt: 0 } }
       await store.setS2State({ autoBackoff: next })
@@ -878,7 +1457,7 @@ export function makeScheduler({ ctx, store, config, defineTool }) {
     }
     lastIdleAt.set(sessionId, Date.now())
     await store.setS2State({ lastIdleScanAt: Date.now() })
-    const r = await submit('idle', { scope: 'idle:' + sessionId, cwd: cwd || '', sessionIds: [sessionId] })
+    const r = await submit('idle', { scope: 'idle:' + sessionId, cwd: cwd || '', sessionIds: [sessionId], origin: 'auto' })
     return noteAutoResult('idle', r)
   }
 
@@ -902,17 +1481,32 @@ export function makeScheduler({ ctx, store, config, defineTool }) {
       warn(ctx, 'backlog scan', picked.error)
       return null
     }
+    const completionAt = Date.now()
     const r = await submit('backlog', {
       scope: 'backlog:' + target.cwd,
       cwd: target.cwd,
       sessionIds: picked.list.map((s) => s.sessionId),
       revisions: revisionMap(picked.list),
       pending: store.pendingCandidates(target.cwd),
+      origin: 'auto',
+      resumeCompletion: {
+        kind: 'backlog',
+        scanCursorBefore: st.lastBacklogScanAt ?? null,
+        scanCursorAfter: null,
+        scanDone: false,
+        doneAt: completionAt,
+        fullScanDone: false,
+        backlogDone: true,
+        applyAfter: completionAt,
+      },
     })
     // 与 timer 同理：只有完整 completed 才推进整轮时间并清错；
     // 失败写回原因，skipped/partial 保留既有时间与错误（不能把未跑完的一批跳过）。
     if (r && r.status === 'completed') {
-      await store.setS2State({ lastBacklogScanAt: Date.now(), lastCollectError: null })
+      // 新 store 由 run 收尾/store.applyRunCompletion 幂等推进；旧 store 保留原路径。
+      if (!r.runId || typeof store.applyRunCompletion !== 'function') {
+        await store.setS2State({ lastBacklogScanAt: Date.now(), lastCollectError: null })
+      }
     } else if (r && r.status === 'failed') {
       await store.setS2State({ lastCollectError: String(r.detail || 'backlog run failed').slice(0, 300) })
     }
@@ -956,15 +1550,27 @@ export function makeScheduler({ ctx, store, config, defineTool }) {
       sessionIds: picked.list.map((s) => s.sessionId),
       revisions: revisionMap(picked.list),
       batch: picked.batch,
+      origin: 'auto',
+      resumeCompletion: {
+        kind: 'timer',
+        scanCursorBefore: st.lastScanCursor ?? null,
+        scanCursorAfter: picked.nextCursor ?? null,
+        scanDone: picked.done === true,
+        doneAt: now,
+        fullScanDone: false,
+        applyAfter: now,
+      },
     })
     // 同一角色槽已有本批任务在跑时 submit 会 skipped；失败/部分完成同样不能把这一批记成已扫，
     // 否则游标越过了没处理完的会话，下次也就是 7 天后了。只有完整 completed 才推进。
     if (!r || r.status !== 'completed') return noteAutoResult('timer', r)
-    await store.setS2State({
-      lastScanCursor: picked.nextCursor,
-      ...(picked.done ? { lastFullScanAt: now } : {}),
-      lastCollectError: null,
-    })
+    if (!r.runId || typeof store.applyRunCompletion !== 'function') {
+      await store.setS2State({
+        lastScanCursor: picked.nextCursor,
+        ...(picked.done ? { lastFullScanAt: now } : {}),
+        lastCollectError: null,
+      })
+    }
     return noteAutoResult('timer', r)
   }
 
@@ -1022,7 +1628,7 @@ export function makeScheduler({ ctx, store, config, defineTool }) {
       return {
         roleId: 'idle',
         key: scope,
-        task: { scope, cwd, sessionIds: [sessionId], priority },
+        task: { scope, cwd, sessionIds: [sessionId], priority, origin: 'owner' },
       }
     }
     if (kind === 'all') {
@@ -1042,6 +1648,17 @@ export function makeScheduler({ ctx, store, config, defineTool }) {
           revisions: revisionMap(picked.list),
           collectError: null,
           priority,
+          origin: 'owner',
+          // manual:all 的整圈游标推进也走 completion（完成后原子幂等应用）。
+          resumeCompletion: {
+            kind: 'manual-all',
+            scanCursorBefore: null,
+            scanCursorAfter: null,
+            scanDone: false,
+            doneAt: null,
+            fullScanDone: true,
+            applyAfter: null,
+          },
         },
       }
     }
@@ -1062,6 +1679,7 @@ export function makeScheduler({ ctx, store, config, defineTool }) {
         revisions: revisionMap(picked.list),
         pending: store.pendingCandidates(cwd),
         priority,
+        origin: 'owner',
       },
     }
   }
@@ -1074,6 +1692,314 @@ export function makeScheduler({ ctx, store, config, defineTool }) {
     const plan = await prepareManual({ kind, sessionId, cwd, priority })
     if (plan.error) return plan.error
     return submit(plan.roleId, plan.task)
+  }
+
+  /**
+   * 断点续跑：先由 store 原子 claim（status/lease/guard/needs-review/并发），再投递对应角色槽。
+   * 绝不调用 usage.ack/ackUsageGuard/maintenance.trigger；不受 autoBackoff 限制（手动路径）。
+   */
+  async function claimAndEnqueueResume({ runId, mode = 'manual' } = {}) {
+    const id = String(runId ?? '')
+    if (!config.s2Enabled) return { ok: false, reason: 'disabled', detail: 's2 disabled' }
+    if (mode !== 'manual' && mode !== 'auto') {
+      return { ok: false, reason: 'not-resumable', detail: '未知的续跑模式：' + String(mode) }
+    }
+    if (mode === 'auto' && config.s2AutoTriggers !== true) {
+      return { ok: false, reason: 'auto-disabled', detail: 's2AutoTriggers 未开启，不自动续跑' }
+    }
+    if (typeof store.claimRunResume !== 'function') {
+      return { ok: false, reason: 'not-resumable', detail: '当前存储不支持断点续跑' }
+    }
+    const row = readRunRow(store, id)
+    if (mode === 'auto' && row && row.origin !== 'auto') {
+      return { ok: false, reason: 'manual-only', detail: 'owner 发起的运行只能手动继续' }
+    }
+    const roleId = String(row?.task?.role || row?.role || '')
+    if (roleId) {
+      const preSlot = slots.get(roleId)
+      if (preSlot && preSlot.pendingKeys && preSlot.pendingKeys.has('resume:' + id)) {
+        return { ok: false, reason: 'already-running', detail: '该运行已在续跑队列中' }
+      }
+    }
+    let claim
+    try {
+      claim = await store.claimRunResume(id, {
+        owner: mode === 'auto' ? 'auto-resume' : 'manual-resume',
+        mode,
+        now: Date.now(),
+      })
+    } catch (err) {
+      return { ok: false, reason: 'error', detail: String(err?.message || err) }
+    }
+    if (!claim || !claim.ok) {
+      const out = { ok: false, reason: String(claim?.reason || 'not-resumable'), detail: String(claim?.detail || '') }
+      if (claim?.blockedBy) out.blockedBy = claim.blockedBy
+      if (claim?.guard) out.guard = claim.guard
+      return out
+    }
+    const run = claim.run || row || {}
+    const runRole = String(run.task?.role || run.role || roleId || '')
+    const attempt = Number(claim.attempt) || Number(run.resume?.attempts) || 1
+    const slot = runRole ? slots.get(runRole) : null
+    const failAfterClaim = async (detail) => {
+      try {
+        if (typeof store.markRunInterrupted === 'function') {
+          await store.markRunInterrupted(id, attempt, {
+            reason: 'resume-enqueue-failed',
+            blockedBy: null,
+            now: Date.now(),
+            detail,
+          })
+        }
+      } catch (err) {
+        warn(ctx, 'markRunInterrupted after resume enqueue failure failed', err)
+      }
+    }
+    if (!slot) {
+      await failAfterClaim('未知角色：' + runRole)
+      return { ok: false, reason: 'not-resumable', detail: '未知角色：' + runRole }
+    }
+    const runTask = run.task && typeof run.task === 'object' ? run.task : {}
+    const task = {
+      resume: true,
+      runId: id,
+      attempt,
+      origin: run.origin === 'auto' ? 'auto' : 'owner',
+      runTask,
+      ledger: run.ledger || null,
+      scope: String(runTask.scope ?? run.scope ?? ''),
+      cwd: String(runTask.cwd ?? ''),
+      sessionIds: Array.isArray(runTask.sessionIds) ? runTask.sessionIds : [],
+      revisions: runTask.revisions && typeof runTask.revisions === 'object' ? runTask.revisions : {},
+      pending: Array.isArray(runTask.pending) ? runTask.pending : [],
+      batch: runTask.batch || run.batch || null,
+      startedAt: run.startedAt,
+      taskSessionId: run.ledger?.taskSessionId || '',
+      resumeCompletion: run.resume?.completion || null,
+      priority: mode === 'auto' ? 'auto' : 'owner',
+      pendingKey: 'resume:' + id,
+    }
+    let pending
+    try {
+      pending = slot.submit(task)
+    } catch (err) {
+      await failAfterClaim('续跑入队失败：' + String(err?.message || err))
+      return { ok: false, reason: 'error', detail: String(err?.message || err) }
+    }
+    pending = Promise.resolve(pending).then(async (res) => {
+      if (res && res.status === 'skipped' && String(res.detail || '').includes('duplicate')) {
+        // 理论上不会发生（claim 已保证同一 run 只入队一次）；若发生，别让 run 卡在 running。
+        await failAfterClaim('续跑入队被去重跳过')
+        return { runId: id, role: runRole, status: 'skipped', detail: 'duplicate resume' }
+      }
+      return res
+    })
+    return { ok: true, runId: id, attempt, status: 'queued', detail: '', pending, role: runRole }
+  }
+
+  async function resumeRun({ runId, mode = 'manual' } = {}) {
+    const r = await claimAndEnqueueResume({ runId, mode })
+    if (!r.ok) {
+      const out = { ok: false, reason: r.reason, detail: r.detail }
+      if (r.blockedBy) out.blockedBy = r.blockedBy
+      return out
+    }
+    Promise.resolve(r.pending).catch((err) => warn(ctx, 'resume run failed', err))
+    return { ok: true, runId: r.runId, attempt: r.attempt, status: 'queued', detail: '' }
+  }
+
+  /**
+   * 重新核对 interrupted + needs-review 的运行：只做写意图（WAL）核对，不调模型、不碰 lease。
+   * 不确定项仍存在时保持 blocked；全部可判定后清 blockedBy，等待 owner 再手动 resume。
+   */
+  async function recheckRun({ runId } = {}) {
+    const id = String(runId ?? '')
+    if (!config.s2Enabled) return { ok: false, reason: 'disabled', detail: 's2 disabled' }
+    if (typeof store.recheckInterruptedRun !== 'function') {
+      return { ok: false, reason: 'not-resumable', detail: '当前存储不支持重新核对' }
+    }
+    const row = readRunRow(store, id)
+    if (!row) return { ok: false, reason: 'not-found', detail: '运行记录不存在' }
+    if (row.status !== 'interrupted') {
+      return {
+        ok: false,
+        reason: row.status === 'running' ? 'already-running' : 'not-interrupted',
+        detail: `当前状态 ${String(row.status)} 不需要核对`,
+      }
+    }
+    const prevBlocked = row.resume && typeof row.resume === 'object' ? row.resume.blockedBy : null
+    if (prevBlocked !== 'needs-review') {
+      return { ok: false, reason: 'not-needs-review', detail: '该运行未因写操作待核对而阻塞，无需重新核对' }
+    }
+    const intentsModule = await loadIntentsModule()
+    let result
+    try {
+      result = await store.recheckInterruptedRun(id, async (rawLedger) => {
+        const reconcileLedger =
+          intentsModule && typeof intentsModule.reconcileLedgerIntents === 'function'
+            ? intentsModule.reconcileLedgerIntents
+            : null
+        if (!reconcileLedger) {
+          const left = rawLedger?.intents && typeof rawLedger.intents === 'object' ? Object.keys(rawLedger.intents) : []
+          if (left.length > 0) {
+            const e = new Error('intent reconciler unavailable; ' + left.length + ' intent(s) pending')
+            e.code = 'INTENTS_RECONCILER_UNAVAILABLE'
+            throw e
+          }
+          return null
+        }
+        const r = await reconcileLedger(rawLedger, { store })
+        return r && r.changed ? r.ledger : null
+      })
+    } catch (err) {
+      return {
+        ok: false,
+        reason: err?.code === 'INTENTS_RECONCILER_UNAVAILABLE' ? 'reconciler-unavailable' : 'recheck-failed',
+        detail: String(err?.message || err),
+      }
+    }
+    if (!result || !result.ok) {
+      return { ok: false, reason: String(result?.reason || 'not-resumable'), detail: '当前状态不可重新核对' }
+    }
+    const runNow = result.run || readRunRow(store, id) || {}
+    const blocked = result.blocked === true || runNow.resume?.blockedBy === 'needs-review'
+    const list = intentEntries(runNow.ledger, intentsModule)
+    const remaining = blocked
+      ? Object.keys(runNow.ledger?.intents && typeof runNow.ledger.intents === 'object' ? runNow.ledger.intents : {}).length
+      : 0
+    const out = {
+      ok: true,
+      accepted: true,
+      blocked,
+      remaining,
+      detail: blocked ? `${remaining} 项写操作仍待核对` : '写意图已核对，可以手动继续',
+      review: { remaining, unknown: list },
+      status: blocked ? 'needs-review' : 'reviewed',
+    }
+    if (blocked) {
+      out.blockedBy = result.blockedBy || 'needs-review'
+      out.reason = 'needs-review'
+    }
+    return out
+  }
+
+  /** 放弃 interrupted 的运行（终态 failed），不调模型、不删记忆。 */
+  async function abandonRun({ runId } = {}) {
+    const id = String(runId ?? '')
+    if (!config.s2Enabled) return { ok: false, reason: 'disabled', detail: 's2 disabled' }
+    if (typeof store.abandonInterruptedRun !== 'function') {
+      return { ok: false, reason: 'not-resumable', detail: '当前存储不支持放弃中断运行' }
+    }
+    const row = readRunRow(store, id)
+    if (!row) return { ok: false, reason: 'not-found', detail: '运行记录不存在' }
+    if (row.status !== 'interrupted') {
+      return { ok: false, reason: 'not-resumable', detail: `当前状态 ${String(row.status)} 不可放弃` }
+    }
+    const roleId = String(row.task?.role || row.role || '')
+    if (roleId && slots.get(roleId)?.pendingKeys?.has('resume:' + id)) {
+      return { ok: false, reason: 'already-running', detail: '该运行正在续跑，不能放弃' }
+    }
+    try {
+      const res = await store.abandonInterruptedRun(id, { now: Date.now(), owner: 'owner' })
+      if (!res || !res.ok) {
+        return {
+          ok: false,
+          reason: String(res?.reason || 'not-resumable'),
+          detail: res?.reason === 'not-found' ? '运行记录不存在' : '该运行当前状态不可放弃',
+        }
+      }
+      runMaterialFacts.delete(id)
+      return { ok: true, status: 'abandoned', detail: '' }
+    } catch (err) {
+      return { ok: false, reason: 'error', detail: String(err?.message || err) }
+    }
+  }
+
+  /**
+   * 自动续跑 tick：仅 origin=auto、interrupted、blockedBy=null（非 guard/needs-review），
+   * 且 s2AutoTriggers 开启；先过全局 guard 与角色 autoBackoff/熔断门。
+   * 每 tick 至多续一个（最早中断的先来）；结果计入角色退避；绝不 ack guard。
+   */
+  async function tickResume() {
+    if (!config.s2Enabled || config.s2AutoTriggers !== true) return null
+    const dg = await dailyGate()
+    if (dg) return dg
+    const runsTable = store.runs
+    if (!runsTable || typeof runsTable.entries !== 'function' || typeof store.claimRunResume !== 'function') return null
+    let candidates = []
+    try {
+      for (const [id, run] of runsTable.entries()) {
+        if (!run || run.status !== 'interrupted') continue
+        if (run.origin !== 'auto') continue
+        const resume = run.resume && typeof run.resume === 'object' ? run.resume : null
+        if (!resume || resume.blockedBy != null) continue
+        candidates.push({ id: String(run.id || id), run })
+      }
+    } catch (err) {
+      warn(ctx, 'tickResume scan', err)
+      return null
+    }
+    if (!candidates.length) return null
+    candidates.sort((a, b) => (Number(a.run.resume?.interruptedAt) || 0) - (Number(b.run.resume?.interruptedAt) || 0))
+    const skipped = []
+    for (const { id, run } of candidates) {
+      const roleId = String(run.task?.role || run.role || '')
+      const slot = slots.get(roleId)
+      if (!slot) continue
+      if (slot.pendingKeys && slot.pendingKeys.has('resume:' + id)) continue
+      if (slot.busy || slot.depth > 0) {
+        skipped.push({ status: 'skipped', runId: id, role: roleId, detail: 'role slot busy' })
+        continue
+      }
+      // 角色自动退避/熔断门（复用原自动闸，不压过它）。
+      const gate = await autoGate(roleId)
+      if (gate) {
+        skipped.push({ ...gate, runId: id, role: roleId })
+        continue
+      }
+      const dgNow = await dailyGate()
+      if (dgNow) return dgNow
+      let r
+      try {
+        r = await claimAndEnqueueResume({ runId: id, mode: 'auto' })
+      } catch (err) {
+        r = { ok: false, reason: 'error', detail: String(err?.message || err) }
+      }
+      if (!r.ok) {
+        skipped.push({ ok: false, reason: r.reason, detail: r.detail, runId: id, role: roleId })
+        // 并行业务拒绝/护栏类拒绝不算新的自动失败；异常、claim 失败计入退避。
+        const nonFailure = [
+          'already-running',
+          'manual-only',
+          'needs-review',
+          'usage-guard',
+          'disabled',
+          'not-found',
+          'not-resumable',
+          'already-reported',
+          'auto-disabled',
+        ]
+        if (!nonFailure.includes(String(r.reason))) {
+          await noteAutoResult(
+            roleId,
+            { status: 'interrupted', detail: r.detail || r.reason, reason: r.reason, usage: null },
+            Date.now(),
+          )
+        }
+        continue
+      }
+      let report
+      try {
+        report = await r.pending
+      } catch (err) {
+        report = { status: 'failed', detail: String(err?.message || err), runId: id, role: roleId }
+        warn(ctx, 'auto resume run failed', err)
+      }
+      const noted = await noteAutoResult(roleId, report, Date.now())
+      const out = noted || report
+      return skipped.length ? { ...out, skipped } : out
+    }
+    return skipped.length ? skipped[0] : null
   }
 
   function isBusy() {
@@ -1110,6 +2036,10 @@ export function makeScheduler({ ctx, store, config, defineTool }) {
     submit,
     manual,
     trigger,
+    resumeRun,
+    recheckRun,
+    abandonRun,
+    tickResume,
     tickIdle,
     tickBacklog,
     tickTimer,
@@ -1161,7 +2091,7 @@ export async function runOnce({
   const scheduler = makeScheduler({ ctx, store, config, defineTool: defineTool || ((spec) => spec) })
   try {
     // 显式调用不受 `s2Enabled` 闸门约束（闸门只挡自动触发）。
-    return await scheduler.slots.get(roleId).submit({ scope, cwd, sessionIds, pending, signal })
+    return await scheduler.slots.get(roleId).submit({ scope, cwd, sessionIds, pending, signal, origin: 'owner' })
   } finally {
     await scheduler.disposeAll().catch(() => {})
   }

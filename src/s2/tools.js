@@ -9,12 +9,14 @@
  * 但 ①（pre-step 复核）只能走 questionMemory。见 memory-write.js 的注释。
  */
 import { fingerprintOf, shortId } from '../util/fingerprint.js'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { collectTurns, buildClean } from '../util/session-material.js'
 import { readSessionEvents, normalizePath } from './sources.js'
 import { scoreMemories } from './score.js'
 import { isTaskSessionId } from './mid.js'
 import { createMergeProposalApi } from '../merge-proposals.js'
-import { createSplitProposalApi } from '../split-proposals.js'
+import { createSplitProposalApi, normalizeSplitProposalParts } from '../split-proposals.js'
+import { LIMITS } from '../schema.js'
 import {
   LEDGER_MUTATIONS,
   cloneReceiptResult,
@@ -26,6 +28,18 @@ import {
   sourcePageCursor,
   sourceReadKey,
 } from './ledger.js'
+import {
+  commitAppliedIntent,
+  dropIntent,
+  hasUnresolvedIntents,
+  ledgerBlockedMessage,
+  markIntentUnknown,
+  markLedgerBlocked,
+  prepareIntent,
+  reconcileIntent,
+  sanitizeIntentArgs,
+  walWriteOptions,
+} from './intents.js'
 
 const DOMAIN_ENUM = ['owner', 'project', 'task']
 
@@ -126,43 +140,629 @@ export function digest(m) {
   }
 }
 
-function instrumentTools(specs, { store, state }) {
+// ── B4 写工具意图 WAL：preflight / 回执形状 ──────────────────────────────
+
+const WAL_ARG_KEYS = {
+  memory_save: ['content', 'summary', 'domain', 'domainKey', 'confidence'],
+  memory_update: ['memoryId', 'content', 'summary', 'domain', 'domainKey', 'confidence', 'salience', 'salienceNote', 'recall'],
+  memory_merge: ['keep', 'merge', 'content', 'summary', 'reason'],
+  memory_split: ['memoryId', 'parts', 'reason'],
+  memory_question: ['memoryId', 'note'],
+  memory_forget: ['memoryId', 'reason'],
+  memory_confirm: ['memoryId', 'confidence'],
+  memory_dismiss: ['ids', 'reason'],
+  memory_close_candidate: ['ids', 'id', 'action', 'note', 'memoryId'],
+  memory_b_plan: ['items'],
+  memory_feedback: ['memoryId', 'score', 'note'],
+}
+
+/**
+ * 本文件内参与 WAL 的工具集合。`memory_update` 同样是真实写记忆的工具，
+ * 但它的回执/核对需要版本推进 + 字段锚点（见 intents.js），因此在这里并入；
+ * 不改 ledger.js 的 LEDGER_MUTATIONS（该常量由 core 代理维护）。
+ */
+const WAL_TOOLS = new Set([...LEDGER_MUTATIONS, 'memory_update'])
+
+const ZERO_DELTA = { changes: 0, closed: 0, changedMemories: [], closedCandidates: [] }
+
+function walUnknownError(tool, evidence) {
+  const err = new Error(
+    `上次写操作（${tool || 'write'}）结果不确定，需核对，不能重放` +
+      (evidence ? `：${evidence}` : '') +
+      '。已停止继续写入，请人工复核。',
+  )
+  err.code = 'INTENT_UNKNOWN'
+  return err
+}
+
+function candidateAlreadyTarget(store, state, raw, stage) {
+  const found = resolveCandidateRef(store, state, raw)
+  if (!found) return { key: '', alias: '', wasAlready: false, memoryId: null, found: false }
+  const alias = (Array.isArray(state?.pending) ? state.pending.find((c) => c.id === found.key)?.alias : null) || raw
+  return {
+    key: found.key,
+    alias,
+    wasAlready: String(found.value?.stage || '') === stage,
+    memoryId: found.value?.memoryId || null,
+    found: true,
+  }
+}
+
+/**
+ * memory_update 的只读执行计划：与工具自身逻辑完全一致（trim、默认值、clamp、
+ * 显著性限额），但绝不写 store。preflight 用它生成核对锚点，original 用它执行。
+ */
+function planMemoryUpdate(cur, rawArgs, { config = {}, state } = {}) {
+  const args = rawArgs && typeof rawArgs === 'object' ? rawArgs : {}
+  const patch = {}
+  const scoringPatch = {}
+  if (typeof args.content === 'string' && args.content.trim()) {
+    const content = args.content.trim()
+    if (content !== cur.content) {
+      patch.content = content
+      patch.fingerprint = fingerprintOf(content)
+    }
+  }
+  if (typeof args.summary === 'string' && args.summary.trim()) {
+    const summary = args.summary.trim()
+    if (summary !== cur.summary) patch.summary = summary
+  }
+  if (typeof args.domain === 'string') {
+    const domain = dom(args.domain)
+    if (domain !== cur.domain) patch.domain = domain
+  }
+  if (typeof args.domainKey === 'string' && args.domainKey !== (cur.domainKey ?? '')) {
+    patch.domainKey = args.domainKey
+  }
+  if (typeof args.confidence === 'number') {
+    const confidence = Math.max(0, Math.min(1, args.confidence))
+    if (confidence !== cur.confidence) patch.confidence = confidence
+  }
+  // 显著性 / 档位：模板值由整理 agent 写，但要限速——大面积漂移会让常驻块每轮变化。
+  // 只有真正改到存盘记录的值才占名额；no-op 与版本冲突都不算一次写入。
+  if (args.salience !== undefined || args.salienceNote !== undefined || args.recall !== undefined) {
+    if (typeof args.salience === 'number') {
+      const salience = Math.max(0, Math.min(1, args.salience))
+      if (salience !== (cur.salience ?? 0.5)) scoringPatch.salience = salience
+    }
+    if (typeof args.salienceNote === 'string') {
+      const salienceNote = args.salienceNote.trim().slice(0, 200) || null
+      if (salienceNote !== (cur.salienceNote ?? null)) scoringPatch.salienceNote = salienceNote
+    }
+    if (args.recall !== undefined) {
+      if (!['active', 'passive', 'unlisted'].includes(args.recall)) {
+        throw new Error('recall must be one of active|passive|unlisted')
+      }
+      if (args.recall !== (cur.recall ?? 'unlisted')) scoringPatch.recall = args.recall
+    }
+  }
+  const scoringRequested = Object.keys(scoringPatch).length > 0
+  if (Object.keys(patch).length === 0 && !scoringRequested) {
+    return { patch: {}, scoringRequested: false, noop: true, used: 0 }
+  }
+  let used = 0
+  if (scoringRequested) {
+    const cap = Math.max(0, Number(config.s2SalienceMaxWritesPerRun ?? 20))
+    used = Number(state?.salienceWrites) || 0
+    if (used >= cap) {
+      throw new Error(
+        `salience/recall writes exhausted for this run (cap ${cap}); leave the rest to the next round`,
+      )
+    }
+    Object.assign(patch, scoringPatch)
+  }
+  return { patch, scoringRequested, noop: false, used }
+}
+
+/**
+ * 在写意图落盘之前镜像工具自身的参数校验与解析（不写任何 store 数据）。
+ * 校验失败在写 intent 之前原样抛出，不留下无法核对的意图。
+ * 返回 { intentArgs, anchors, delta }。
+ */
+function walPreflight(name, args, { store, state, config = {} }) {
+  const a = args && typeof args === 'object' ? args : {}
+  let anchors = {}
+  let delta = ZERO_DELTA
+
+  if (name === 'memory_save') {
+    const content = String(a.content || '').trim()
+    if (!content) throw new Error('content is required')
+    const domain = dom(a.domain)
+    const domainKey = resolveKey(domain, a.domainKey, state.cwd, state?.sessionIds)
+    if (domain === 'task' && !domainKey) {
+      throw new Error('domain=task needs domainKey (a session id); could not infer it in this run')
+    }
+    const allocatedId = 'mem-' + randomBytes(6).toString('hex')
+    anchors = { allocatedId, domain, domainKey }
+    delta = { changes: 1, closed: 0, changedMemories: [{ id: allocatedId }], closedCandidates: [] }
+  } else if (name === 'memory_update') {
+    const id = String(a.memoryId || '')
+    const cur = store.getMemory(id)
+    if (!cur) throw new Error('memory not found: ' + id)
+    const plan = planMemoryUpdate(cur, a, { config, state })
+    const patch = {}
+    const preFields = {}
+    for (const k of Object.keys(plan.patch)) {
+      const v = cur[k]
+      preFields[k] = v === undefined ? null : v
+      patch[k] = plan.patch[k]
+    }
+    anchors = {
+      memoryId: id,
+      preVersion: typeof cur.version === 'number' && Number.isFinite(cur.version) ? cur.version : null,
+      preFields,
+      patch,
+      scoringRequested: !!plan.scoringRequested,
+      noop: !!plan.noop,
+    }
+    delta = plan.noop
+      ? ZERO_DELTA
+      : { changes: 1, closed: 0, changedMemories: [{ id }], closedCandidates: [] }
+  } else if (name === 'memory_merge') {
+    const keepId = String(a.keep || '').trim()
+    const rawMerge = Array.isArray(a.merge) ? a.merge.map((x) => String(x ?? '').trim()) : []
+    const content = String(a.content || '').trim()
+    if (!keepId || rawMerge.length === 0 || !content) {
+      throw new Error('keep, merge[] and content are all required')
+    }
+    if (rawMerge.some((id) => !id)) throw new Error('merge ids must be non-empty')
+    const duplicates = [...new Set(rawMerge.filter((id, i) => rawMerge.indexOf(id) !== i))]
+    if (duplicates.length > 0) throw new Error(`duplicate merge id: ${duplicates.join(', ')}`)
+    if (rawMerge.includes(keepId)) {
+      throw new Error(`merge ids must not include the keep memory (${keepId})`)
+    }
+    const retired = (m) => !!(m.mergedInto || m.archivedAt || m.validity === 'invalid' || m.validity === 'stale')
+    const keep = store.getMemory(keepId)
+    if (!keep) throw new Error('memory not found: ' + keepId)
+    if (retired(keep)) throw new Error(`memory ${keepId} is no longer active and cannot be merged into`)
+    const victimIds = []
+    let ownerVictim = false
+    for (const id of rawMerge) {
+      const v = store.getMemory(id)
+      if (!v) throw new Error('memory not found: ' + id)
+      if (retired(v)) throw new Error(`memory ${id} is no longer active and cannot be merged`)
+      if (v.domain !== keep.domain || v.domainKey !== keep.domainKey) {
+        throw new Error(`refusing cross-domain merge: ${id} is ${v.domain}:${v.domainKey}, keep is ${keep.domain}:${keep.domainKey}`)
+      }
+      ownerVictim = ownerVictim || v.origin === 'owner'
+      victimIds.push(id)
+    }
+    const ownerInvolved = keep.origin === 'owner' || ownerVictim
+    if (ownerInvolved) {
+      if (!store.mergeproposals) {
+        throw new Error('owner manual memory cannot be merged by agents; a settings-panel merge proposal table is unavailable')
+      }
+      if (content.length > LIMITS.contentChars) {
+        throw new Error(`merged content too long (${content.length} > ${LIMITS.contentChars} chars)`)
+      }
+      const sum = String(a.summary ?? '').trim() || content.replace(/\s+/g, ' ').slice(0, 120)
+      if (sum.length > LIMITS.summaryChars) {
+        throw new Error(`merged summary too long (${sum.length} > ${LIMITS.summaryChars} chars)`)
+      }
+    }
+    anchors = { keepId, mergeIds: victimIds, ownerInvolved }
+    if (ownerInvolved) {
+      anchors.proposalId = 'mprop-' + randomUUID()
+    } else {
+      const victimSet = new Set(victimIds)
+      const all = [keep, ...victimIds.map((id) => store.getMemory(id))]
+      const sum = String(a.summary ?? '').trim() || content.slice(0, 120)
+      const cs = all
+        .map((m) => m.confidence)
+        .filter((n) => typeof n === 'number' && Number.isFinite(n))
+      const confidence = cs.length ? Math.min(...cs) : keep.confidence ?? null
+      const anyQuestioned = keep.questioned === true || all.slice(1).some((m) => m.questioned === true)
+      anchors.mergePre = {
+        keep: {
+          version: keep.version,
+          content: keep.content ?? null,
+          summary: keep.summary ?? null,
+          confidence: keep.confidence ?? null,
+        },
+        victims: victimIds.map((id) => {
+          const m = all.find((x) => x.id === id)
+          return { id, version: m.version, mergedInto: m.mergedInto ?? null }
+        }),
+      }
+      anchors.mergeExpected = {
+        keep: {
+          content,
+          summary: sum,
+          confidence,
+          fingerprint: fingerprintOf(content),
+          questioned: anyQuestioned ? true : keep.questioned ?? null,
+          questionedBy: anyQuestioned ? 's2-merge' : keep.questionedBy ?? null,
+        },
+        victimIds: [...victimSet],
+      }
+    }
+    delta = ownerInvolved
+      ? ZERO_DELTA
+      : {
+          changes: 1,
+          closed: 0,
+          changedMemories: [keepId, ...victimIds].map((id) => ({ id })),
+          closedCandidates: [],
+        }
+  } else if (name === 'memory_split') {
+    const sourceId = String(a.memoryId || '')
+    const parts = Array.isArray(a.parts) ? a.parts : []
+    if (!sourceId || parts.length === 0) throw new Error('memoryId and parts[] are required')
+    for (const p of parts) {
+      if (!p || typeof p.content !== 'string' || !p.content.trim()) throw new Error('each part needs content')
+    }
+    const cleanParts = parts.map((p) => ({ ...p, content: p.content.trim() }))
+    const src = store.getMemory(sourceId)
+    if (!src) throw new Error('memory not found: ' + sourceId)
+    if (src.mergedInto || src.archivedAt || src.validity === 'invalid' || src.validity === 'stale') {
+      throw new Error(`memory ${sourceId} is no longer active and cannot be split`)
+    }
+    const ownerInvolved = !!src.origin && src.origin === 'owner'
+    if (ownerInvolved) {
+      if (!store.splitproposals) {
+        throw new Error(`owner manual memory cannot be split by agents; split proposals table is unavailable (${sourceId})`)
+      }
+      // 与 owner 审批申请同一套校验；不合法直接抛 MEMORY_SPLIT_INVALID，不写 intent。
+      normalizeSplitProposalParts(cleanParts, src)
+    }
+    anchors = { sourceId, ownerInvolved, sourceVersion: src.version }
+    if (ownerInvolved) {
+      anchors.proposalId = 'sprop-' + randomUUID()
+    } else {
+      anchors.partIds = cleanParts.map(() => 'mem-' + randomBytes(6).toString('hex'))
+      anchors.splitPre = { sourceVersion: src.version }
+      anchors.splitExpected = {
+        parts: cleanParts.map((p) => ({ content: p.content, summary: p.summary, domain: p.domain, domainKey: p.domainKey })),
+      }
+    }
+    delta = ownerInvolved
+      ? ZERO_DELTA
+      : { changes: 1, closed: 0, changedMemories: [{ id: sourceId }], closedCandidates: [] }
+  } else if (name === 'memory_question' || name === 'memory_forget' || name === 'memory_confirm') {
+    const id = String(a.memoryId || '')
+    const cur = store.getMemory(id)
+    if (!cur) throw new Error('memory not found: ' + id)
+    anchors = {
+      memoryId: id,
+      preVersion: cur.version,
+      preLifecycle: {
+        validity: cur.validity ?? null,
+        questioned: cur.questioned ?? null,
+        questionedBy: cur.questionedBy ?? null,
+        questionedNote: cur.questionedNote ?? null,
+        questionedAt: cur.questionedAt ?? null,
+        needsReview: cur.needsReview ?? null,
+        confidence: cur.confidence ?? null,
+      },
+    }
+    if (name === 'memory_question') {
+      anchors.questionExpected = {
+        questioned: true,
+        questionedBy: 's2',
+        questionedNote: String(a.note || '').slice(0, 200) || null,
+      }
+    } else if (name === 'memory_forget') {
+      const reasonNote = String(a.reason || '').slice(0, 200) || null
+      anchors.forgetExpected = {
+        validity: 'invalid',
+        questionedBy: 's2',
+        // setValidity 保留旧备注：reason 缺省时 questionedNote 不会清空。
+        questionedNote: reasonNote || cur.questionedNote || null,
+      }
+    } else {
+      const conf =
+        typeof a.confidence === 'number' && Number.isFinite(a.confidence)
+          ? Math.max(0, Math.min(1, a.confidence))
+          : cur.confidence ?? null
+      anchors.confirmExpected = {
+        needsReview: false,
+        questioned: false,
+        questionedBy: null,
+        questionedNote: null,
+        questionedAt: null,
+        confidence: conf,
+      }
+    }
+    delta = { changes: 1, closed: 0, changedMemories: [{ id }], closedCandidates: [] }
+  } else if (name === 'memory_dismiss') {
+    const ids = Array.isArray(a.ids) ? a.ids.map(String).filter(Boolean) : []
+    if (ids.length === 0) throw new Error('ids is required')
+    const reason = String(a.reason ?? '').trim()
+    if (!reason) throw new Error('memory_dismiss: a reason is required')
+    const targets = new Set()
+    const leftovers = []
+    for (const raw of ids) {
+      const ref = String(raw).trim()
+      if (!ref) continue
+      const f = store.findings?.get?.(ref)
+      if (f && f.status === 'open') targets.add(f.id)
+      else leftovers.push(ref)
+    }
+    if (leftovers.length > 0) {
+      const set = new Set(leftovers)
+      for (const [fid, f] of store.findings?.entries?.() || []) {
+        if (f?.status === 'open' && Array.isArray(f.memoryIds) && f.memoryIds.some((m) => set.has(String(m)))) targets.add(fid)
+      }
+    }
+    if (targets.size === 0) {
+      throw new Error(
+        '没有找到可判掉的未结审查结论：' + ids.join(', ') +
+          '。memory_dismiss 只结清审查结论，不会修改记忆本身；请使用未结结论的 f-… id，或确认该记忆确实有待处理结论。',
+      )
+    }
+    anchors = { findingIds: [...targets] }
+    delta = ZERO_DELTA
+  } else if (name === 'memory_close_candidate') {
+    const ids = (Array.isArray(a.ids) ? a.ids : [a.id])
+      .map((x) => String(x || '').trim())
+      .filter(Boolean)
+    if (!ids.length) throw new Error('ids 不能为空')
+    const action = ['accepted', 'rejected', 'skipped'].includes(a.action) ? a.action : 'skipped'
+    const stage = action === 'accepted' ? 'audited' : action
+    const note = String(a.note || '').trim().slice(0, 300)
+    const memoryId = a.memoryId ? String(a.memoryId) : null
+    const targets = []
+    const missing = []
+    const handled = new Set()
+    for (const raw of new Set(ids)) {
+      const t = candidateAlreadyTarget(store, state, raw, stage)
+      if (!t.found) {
+        missing.push(raw)
+        continue
+      }
+      if (handled.has(t.key)) continue
+      handled.add(t.key)
+      targets.push({
+        key: t.key,
+        alias: t.alias,
+        wasAlready: t.wasAlready,
+        memoryId: memoryId || t.memoryId || null,
+      })
+    }
+    if (targets.length === 0) {
+      throw new Error(
+        `没有找到候选：${missing.join(', ')}。请使用任务清单行首的编号（如 C1）；本次未关闭任何候选。`,
+      )
+    }
+    const newly = targets.filter((t) => !t.wasAlready)
+    anchors = { targets, stage, memoryId, note, missing }
+    delta = {
+      changes: 0,
+      closed: newly.length,
+      changedMemories: [],
+      closedCandidates: newly.map((t) => ({ key: t.key, alias: t.alias, stage })),
+    }
+  } else if (name === 'memory_b_plan') {
+    const sessionId = String(state.sessionIds?.[0] || '').trim()
+    if (!sessionId) throw new Error('memory_b_plan only works in an idle run with a target session')
+    const raw = Array.isArray(a.items) ? a.items : null
+    if (!raw) throw new Error('items[] is required (empty array clears the plan)')
+    const cap = Math.max(0, Number(config.s2PlanMaxEntries ?? 20))
+    if (raw.length > cap) throw new Error(`too many items (${raw.length}); cap ${cap} per idle run`)
+    anchors = { sessionId }
+    delta = ZERO_DELTA
+  } else if (name === 'memory_feedback') {
+    const sessionId = String(state.sessionIds?.[0] || '').trim()
+    if (!sessionId) throw new Error('memory_feedback only works in an idle run with a target session')
+    const id = String(a.memoryId || '').trim()
+    if (!id) throw new Error('memoryId is required')
+    const m = store.memories.get(id)
+    if (!m) throw new Error('memory not found: ' + id)
+    if (m.mergedInto) throw new Error(`memory ${id} was merged into ${m.mergedInto}`)
+    if (m.archivedAt) throw new Error(`memory ${id} is archived`)
+    if (m.validity === 'invalid' || m.validity === 'stale') throw new Error(`memory ${id} is ${m.validity}`)
+    if (!store.feedback || typeof store.recordJudgedFeedback !== 'function') {
+      throw new Error('feedback table is unavailable')
+    }
+    let score = null
+    if (a.score !== undefined && a.score !== null) {
+      const n = Number(a.score)
+      if (!Number.isFinite(n) || n < 0 || n > 1) {
+        throw new Error('score must be a number 0–1 (omit it when you cannot tell)')
+      }
+      score = n
+    }
+    const note = a.note ? String(a.note).trim().slice(0, 300) || null : null
+    anchors = { sessionId, memoryId: id, score, note }
+    delta = ZERO_DELTA
+  }
+
+  return {
+    intentArgs: sanitizeIntentArgs(a, WAL_ARG_KEYS[name] || Object.keys(a)),
+    anchors,
+    delta,
+  }
+}
+
+/** 由 original 的返回值与 intent 锚点推出“本次实际新发生”的回执与 delta（不信任 original 的计数）。 */
+function walSuccessShape(name, intent, rawResult) {
+  const result = rawResult && typeof rawResult === 'object' ? rawResult : {}
+  const toChanged = (ids) => ids.filter(Boolean).map((id) => ({ id: String(id) }))
+  if (name === 'memory_save') {
+    return {
+      result: { id: String(intent.allocatedId), status: 'created' },
+      delta: { changes: 1, closed: 0, changedMemories: [{ id: String(intent.allocatedId) }], closedCandidates: [] },
+    }
+  }
+  if (name === 'memory_close_candidate') {
+    const targets = Array.isArray(intent.targets) ? intent.targets : []
+    const newly = targets.filter((t) => t && t.wasAlready !== true)
+    const stage = String(intent.stage || result.stage || '')
+    const missing = Array.isArray(intent.missing) ? intent.missing : []
+    return {
+      result: { closed: newly.length, stage, missing: missing.slice() },
+      delta: {
+        changes: 0,
+        closed: newly.length,
+        changedMemories: [],
+        closedCandidates: newly.map((t) => ({ key: String(t.key), alias: String(t.alias || t.key), stage })),
+      },
+    }
+  }
+  if (name === 'memory_update') {
+    const id = String(intent.memoryId)
+    return {
+      result: { id, status: 'updated' },
+      delta: { changes: 1, closed: 0, changedMemories: [{ id }], closedCandidates: [] },
+    }
+  }
+  if (name === 'memory_merge') {
+    if (result.status === 'owner-approval-required') return { result: cloneReceiptResult(result), delta: ZERO_DELTA }
+    const ids = [intent.keepId, ...(Array.isArray(intent.mergeIds) ? intent.mergeIds : [])]
+    return {
+      result: cloneReceiptResult({ ...result, status: 'merged' }),
+      delta: { changes: 1, closed: 0, changedMemories: toChanged(ids), closedCandidates: [] },
+    }
+  }
+  if (name === 'memory_split') {
+    if (result.status === 'owner-approval-required') return { result: cloneReceiptResult(result), delta: ZERO_DELTA }
+    const ids = [intent.sourceId, ...(Array.isArray(result.created) ? result.created : [])]
+    return {
+      result: cloneReceiptResult({ ...result, status: 'split' }),
+      delta: { changes: 1, closed: 0, changedMemories: toChanged(ids), closedCandidates: [] },
+    }
+  }
+  if (name === 'memory_question' || name === 'memory_forget' || name === 'memory_confirm') {
+    return {
+      result: cloneReceiptResult(result),
+      delta: { changes: 1, closed: 0, changedMemories: toChanged([intent.memoryId]), closedCandidates: [] },
+    }
+  }
+  return { result: cloneReceiptResult(result), delta: ZERO_DELTA }
+}
+
+function walBlockedBeforeStart(state, name) {
+  if (state?.ledgerBlocked) {
+    const err = new Error(ledgerBlockedMessage(`写操作 ${name} 未执行`))
+    err.code = 'LEDGER_NOT_PERSISTED'
+    return err
+  }
+  if (state?.blockedBy === 'needs-review' || state?.reviewRequired) return walUnknownError(name, '')
+  return null
+}
+
+/** 非 WAL 的台账写入（source 游标 / report）：fenced 下 strict，失败置 blocked 并抛错。 */
+async function ledgerWriteOrThrow(store, state, mutate, prefix) {
+  try {
+    await mutateLedger(store, state, mutate, walWriteOptions(state))
+  } catch (err) {
+    markLedgerBlocked(state, err)
+    const e = new Error((prefix || '台账写入失败') + '：' + String(err?.message || err))
+    e.code = String(err?.code || 'LEDGER_NOT_PERSISTED')
+    throw e
+  }
+}
+
+function instrumentTools(specs, { store, state, config = {} }) {
   return specs.map((spec) => {
-    if (!LEDGER_MUTATIONS.has(spec.name)) return spec
+    if (!WAL_TOOLS.has(spec.name)) return spec
     const original = spec.execute
     return {
       ...spec,
       async execute(args, exec) {
+        const blockedErr = walBlockedBeforeStart(state, spec.name)
+        if (blockedErr) throw blockedErr
         if (ledgerOf(state).phase === 'reported') {
           throw new Error('memory_report 已成功记录，本次任务已收尾；不再执行其他写操作。')
         }
         const key = receiptKey(spec.name, args)
         const prior = receiptFor(state, key)
-        if (prior?.result && prior.tool === spec.name) {
+        // memory_update 的语义是“把值改成这个”——允许模型有意改回旧值。
+        // 因此不比参数指纹回放；只有同参数仍有未决意图时才走下面的核对。
+        if (prior?.result && prior.tool === spec.name && spec.name !== 'memory_update') {
           // 已成功的同一逻辑操作：不再次写库，返回同一回执让模型继续向后走。
           return cloneReceiptResult(prior.result)
         }
-        const result = await original(args, exec)
-        if (result?.status !== 'conflicted') {
-          const at = Date.now()
-          await mutateLedger(store, state, (ledger, current) => {
-            ledger.changes = Math.max(ledger.changes, Number(current.changes) || 0)
-            ledger.closed = Math.max(ledger.closed, Number(current.closed) || 0)
-            if (spec.name === 'memory_close_candidate' && result?.closed > 0) {
-              const missing = new Set(Array.isArray(result.missing) ? result.missing : [])
-              const raws = Array.isArray(args?.ids) ? args.ids : [args?.id]
-              for (const raw of raws.map((x) => String(x || '').trim()).filter(Boolean)) {
-                if (missing.has(raw)) continue
-                const found = resolveCandidateRef(store, state, raw)
-                const alias =
-                  (Array.isArray(state?.pending) ? state.pending.find((c) => c.id === found?.key)?.alias : null) || raw
-                ledger.closedCandidates[found?.key || raw] = { alias, stage: result.stage || '', at }
-              }
-            }
-            ledger.receipts[key] = { tool: spec.name, at, result: cloneReceiptResult(result) }
-          })
+
+        // 同键已有遗留意图（pending / unknown）：先核对，绝不直接重放 original。
+        const existing = ledgerOf(state).intents?.[key]
+        if (existing) {
+          const rec = await reconcileIntent(store, state, key, existing)
+          if (rec.outcome === 'applied') {
+            const out = await commitAppliedIntent(store, state, key, existing, rec)
+            return out.result
+          }
+          if (rec.outcome === 'unknown') {
+            state.blockedBy = 'needs-review'
+            state.reviewRequired = true
+            await markIntentUnknown(store, state, key, existing, rec.evidence)
+            throw walUnknownError(spec.name, rec.evidence)
+          }
+          // not-applied（或 b_plan/feedback 等可安全重放）：撤掉旧意图后允许真正执行一次。
+          await dropIntent(store, state, key)
         }
-        return result
+
+        // 副作用之前：镜像校验 + 构造意图 + strict/fenced 持久化。失败则不执行 original。
+        const pre = walPreflight(spec.name, args, { store, state, config })
+        const prepared = await prepareIntent(store, state, {
+          key,
+          tool: spec.name,
+          args: pre.intentArgs,
+          at: Date.now(),
+          anchors: pre.anchors,
+          delta: pre.delta,
+        })
+        const intent = prepared.intent
+
+        const stateClosedBefore = Number(state.closed) || 0
+        state.currentIntent = {
+          key,
+          tool: spec.name,
+          allocatedId: intent.allocatedId,
+          proposalId: intent.proposalId || null,
+          partIds: Array.isArray(intent.partIds) ? intent.partIds : null,
+        }
+        state.currentIntentChanged = []
+        let result
+        try {
+          result = await original(args, exec)
+        } catch (origErr) {
+          // 原调用抛错不等于没有生效：只读核对后再决定补齐 / 清除 / 停 needs-review。
+          state.currentIntent = null
+          state.currentIntentChanged = null
+          const rec = await reconcileIntent(store, state, key, intent)
+          if (rec.outcome === 'applied') {
+            const out = await commitAppliedIntent(store, state, key, intent, rec)
+            return out.result
+          }
+          if (rec.outcome === 'not-applied') {
+            await dropIntent(store, state, key)
+            throw origErr
+          }
+          state.blockedBy = 'needs-review'
+          state.reviewRequired = true
+          await markIntentUnknown(store, state, key, intent, `${rec.evidence || ''}（原调用异常：${String(origErr?.message || origErr)}）`)
+          throw walUnknownError(spec.name, rec.evidence)
+        } finally {
+          state.currentIntent = null
+          state.currentIntentChanged = null
+        }
+
+        if (result?.status === 'conflicted') {
+          // 与原逻辑一致：conflicted 不算改动、不写成功回执；只清掉意图。
+          await dropIntent(store, state, key)
+          return result
+        }
+        if (spec.name === 'memory_update' && result?.status === 'unchanged') {
+          // 无任何字段改动：与原语义一致，不写回执、不计数；只清掉意图（重试仍是无副作用）。
+          await dropIntent(store, state, key)
+          return result
+        }
+
+        const shaped = walSuccessShape(spec.name, intent, result)
+        if (spec.name === 'memory_close_candidate') {
+          // original 把“已在目标 stage”的候选也计入了 state.closed；这里校正为 pre + 本次实际新关闭数。
+          state.closed = stateClosedBefore + (Number(shaped.delta.closed) || 0)
+        }
+        const out = await commitAppliedIntent(store, state, key, intent, {
+          outcome: 'applied',
+          result: shaped.result,
+          delta: shaped.delta,
+        })
+        if (spec.name === 'memory_close_candidate') {
+          state.closed = Number(ledgerOf(state).closed) || 0
+        }
+        return out.result
       },
     }
   })
@@ -179,13 +779,34 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
    */
   const bump = async (memoryIds) => {
     state.changes++
-    await mutateLedger(store, state, (ledger, current) => {
-      ledger.changes = Math.max(ledger.changes, Number(current.changes) || 0)
-      const at = Date.now()
-      for (const id of Array.isArray(memoryIds) ? memoryIds : []) {
-        if (id) ledger.changedMemories[String(id)] = { at }
+    if (state.currentIntent) {
+      // WAL 执行中：计数与 changedMemories 在 commitAppliedIntent 里一次写入，这里只累积内存态。
+      const list = Array.isArray(state.currentIntentChanged) ? state.currentIntentChanged : []
+      for (const id of Array.isArray(memoryIds) ? memoryIds : []) if (id) list.push(String(id))
+      state.currentIntentChanged = list
+    } else {
+      try {
+        await mutateLedger(
+          store,
+          state,
+          (ledger, current) => {
+            ledger.changes = Math.max(ledger.changes, Number(current.changes) || 0)
+            const at = Date.now()
+            for (const id of Array.isArray(memoryIds) ? memoryIds : []) {
+              if (id) ledger.changedMemories[String(id)] = { at }
+            }
+          },
+          walWriteOptions(state),
+        )
+      } catch (err) {
+        markLedgerBlocked(state, err)
+        const wrapped = new Error(
+          `写操作台账记录失败：${String(err?.message || err)}`,
+        )
+        wrapped.code = String(err?.code || 'LEDGER_NOT_PERSISTED')
+        throw wrapped
       }
-    })
+    }
     if (memoryIds?.length && typeof store.settleFindingsFor === 'function') {
       try {
         await store.settleFindingsFor(memoryIds)
@@ -375,20 +996,25 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
         }],
       },
       async execute(args, exec) {
+        if (state.ledgerBlocked) {
+          const err = new Error(ledgerBlockedMessage('memory_source 未执行'))
+          err.code = 'LEDGER_NOT_PERSISTED'
+          throw err
+        }
         if (args?.cursor) {
           const cursor = String(args.cursor)
           const saved = ledgerOf(state).sourceCursors[cursor]
           if (!saved) throw new Error('source cursor 不属于本次任务或已失效；请重新用 candidateId / memoryId / seq 区间读取第一页')
           if (!saved.servedAt) {
-            await mutateLedger(store, state, (ledger) => {
+            await ledgerWriteOrThrow(store, state, (ledger) => {
               const entry = ledger.sourceCursors[cursor]
               if (entry) entry.servedAt = Date.now()
-            })
+            }, '台账记录失败（source 游标未能持久化）')
           }
           if (Number(saved.page) === Number(saved.pages) - 1) {
             const key = sourceReadKey(saved.sessionId, saved.seqStart, saved.seqEnd)
             if (!ledgerOf(state).sourceReads[key]) {
-              await mutateLedger(store, state, (ledger) => {
+              await ledgerWriteOrThrow(store, state, (ledger) => {
                 ledger.sourceReads[key] = {
                   sessionId: saved.sessionId,
                   seqStart: saved.seqStart,
@@ -396,7 +1022,7 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
                   pages: saved.pages,
                   at: Date.now(),
                 }
-              })
+              }, '台账记录失败（source 读完记录未能持久化）')
             }
           }
           return saved.result || { found: false, text: '（该游标没有保存可重放的页）', turns: 0 }
@@ -485,7 +1111,7 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
         const result = { found: true, text: pages[0], turns: turns.length }
         if (pages.length > 1) result.nextCursor = sourcePageCursor(sessionId, a, b, 1)
         const at = Date.now()
-        await mutateLedger(store, state, (ledger) => {
+        await ledgerWriteOrThrow(store, state, (ledger) => {
           for (let i = 0; i < pages.length; i++) {
             const cursor = sourcePageCursor(sessionId, a, b, i)
             ledger.sourceCursors[cursor] = {
@@ -502,7 +1128,7 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
           if (pages.length === 1) {
             ledger.sourceReads[readKey] = { sessionId, seqStart: a, seqEnd: b, turns: turns.length, pages: 1, at }
           }
-        })
+        }, '台账记录失败（source 页面未能持久化）')
         return result
       },
     },
@@ -539,6 +1165,7 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
           throw new Error('domain=task needs domainKey (a session id); could not infer it in this run')
         }
         const rec = await store.createMemory({
+          ...(state.currentIntent?.allocatedId ? { id: state.currentIntent.allocatedId } : {}),
           domain,
           domainKey,
           content,
@@ -593,70 +1220,19 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
         const id = String(args?.memoryId || '')
         const cur = store.getMemory(id)
         if (!cur) throw new Error('memory not found: ' + id)
-        const patch = {}
-        const scoringPatch = {}
-        if (typeof args?.content === 'string' && args.content.trim()) {
-          const content = args.content.trim()
-          if (content !== cur.content) {
-            patch.content = content
-            patch.fingerprint = fingerprintOf(content)
-          }
-        }
-        if (typeof args?.summary === 'string' && args.summary.trim()) {
-          const summary = args.summary.trim()
-          if (summary !== cur.summary) patch.summary = summary
-        }
-        if (typeof args?.domain === 'string') {
-          const domain = dom(args.domain)
-          if (domain !== cur.domain) patch.domain = domain
-        }
-        if (typeof args?.domainKey === 'string' && args.domainKey !== (cur.domainKey ?? '')) {
-          patch.domainKey = args.domainKey
-        }
-        if (typeof args?.confidence === 'number') {
-          const confidence = Math.max(0, Math.min(1, args.confidence))
-          if (confidence !== cur.confidence) patch.confidence = confidence
-        }
-        // 显著性 / 档位：模板值由整理 agent 写，但要限速——大面积漂移会让常驻块每轮变化。
-        // 只有真正改到存盘记录的值才占名额；no-op 与版本冲突都不算一次写入。
-        if (args?.salience !== undefined || args?.salienceNote !== undefined || args?.recall !== undefined) {
-          if (typeof args?.salience === 'number') {
-            const salience = Math.max(0, Math.min(1, args.salience))
-            if (salience !== (cur.salience ?? 0.5)) scoringPatch.salience = salience
-          }
-          if (typeof args?.salienceNote === 'string') {
-            const salienceNote = args.salienceNote.trim().slice(0, 200) || null
-            if (salienceNote !== (cur.salienceNote ?? null)) scoringPatch.salienceNote = salienceNote
-          }
-          if (args?.recall !== undefined) {
-            if (!['active', 'passive', 'unlisted'].includes(args.recall)) {
-              throw new Error('recall must be one of active|passive|unlisted')
-            }
-            if (args.recall !== (cur.recall ?? 'unlisted')) scoringPatch.recall = args.recall
-          }
-        }
-        const scoringRequested = Object.keys(scoringPatch).length > 0
-        if (Object.keys(patch).length === 0 && !scoringRequested) return { id, status: 'unchanged' }
-        let used = 0
-        if (scoringRequested) {
-          const cap = Math.max(0, Number(config.s2SalienceMaxWritesPerRun ?? 20))
-          used = Number(state?.salienceWrites) || 0
-          if (used >= cap) {
-            throw new Error(
-              `salience/recall writes exhausted for this run (cap ${cap}); leave the rest to the next round`,
-            )
-          }
-          Object.assign(patch, scoringPatch)
-        }
+        // 计划与 preflight 锚点共用同一函数（tools.js planMemoryUpdate），保证字段/patch 一致；
+        // intent 落盘、回执与失败核对由 instrumentTools 的 WAL 包装处理。
+        const plan = planMemoryUpdate(cur, args, { config, state })
+        if (plan.noop) return { id, status: 'unchanged' }
         // 带版本写入：读完之后若被别的角色改过，不覆盖，改为标「被质疑」。
-        const r = await store.applyMemoryPatch(id, patch, {
+        const r = await store.applyMemoryPatch(id, plan.patch, {
           expectVersion: cur.version,
           by: 's2-update',
           note: '本条在我读完之后被另一条流程改过，保留后写入的内容并标为被质疑',
         })
         if (r.status === 'missing') throw new Error('memory not found: ' + id)
         if (r.status === 'conflicted') return { id, status: 'conflicted' }
-        if (scoringRequested) state.salienceWrites = used + 1
+        if (plan.scoringRequested) state.salienceWrites = plan.used + 1
         await bump([id])
         return { id, status: 'updated' }
       },
@@ -734,6 +1310,7 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
           }
           const proposals = createMergeProposalApi({ store })
           const proposal = await proposals.request({
+            id: state.currentIntent?.proposalId || undefined,
             keepId,
             mergeIds: victimIds,
             content,
@@ -826,8 +1403,9 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
           if (!store.splitproposals) {
             throw new Error(`owner manual memory cannot be split by agents; split proposals table is unavailable (${sourceId})`)
           }
-          const proposal = await createSplitProposalApi({ store }).request({
-            sourceId,
+        const proposal = await createSplitProposalApi({ store }).request({
+          id: state.currentIntent?.proposalId || undefined,
+          sourceId,
             parts: cleanParts,
             reason: args?.reason,
             requestedBy: 's2-split',
@@ -838,6 +1416,7 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
           sourceId,
           parts: cleanParts,
           sessionId: state.taskSessionId,
+          partIds: state.currentIntent?.partIds || undefined,
         })
         if (!r) throw new Error('memory not found: ' + sourceId)
         await bump([sourceId, ...(r.created || [])])
@@ -1074,17 +1653,43 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
         if (state.reported || ledgerOf(state).phase === 'reported') {
           throw new Error('memory_report 已成功记录，本次任务正在收尾；不要重复调用，也不要继续调用其他工具。')
         }
+        if (state.ledgerBlocked) {
+          const err = new Error(ledgerBlockedMessage('memory_report 未记录'))
+          err.code = 'LEDGER_NOT_PERSISTED'
+          throw err
+        }
+        if (state.blockedBy === 'needs-review' || state.reviewRequired || hasUnresolvedIntents(state.ledger)) {
+          const err = new Error('memory_report 未记录：仍有未决或结果不确定的写操作意图，需先核对；本次任务不能收尾。')
+          err.code = 'INTENTS_UNRESOLVED'
+          throw err
+        }
+        const prevReport = state.report
+        const prevReported = state.reported
         state.report = {
           summary: String(args?.summary || '').trim().slice(0, 500),
           skipped: String(args?.skipped || '').trim().slice(0, 500),
         }
         state.reported = true
-        await mutateLedger(store, state, (ledger, current) => {
-          ledger.phase = 'reported'
-          ledger.report = { ...state.report, at: Date.now() }
-          ledger.changes = Number(current.changes) || 0
-          ledger.closed = Number(current.closed) || 0
-        })
+        try {
+          await mutateLedger(
+            store,
+            state,
+            (ledger, current) => {
+              ledger.phase = 'reported'
+              ledger.report = { ...state.report, at: Date.now() }
+              ledger.changes = Number(current.changes) || 0
+              ledger.closed = Number(current.closed) || 0
+            },
+            walWriteOptions(state),
+          )
+        } catch (err) {
+          state.reported = prevReported
+          state.report = prevReport
+          markLedgerBlocked(state, err)
+          const e = new Error('memory_report 未记录：台账写入失败：' + String(err?.message || err))
+          e.code = String(err?.code || 'LEDGER_NOT_PERSISTED')
+          throw e
+        }
         return { recorded: true, changes: state.changes }
       },
     },
@@ -1243,7 +1848,7 @@ export function buildS2ToolSpecs({ store, state, ctx, config = {} }) {
     },
 
   ]
-  return instrumentTools(specs, { store, state })
+  return instrumentTools(specs, { store, state, config })
 }
 
 /**

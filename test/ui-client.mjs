@@ -551,10 +551,14 @@ function makeDashboard(configOverrides, counts = {}) {
     flagged: [],
     s2: {
       enabled: cfg.s2Enabled, autoTriggers: cfg.s2AutoTriggers,
-      state: { lastFullScanAt: NOW - 10000, lastBacklogScanAt: null, lastIdleScanAt: null, lastCollectError: null },
+      state: {
+        lastFullScanAt: NOW - 10000, lastBacklogScanAt: null, lastIdleScanAt: null, lastCollectError: null,
+        ...(counts.usageGuard !== undefined ? { usageGuard: counts.usageGuard } : {}),
+      },
       running: counts.running ?? null, snapshot: counts.snapshot ?? null, lastRun: null,
       ...(counts.lastFinishedByRole !== undefined ? { lastFinishedByRole: counts.lastFinishedByRole } : {}),
       ...(counts.usage !== undefined ? { usage: counts.usage } : {}),
+      ...(counts.resumeSummary !== undefined ? { resumeSummary: counts.resumeSummary } : {}),
     },
     config: cfg,
     configFields: CONFIG_FIELDS,
@@ -621,6 +625,7 @@ function createBackendHarness(options = {}) {
     configEditReason: '',
     failRunStart: false,
     failProposalDelete: false,
+    usageGuard: null,
     s2Running: false,
     s2Snapshot: {
       idle: { busy: false, queued: 0, runs: 0, taskCount: 0, lastRun: null, lastError: null },
@@ -631,6 +636,7 @@ function createBackendHarness(options = {}) {
     manualSave: [], manualDelete: [], pinSet: [], pinRemove: [], proposalApprove: [], proposalReject: [], proposalDelete: [],
     runStart: [], sweep: 0, configSave: [], ownerReview: [], ownerEdit: [], ownerDelete: [], ownerFeedback: [],
     splitApprove: [], splitReject: [], splitDelete: [],
+    usageAck: [], runResume: [], runRecheck: [], runAbandon: [],
   };
 
   function buildDashboard() {
@@ -649,6 +655,19 @@ function createBackendHarness(options = {}) {
       configEditable: state.configEditable, configEditReason: state.configEditReason,
       running: state.s2Running, snapshot: state.s2Snapshot,
       ...(state.s2Usage !== undefined ? { usage: state.s2Usage } : {}),
+      ...(state.usageGuard ? { usageGuard: state.usageGuard } : {}),
+      resumeSummary: (() => {
+        const out = { interrupted: 0, resumable: 0, canResume: 0, guardBlocked: 0, needsReview: 0, reviewable: 0 };
+        for (const r of state.runs || []) {
+          if (!r || r.status !== 'interrupted') continue;
+          out.interrupted += 1;
+          if (r.resumable) out.resumable += 1;
+          if (r.canResume) out.canResume += 1;
+          if (r.guardBlocked || (r.resume && r.resume.blockedBy === 'usage-guard')) out.guardBlocked += 1;
+          if (r.reviewable || (r.resume && r.resume.blockedBy === 'needs-review')) { out.needsReview += 1; out.reviewable += 1; }
+        }
+        return out;
+      })(),
     });
   }
   const handlers = {
@@ -843,6 +862,89 @@ function createBackendHarness(options = {}) {
       calls.runStart.push(p);
       if (state.failRunStart) throw new Error('宿主维护接口不可用');
       return { accepted: true, status: 'queued', detail: 'queued' };
+    },
+    'usage.ack': () => {
+      calls.usageAck.push({ at: NOW });
+      if (!state.usageGuard || !state.usageGuard.paused) throw new Error('usage guard is not active');
+      state.usageGuard = { ...state.usageGuard, paused: false, acknowledgedAt: NOW };
+      // 与真实 publicRun 一致：确认后护栏阻断消失，可续的记录立刻变为可继续；needs-review 不受影响。
+      for (const r of state.runs) {
+        if (!r || r.status !== 'interrupted' || !r.resume || r.resume.blockedBy !== 'usage-guard') continue;
+        r.resume = { ...r.resume, blockedBy: null };
+        r.guardBlocked = false;
+        r.canResume = r.resumable === true && !r.reviewable;
+      }
+      return { acknowledgedAt: NOW, guard: state.usageGuard };
+    },
+    'run.resume': (p) => {
+      calls.runResume.push({ runId: p.runId });
+      const run = (state.runs || []).find((r) => r && r.id === p.runId);
+      if (!run) return { accepted: false, status: 'rejected', reason: 'not-found', detail: null, attempt: null };
+      if (state.resumeReject) return { accepted: false, status: 'rejected', reason: state.resumeReject, detail: state.resumeDetail || null, attempt: null };
+      if (run.status !== 'interrupted' || run.canResume !== true) {
+        const reason = state.usageGuard && state.usageGuard.paused && run.resume && run.resume.blockedBy === 'usage-guard'
+          ? 'usage-guard'
+          : run.reviewable ? 'needs-review' : 'not-resumable';
+        return { accepted: false, status: 'rejected', reason, detail: null, attempt: null };
+      }
+      const attempt = (run.resume && Number(run.resume.attempts) > 0 ? Number(run.resume.attempts) : 1) + 1;
+      // 服务端只负责排队：这里用 running 表示“已受理、正在进行”，不假定已完成。
+      run.status = 'running';
+      run.startedAt = NOW;
+      run.endedAt = null;
+      run.resumable = false;
+      run.canResume = false;
+      run.abandonable = false;
+      run.reviewable = false;
+      run.recheckAvailable = false;
+      run.resume = { ...(run.resume || {}), attempts: attempt, blockedBy: null };
+      return { accepted: true, status: 'queued', reason: null, detail: 'queued', attempt };
+    },
+    'run.recheck': (p) => {
+      calls.runRecheck.push({ runId: p.runId });
+      const run = (state.runs || []).find((r) => r && r.id === p.runId);
+      if (!run) return { accepted: false, status: 'rejected', reason: 'not-found', detail: null, review: null };
+      if (run.status !== 'interrupted') return { accepted: false, status: 'rejected', reason: 'not-interrupted', detail: null, review: null };
+      const remaining = Math.max(0, Number(state.recheckRemaining) || 0);
+      if (remaining > 0) {
+        const pending = Array.isArray(run.resume && run.resume.pendingIntents)
+          ? run.resume.pendingIntents.slice(0, remaining)
+          : [];
+        if (run.resume) run.resume = { ...run.resume, pendingIntents: pending, reviewCount: Math.max(remaining, pending.length) };
+        return { accepted: true, status: 'reviewed', reason: null, detail: null, review: { remaining, unknown: pending } };
+      }
+      run.reviewable = false;
+      run.recheckAvailable = false;
+      run.reviewBlocked = false;
+      if (run.resume) {
+        run.resume = {
+          ...run.resume,
+          blockedBy: run.resume.blockedBy === 'needs-review' ? null : run.resume.blockedBy,
+          pendingIntents: [],
+          reviewCount: 0,
+        };
+      }
+      run.resumable = run.resume && run.resume.blockedBy !== 'needs-review';
+      run.canResume = run.resumable === true && !(state.usageGuard && state.usageGuard.paused);
+      return { accepted: true, status: 'reviewed', reason: null, detail: null, review: { remaining: 0, unknown: [] } };
+    },
+    'run.abandon': (p) => {
+      calls.runAbandon.push({ runId: p.runId });
+      const run = (state.runs || []).find((r) => r && r.id === p.runId);
+      if (!run) return { accepted: false, status: 'rejected', reason: 'not-found', detail: null };
+      if (run.status !== 'interrupted') return { accepted: false, status: 'rejected', reason: 'not-interrupted', detail: null };
+      run.status = 'failed';
+      run.endedAt = NOW;
+      run.detail = 'abandoned by owner';
+      run.resumable = false;
+      run.canResume = false;
+      run.abandonable = false;
+      run.reviewable = false;
+      run.recheckAvailable = false;
+      run.reviewBlocked = false;
+      run.guardBlocked = false;
+      if (run.resume) run.resume = { ...run.resume, blockedBy: null, stopReason: 'abandoned' };
+      return { accepted: true, status: 'failed', reason: null, detail: null };
     },
     'forget.log': () => state.log.slice(),
     'forget.sweep': () => {
@@ -3985,6 +4087,405 @@ await ta('审批轻提示导航：点击小结切换到统一审批页，面板�
   assert.equal(live.state.proposals.find((p) => p.id === 'mp-1').status, 'pending', '点击查看不会自动批准/拒绝申请');
   live.harness.dispose();
 });
+
+// ---------------------------------------------------------------------------
+// B4：跨运行断点续跑的 UI 接线（护栏确认/继续两步、人工核对、放弃）
+// ---------------------------------------------------------------------------
+function b4Run(id, over = {}) {
+  const { resume: resumeOver, ...rest } = over;
+  const resume = {
+    attempts: 2, stopReason: 'usage-guard', blockedBy: 'usage-guard', interruptedAt: NOW - 30000,
+    reviewCount: 0, pendingIntents: [], completionPending: false,
+    ...(resumeOver || {}),
+  };
+  return {
+    id, role: 'timer', trigger: 'timer', scope: 'global', status: 'interrupted', origin: 'auto',
+    detail: 'stopped: ' + resume.stopReason, changes: 3, findings: 1,
+    startedAt: NOW - 60000, endedAt: null, orphanedAt: null, scan: null, usage: null, side: null,
+    resume,
+    resumable: true, canResume: false, reviewable: false, recheckAvailable: false,
+    abandonable: true,
+    guardBlocked: resume.blockedBy === 'usage-guard',
+    reviewBlocked: resume.blockedBy === 'needs-review',
+    ...rest,
+  };
+}
+function b4GuardFixture() {
+  return {
+    paused: true, code: 'usage-deviation', scope: 'day',
+    reason: '中文护栏原因不应出现在英文界面', actualUnits: 490000, plannedUnits: 100000,
+    ratio: 4.9, actualTokens: 300000, at: NOW - 60000,
+  };
+}
+function runRow(harness, id) {
+  const rows = findAll(harness.getTree(), (n) => hasClass(n, 'tluo-mem-run-row') && nodeText(n).includes(id));
+  assert.equal(rows.length, 1, 'run row not uniquely found: ' + id);
+  return rows[0];
+}
+function rowHasButton(harness, id, label) {
+  return findAll(runRow(harness, id), (n) => n.type === 'button' && nodeText(n) === label).length > 0;
+}
+function clickRowButton(harness, id, label) {
+  const btns = findAll(runRow(harness, id), (n) => n.type === 'button' && nodeText(n) === label);
+  assert.equal(btns.length, 1, 'button not uniquely found in run row ' + id + ': ' + label);
+  assert.notEqual(btns[0].props.disabled, true, 'button is disabled: ' + label);
+  btns[0].props.onClick();
+}
+
+await ta('B4 中文：护栏确认花费→出现继续运行（不自动续跑）、继续受理/拒绝、重新核对清阻断、放弃确认', async () => {
+  const { harness, state, calls } = createBackendHarness();
+  state.usageGuard = b4GuardFixture();
+  state.runs = [
+    b4Run('run-guard', {}),
+    b4Run('run-review', {
+      origin: 'owner', resumable: false, reviewable: true, recheckAvailable: true,
+      guardBlocked: false, reviewBlocked: true,
+      resume: {
+        attempts: 3, stopReason: 'needs-review', blockedBy: 'needs-review', reviewCount: 2,
+        pendingIntents: [{ tool: 'memory.write', at: NOW - 20000 }, { tool: 'memory.delete', at: null }],
+      },
+    }),
+    b4Run('run-stuck', {
+      origin: null, resumable: false, canResume: false, guardBlocked: false,
+      resume: { attempts: 0, stopReason: 'maintenance', blockedBy: null },
+    }),
+  ];
+  harness.mountView('panel');
+  await harness.flush();
+
+  // 总览：中断运行的总数与各阻断数来自服务端 resumeSummary；中止态不是“上次已完成”。
+  let overviewText = nodeText(harness.getTree());
+  assert.match(overviewText, /有 3 条被中断的整理运行等待处理。/);
+  assert.match(overviewText, /现在可直接继续 0 条；被护栏暂停待确认花费 1 条；需要人工核对 1 条。/);
+  assert.match(overviewText, /前往运行页处理/);
+  assert.equal(hasButton(harness, '继续运行', { exact: true }), false, '总览没有可点的继续运行按钮，需前往运行页');
+
+  openTab(harness, '整理运行');
+  await harness.flush();
+
+  // 中断态、停因、尝试次数、来源、用量与恢复信息都能看到；护栏阻断行只有「确认花费」，没有「继续运行」。
+  let guardText = nodeText(runRow(harness, 'run-guard'));
+  assert.match(guardText, /已中断/);
+  assert.match(guardText, /第 2 次尝试/);
+  assert.match(guardText, /自动触发/);
+  assert.match(guardText, /护栏暂停/);
+  assert.match(guardText, /恢复信息：/);
+  assert.match(guardText, /护栏暂停，请先确认本次花费/);
+  assert.match(guardText, /确认花费/, 'guard row must offer usage confirmation');
+  assert.match(guardText, /确认成功后这里会出现「继续运行」按钮；确认花费本身不会续跑。/);
+  assert.equal(rowHasButton(harness, 'run-guard', '继续运行'), false, '护栏阻断时不能点击继续');
+  assert.equal(rowHasButton(harness, 'run-guard', '确认花费'), true);
+  assert.equal(rowHasButton(harness, 'run-guard', '放弃本次运行'), true);
+  const reviewText = nodeText(runRow(harness, 'run-review'));
+  assert.match(reviewText, /需要人工核对：上次写操作结果不确定/);
+  assert.match(reviewText, /待核对写操作（共 2 项，显示 2 项）：memory\.write · .*；memory\.delete/);
+  assert.match(reviewText, /owner 手动/);
+  assert.match(reviewText, /第 3 次尝试/);
+  assert.match(reviewText, /待人工核对/);
+  assert.equal(rowHasButton(harness, 'run-review', '重新核对'), true);
+  assert.equal(rowHasButton(harness, 'run-review', '继续运行'), false);
+  assert.equal(rowHasButton(harness, 'run-review', '放弃本次运行'), true);
+  const stuckText = nodeText(runRow(harness, 'run-stuck'));
+  assert.match(stuckText, /已中断/);
+  assert.match(stuckText, /插件维护\/重启中断/);
+  assert.match(stuckText, /该中断运行当前不能继续：恢复信息不完整或尚未达到续跑条件。/);
+  assert.equal(rowHasButton(harness, 'run-stuck', '继续运行'), false);
+  assert.equal(rowHasButton(harness, 'run-stuck', '放弃本次运行'), true);
+
+  // 取消确认：既不 usage.ack，也不 run.resume。
+  harness.setConfirm(false);
+  clickRowButton(harness, 'run-guard', '确认花费');
+  await harness.flush();
+  assert.equal(calls.usageAck.length, 0, '取消确认不得调用 usage.ack');
+  assert.equal(calls.runResume.length, 0);
+  const ackConfirm = harness.confirmations.at(-1);
+  assert.match(ackConfirm, /确认本次异常花费并恢复记忆模型调用？/);
+  assert.match(ackConfirm, /这不是继续运行/);
+  assert.match(ackConfirm, /仍需点击该运行记录的「继续运行」才会续跑/);
+  assert.match(ackConfirm, /护栏原因：/);
+  assert.match(nodeText(runRow(harness, 'run-guard')), /护栏暂停，请先确认本次花费/, '取消确认后阻断仍在');
+
+  // 确认成功：只调用 usage.ack；该行立刻出现「继续运行」，但不会自动续跑。
+  harness.setConfirm(true);
+  clickRowButton(harness, 'run-guard', '确认花费');
+  await harness.flush();
+  await harness.flush();
+  assert.deepEqual(calls.usageAck, [{ at: NOW }]);
+  assert.equal(calls.runResume.length, 0, '确认花费绝不能隐式续跑');
+  assert.equal(state.usageGuard.paused, false);
+  assert.match(toastText(harness), /已确认本次花费并解除护栏暂停；请点击该运行的「继续运行」来续跑/);
+  guardText = nodeText(runRow(harness, 'run-guard'));
+  assert.equal(/护栏暂停，请先确认本次花费/.test(guardText), false, '确认成功后不再显示护栏阻断');
+  assert.equal(rowHasButton(harness, 'run-guard', '确认花费'), false);
+  assert.equal(rowHasButton(harness, 'run-guard', '继续运行'), true, '确认成功后该行必须立刻可继续');
+
+  // 继续运行：只调用 run.resume，服务端排队；行变为运行中且不再有继续/放弃按钮。
+  clickRowButton(harness, 'run-guard', '继续运行');
+  await harness.flush();
+  await harness.flush();
+  assert.deepEqual(calls.runResume, [{ runId: 'run-guard' }]);
+  assert.equal(calls.usageAck.length, 1, '继续运行不得重复确认花费');
+  assert.match(toastText(harness), /继续运行已受理：服务端会排队执行该运行，并不代表已经完成。/);
+  guardText = nodeText(runRow(harness, 'run-guard'));
+  assert.match(guardText, /运行中/);
+  assert.equal(rowHasButton(harness, 'run-guard', '继续运行'), false);
+  assert.equal(rowHasButton(harness, 'run-guard', '放弃本次运行'), false);
+
+  // 人工核对仍不明确：保留 needs-review 并提示剩余；不能出现继续运行。
+  state.recheckRemaining = 1;
+  clickRowButton(harness, 'run-review', '重新核对');
+  await harness.flush();
+  await harness.flush();
+  assert.deepEqual(calls.runRecheck, [{ runId: 'run-review' }]);
+  assert.match(toastText(harness), /核对完成，但仍有 1 个写操作结果不确定，仍需人工核对。/);
+  assert.equal(rowHasButton(harness, 'run-review', '继续运行'), false, '仍有未决写操作时不能继续');
+  assert.equal(rowHasButton(harness, 'run-review', '重新核对'), true);
+  assert.match(nodeText(runRow(harness, 'run-review')), /需要人工核对：上次写操作结果不确定/);
+  assert.match(nodeText(runRow(harness, 'run-review')), /待核对写操作（共 1 项，显示 1 项）：memory\.write/);
+  assert.equal(calls.runResume.length, 1, '重新核对不得触发续跑');
+
+  // 核对完成：阻断消失，出现「继续运行」。
+  state.recheckRemaining = 0;
+  clickRowButton(harness, 'run-review', '重新核对');
+  await harness.flush();
+  await harness.flush();
+  assert.equal(calls.runRecheck.length, 2);
+  assert.match(toastText(harness), /核对完成；若没有其他阻断，现在可以继续运行该记录。/);
+  assert.equal(rowHasButton(harness, 'run-review', '继续运行'), true, '核对清阻断后应立即出现继续运行');
+  assert.equal(rowHasButton(harness, 'run-review', '重新核对'), false);
+
+  // 业务拒绝：accepted:false → 用双语映射 + detail 提示，并 reload 视图保留原状。
+  state.resumeReject = 'already-running';
+  state.resumeDetail = '另一个执行者已接手本次运行';
+  clickRowButton(harness, 'run-review', '继续运行');
+  await harness.flush();
+  await harness.flush();
+  assert.deepEqual(calls.runResume.at(-1), { runId: 'run-review' });
+  assert.match(toastText(harness), /无法继续该运行：已有整理任务正在运行：另一个执行者已接手本次运行/);
+  assert.equal(state.runs.find((r) => r.id === 'run-review').status, 'interrupted', '被拒绝的运行保持中断');
+  assert.equal(rowHasButton(harness, 'run-review', '继续运行'), true);
+  state.resumeReject = null;
+  state.resumeDetail = null;
+  clickRowButton(harness, 'run-review', '继续运行');
+  await harness.flush();
+  await harness.flush();
+  assert.equal(calls.runResume.length, 3);
+  assert.match(nodeText(runRow(harness, 'run-review')), /运行中/);
+  assert.equal(calls.runRecheck.length, 2, '继续运行不得触发重新核对');
+
+  // 放弃：必须确认；取消不发请求，确认后才调 run.abandon，行变为失败且不再有继续/核对/放弃。
+  harness.setConfirm(false);
+  clickRowButton(harness, 'run-stuck', '放弃本次运行');
+  await harness.flush();
+  assert.equal(calls.runAbandon.length, 0, '取消放弃不得调用 run.abandon');
+  const abandonConfirm = harness.confirmations.at(-1);
+  assert.match(abandonConfirm, /放弃本次运行？/);
+  assert.match(abandonConfirm, /该运行会被标记为失败/);
+  assert.match(abandonConfirm, /此操作不可恢复/);
+  harness.setConfirm(true);
+  clickRowButton(harness, 'run-stuck', '放弃本次运行');
+  await harness.flush();
+  await harness.flush();
+  assert.deepEqual(calls.runAbandon, [{ runId: 'run-stuck' }]);
+  assert.match(toastText(harness), /已放弃本次运行；它不会再被继续或恢复。/);
+  const stuckAfter = nodeText(runRow(harness, 'run-stuck'));
+  assert.match(stuckAfter, /失败/);
+  assert.equal(rowHasButton(harness, 'run-stuck', '继续运行'), false);
+  assert.equal(rowHasButton(harness, 'run-stuck', '重新核对'), false);
+  assert.equal(rowHasButton(harness, 'run-stuck', '放弃本次运行'), false);
+  assert.equal(calls.usageAck.length, 1, '整条链路中只有显式确认花费调用过一次 usage.ack');
+  harness.dispose();
+});
+
+await ta('B4 中文 D4：总览护栏确认成功后出现“前往运行页继续”，一步进入运行页即可点击继续运行', async () => {
+  const { harness, state, calls } = createBackendHarness();
+  state.usageGuard = b4GuardFixture();
+  state.runs = [b4Run('run-d4', { guardBlocked: true, canResume: false })];
+  harness.mountView('panel');
+  await harness.flush();
+  let text = nodeText(harness.getTree());
+  assert.match(text, /有 1 条被中断的整理运行等待处理。/);
+  assert.match(text, /现在可直接继续 0 条；被护栏暂停待确认花费 1 条；需要人工核对 0 条。/);
+  assert.match(text, /前往运行页处理/);
+  assert.equal(hasButton(harness, '继续运行', { exact: true }), false, '确认花费之前不应在总览直接出现继续运行');
+  assert.equal(hasButton(harness, '已核对，恢复调用', { exact: true }), true);
+
+  // 总览顶部的护栏确认只调 usage.ack：刷新后“可继续”数量立刻变化，并给出明确的下一步按钮。
+  clickButton(harness, '已核对，恢复调用', { exact: true });
+  await harness.flush();
+  await harness.flush();
+  assert.deepEqual(calls.usageAck, [{ at: NOW }]);
+  assert.equal(calls.runResume.length, 0, '总览确认花费不得隐式续跑');
+  assert.equal(state.usageGuard.paused, false);
+  text = nodeText(harness.getTree());
+  assert.match(text, /有 1 条被中断的整理运行等待处理。/);
+  assert.match(text, /现在可直接继续 1 条；被护栏暂停待确认花费 0 条；需要人工核对 0 条。/);
+  assert.equal(hasButton(harness, '前往运行页继续', { exact: true }), true, '确认成功后总览必须给出“前往运行页继续”');
+  assert.equal(hasButton(harness, '前往运行页处理', { exact: true }), false);
+
+  clickButton(harness, '前往运行页继续', { exact: true });
+  await harness.flush();
+  await harness.flush();
+  const activeTabs = findAll(harness.getTree(), (n) => n.type === 'button' && hasClass(n, 'tluo-mem-tab') && n.props['aria-current'] === 'page');
+  assert.equal(activeTabs.length, 1);
+  assert.match(nodeText(activeTabs[0]), /整理运行/, '点击后应直接切到整理运行页签');
+  assert.equal(rowHasButton(harness, 'run-d4', '继续运行'), true, '切到运行页后该行应已有可点的“继续运行”');
+  assert.equal(rowHasButton(harness, 'run-d4', '确认花费'), false);
+  assert.equal(calls.runResume.length, 0, '仅仅跳到运行页不得自动续跑');
+  clickRowButton(harness, 'run-d4', '继续运行');
+  await harness.flush();
+  await harness.flush();
+  assert.deepEqual(calls.runResume, [{ runId: 'run-d4' }]);
+  assert.equal(calls.usageAck.length, 1);
+  assert.match(nodeText(runRow(harness, 'run-d4')), /运行中/);
+  harness.dispose();
+});
+
+await ta('B4 英文动态路径：中断/恢复/护栏确认/重新核对/放弃/拒绝映射不残留中文', async () => {
+  const backend = createBackendHarness({ storage: { 'tluo-memory.ui-language': 'en' } });
+  const { harness, state, calls } = backend;
+  state.usageGuard = b4GuardFixture();
+  state.runs = [
+    b4Run('run-guard', {}),
+    b4Run('run-review', {
+      origin: 'owner', resumable: false, reviewable: true, recheckAvailable: true,
+      guardBlocked: false, reviewBlocked: true,
+      resume: {
+        attempts: 3, stopReason: 'needs-review', blockedBy: 'needs-review', reviewCount: 2,
+        pendingIntents: [{ tool: 'memory.write', at: NOW - 20000 }, { tool: 'memory.delete', at: null }],
+      },
+    }),
+  ];
+  harness.mountView('panel');
+  await harness.flush();
+  const noCjk = (t) => /[\u3400-\u9fff]/.test(t) === false;
+  let overviewText = nodeText(harness.getTree());
+  assert.match(overviewText, /2 interrupted tidying runs need attention\./);
+  assert.match(overviewText, /Ready to resume now: 0; paused by the usage guard, awaiting usage confirmation: 1; needing manual review: 1\./);
+  assert.match(overviewText, /Resuming never confirms usage automatically, and confirming usage never resumes a run automatically; both steps are on the Runs tab\./);
+  assert.equal(hasButton(harness, 'Open Runs to handle', { exact: true }), true);
+  const b4Banner = findAll(harness.getTree(), (n) => hasClass(n, 'tluo-mem-banner') && nodeText(n).includes('interrupted tidying runs need attention'))[0];
+  assert.ok(b4Banner, 'B4 overview banner should be visible');
+  assert.equal(noCjk(nodeText(b4Banner)), true, '英文总览的中断提示不应残留中文');
+  const guardAlert = findAll(harness.getTree(), (n) => hasClass(n, 'tluo-mem-banner') && n.props.role === 'alert')[0];
+  assert.ok(guardAlert, 'guard alert should be visible in English overview');
+  assert.equal(noCjk(nodeText(guardAlert)), true, '英文护栏横幅不应残留中文');
+
+  openTab(harness, 'Tidying runs');
+  await harness.flush();
+  let guardText = nodeText(runRow(harness, 'run-guard'));
+  assert.match(guardText, /Interrupted/);
+  assert.match(guardText, /Attempt 2/);
+  assert.match(guardText, /Auto/);
+  assert.match(guardText, /Usage-guard pause/);
+  assert.match(guardText, /Recovery: /);
+  assert.match(guardText, /Usage guard paused; confirm this usage first/);
+  assert.match(guardText, /After confirming, a "Resume run" button appears here; confirming usage never resumes the run by itself\./);
+  assert.equal(hasButton(harness, 'Resume run', { exact: true }), false, '护栏阻断时英文界面也不能继续');
+  let reviewText = nodeText(runRow(harness, 'run-review'));
+  assert.match(reviewText, /Manual review needed: the previous write result is uncertain/);
+  assert.match(reviewText, /Pending writes needing review \(2 total, showing 2\): memory\.write · .*; memory\.delete/);
+  assert.match(reviewText, /Owner manual/);
+  assert.match(reviewText, /Attempt 3/);
+  assert.match(reviewText, /Needs review/);
+  assert.equal(rowHasButton(harness, 'run-review', 'Recheck'), true);
+  assert.equal(rowHasButton(harness, 'run-review', 'Abandon run'), true);
+  assert.equal(rowHasButton(harness, 'run-review', 'Resume run'), false);
+  assert.equal(noCjk(guardText), true, '英文护栏阻断行不应残留中文');
+  assert.equal(noCjk(reviewText), true, '英文待核对行不应残留中文');
+
+  // 取消确认：英文确认句与“这不是继续运行”的说明。
+  harness.setConfirm(false);
+  clickRowButton(harness, 'run-guard', 'Confirm usage');
+  await harness.flush();
+  assert.equal(calls.usageAck.length, 0);
+  const ackConfirm = harness.confirmations.at(-1);
+  assert.match(ackConfirm, /Confirm this unusual usage and resume memory model calls\?/);
+  assert.match(ackConfirm, /Note: this does not resume the run\./);
+  assert.match(ackConfirm, /After confirming, you still need to click "Resume run" on this run to continue it\./);
+  assert.equal(noCjk(ackConfirm), true, '英文确认句的护栏原因也不应漏中文');
+
+  // 确认成功：只 usage.ack；出现 Resume run；不自动续跑。
+  harness.setConfirm(true);
+  clickRowButton(harness, 'run-guard', 'Confirm usage');
+  await harness.flush();
+  await harness.flush();
+  assert.deepEqual(calls.usageAck, [{ at: NOW }]);
+  assert.equal(calls.runResume.length, 0, '确认花费绝不能隐式续跑（英文路径）');
+  assert.match(toastText(harness), /Usage confirmed and the guard pause lifted; click "Resume run" on this run to continue \(confirming usage does not resume it\)\./);
+  guardText = nodeText(runRow(harness, 'run-guard'));
+  assert.equal(noCjk(guardText), true, '确认后该行不应残留中文');
+  assert.equal(hasButton(harness, 'Resume run', { exact: true }), true, '确认成功后该行必须立刻出现 Resume run');
+
+  // accepted:false：映射英文原因 + 原始 detail，不展示内部 reason code。
+  state.resumeReject = 'usage-guard';
+  state.resumeDetail = 'guard still paused';
+  clickRowButton(harness, 'run-guard', 'Resume run');
+  await harness.flush();
+  await harness.flush();
+  assert.deepEqual(calls.runResume, [{ runId: 'run-guard' }]);
+  assert.match(toastText(harness), /Could not resume this run: Memory calls are paused by the usage guard; confirm this usage first: guard still paused/);
+  assert.equal(toastText(harness).includes('usage-guard:'), false, '不应把内部 reason code 作为前缀直接展示');
+  guardText = nodeText(runRow(harness, 'run-guard'));
+  assert.equal(noCjk(guardText), true);
+  assert.equal(rowHasButton(harness, 'run-guard', 'Resume run'), true, '被拒绝后仍是可继续的中断运行');
+  state.resumeReject = null;
+  state.resumeDetail = null;
+
+  // 重新核对仍不明确：英文提示剩余数量，保持阻断。
+  state.recheckRemaining = 1;
+  clickRowButton(harness, 'run-review', 'Recheck');
+  await harness.flush();
+  await harness.flush();
+  assert.deepEqual(calls.runRecheck, [{ runId: 'run-review' }]);
+  assert.match(toastText(harness), /Recheck finished, but 1 write result is still uncertain and still need review\./);
+  assert.equal(noCjk(toastText(harness)), true);
+  reviewText = nodeText(runRow(harness, 'run-review'));
+  assert.equal(noCjk(reviewText), true);
+  assert.match(reviewText, /Manual review needed: the previous write result is uncertain/);
+  assert.equal(rowHasButton(harness, 'run-review', 'Resume run'), false);
+  assert.equal(rowHasButton(harness, 'run-review', 'Recheck'), true);
+  assert.equal(calls.runResume.length, 1, '重新核对不得触发续跑');
+
+  // 核对完成：阻断消失并出现 Resume run。
+  state.recheckRemaining = 0;
+  clickRowButton(harness, 'run-review', 'Recheck');
+  await harness.flush();
+  await harness.flush();
+  assert.equal(calls.runRecheck.length, 2);
+  assert.match(toastText(harness), /Recheck finished; if nothing else blocks it, you can now resume this run\./);
+  reviewText = nodeText(runRow(harness, 'run-review'));
+  assert.equal(noCjk(reviewText), true);
+  assert.equal(rowHasButton(harness, 'run-review', 'Resume run'), true, '核对清阻断后应立即出现 Resume run');
+  assert.equal(rowHasButton(harness, 'run-review', 'Recheck'), false);
+
+  // 放弃：先取消后确认；确认句与结果均英文。
+  harness.setConfirm(false);
+  clickRowButton(harness, 'run-review', 'Abandon run');
+  await harness.flush();
+  assert.equal(calls.runAbandon.length, 0, '取消放弃不得调用 run.abandon');
+  const abandonConfirm = harness.confirmations.at(-1);
+  assert.match(abandonConfirm, /Abandon this run\?/);
+  assert.match(abandonConfirm, /marked as failed/);
+  assert.match(abandonConfirm, /This cannot be undone\./);
+  assert.equal(noCjk(abandonConfirm), true);
+  harness.setConfirm(true);
+  clickRowButton(harness, 'run-review', 'Abandon run');
+  await harness.flush();
+  await harness.flush();
+  assert.deepEqual(calls.runAbandon, [{ runId: 'run-review' }]);
+  assert.match(toastText(harness), /Run abandoned; it will not be continued or recovered\./);
+  assert.equal(noCjk(toastText(harness)), true);
+  reviewText = nodeText(runRow(harness, 'run-review'));
+  assert.match(reviewText, /Failed/);
+  assert.equal(noCjk(reviewText), true);
+  assert.equal(rowHasButton(harness, 'run-review', 'Resume run'), false);
+  assert.equal(rowHasButton(harness, 'run-review', 'Recheck'), false);
+  assert.equal(rowHasButton(harness, 'run-review', 'Abandon run'), false);
+  assert.equal(calls.usageAck.length, 1, '整条英文链路中只有显式确认花费调用过一次 usage.ack');
+  harness.dispose();
+});
+
 if (failures.length > 0) {
   console.error('\n' + failures.length + ' UI test(s) failed; ' + passed + ' passed.');
   process.exit(1);

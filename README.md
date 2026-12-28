@@ -43,6 +43,13 @@ Tluo Memory 会从日常对话里提炼候选记忆，复核后才收下；之�
 
 > 自动整理默认关闭，不会在空闲时自行调用模型。手动整理和自动整理都会真实调用模型，开启前请留意用量与费用。
 
+如果 DSH 退出、崩溃或重启时还有整理运行没有收尾，该次运行会记为「已中断」，而不是正常结束。面板的「整理运行」页会列出中断原因、已完成的尝试次数，以及下一次可以做什么：
+
+- **手动继续**：尚未被护栏或安全核对挡住的运行可点「继续运行」，沿用同一份运行记录与任务身份，从上次检查点接着做，不新建一次重复整理。只有原本由自动触发开始、且自动触发仍开启的运行，才由宿主按原开关与退避规则自动续跑；自动触发关闭时不会因存在断点而发请求。
+- **两件事分开**：护栏暂停表示模型调用被暂停；核对用量接受新基线只恢复调用，不会自动续跑。确认恢复后，仍需在该条已中断运行上点「继续运行」。处于护栏暂停或任务安全核对未完成时，该按钮会被禁用并说明原因。
+- **不重复生效**：成功回执会记入运行台账；续跑时直接复用已完成调用的回执，不再次写入数据库或重复计入改动。写操作在落盘前先记下意图，重启后逐项核对实际结果。无法确认结果或存在冲突时，运行会停在「需要核对」，不自动重放这项写操作；owner 可在核对后继续，或放弃该运行。放弃会把运行标为失败并永久停止其未完成工作。
+- **边界**：续跑的防重复以同一时间只有一个宿主写入该份存储为前提；多开宿主同时操作同一存储可能越过此保证。网盘同步、手动复制 profile 或直接改动共享存储不在保护范围内。
+
 ## 项目阶段
 
 当前是 `0.1.0-beta.1` 首个公开预览版（Beta）。核心链路、面板、离线测试与真实宿主的基础验证已经完成；自动整理、长时间运行下的反馈闭环等仍需要更多真实使用验证。正式版前，接口、配置与存储结构可能调整，升级前建议备份 DSH profile 与记忆存储。
@@ -62,7 +69,7 @@ This project authorizes [DSH Plugin](https://dsh-plugin.org/) to list this repos
 
 ### 项目事实
 
-- 包名 `dsh-tluo-memory`，当前版本 `0.1.0-beta.1`，ESM（`"type": "module"`），许可证 MIT（Copyright (c) 2026 subingdz）。
+- 包名 `dsh-tluo-memory`，当前版本 `0.1.0-beta.1`，ESM（`"type": "module"`），许可证为自定义的 MITNC-1.0（`package.json` 声明 `SEE LICENSE IN LICENSE`，Copyright (c) 2026 subingdz；非 OSI 开源，详见 [LICENSE](LICENSE)）。
 - 仓库：`https://github.com/subingdz/dsh-tluo-memory`；入口 `src/index.js`，客户端入口 `client.js`；`files` 仅发布 `src`、`client.js`、`cordis.patch.yml`、`README.md`、`LICENSE`。
 - 运行要求：DSH `^0.3.0-rc.4`（当前在 `0.3.0-rc.4` 验证；`package.json` 顶层 `engines.dsh`），Node.js `>=20`。运行时依赖只有 `zod`（`^3.25.76`）；宿主包（Cordis、`@deepseek-ai/dsh-llm`、storage-domain、tools、schemastery）是可选 peerDependencies，由 DSH 提供。
 - 无构建步骤。宿主侧是原生 ESM；浏览器侧 `client.js` 使用 DSH 的 `window.__ModuleLoader__` 模块格式与 `React.createElement`，不依赖 JSX 打包。
@@ -125,7 +132,7 @@ This project authorizes [DSH Plugin](https://dsh-plugin.org/) to list this repos
 
 ### 数据与隐私
 
-- 存储使用 DSH 本地 storage domain `tluo_memory`，当前 schema version 9，共 14 张表：`memories`、`candidates`、`progress`、`findings`、`runs`、`s2state`、`bplans`、`pins`、`feedback`、`feedbackstats`、`reinforce`、`forgetlog`、`mergeproposals`、`splitproposals`。v9 只追加拆分申请表，v1–v8 旧数据仍兼容读取；不另起数据库或外部服务。
+- 存储使用 DSH 本地 storage domain `tluo_memory`，当前 schema version 9，共 14 张表：`memories`、`candidates`、`progress`、`findings`、`runs`、`s2state`、`bplans`、`pins`、`feedback`、`feedbackstats`、`reinforce`、`forgetlog`、`mergeproposals`、`splitproposals`。v9 只追加拆分申请表，v1–v8 旧数据仍兼容读取；B4 的续跑尝试、执行权租约、任务快照、累计用量与写前意图记录保存在既有 `runs` 记录内，不新增表，也不再上调 domain 版本；不另起数据库或外部服务。
 - 插件只读取会话日志，不向会话日志追加事件；记忆与会话分离。会话日志解析依赖 DSH 的会话格式，升级 DSH 后需回归。
 - 自动触发默认关闭，避免空闲时产生模型调用；手动 S2 与自动整理会真实调用模型，面板在保存高风险/产生费用的配置前会要求确认。每日遗忘巡检是纯程序，不调用 LLM，与 S2 开关独立。
 - `s2state.usage` 分别保存本日/本月实际累计用量（优先上游 totalTokens，缺失时含缓存读写）、事前预期（`forecast` 的日/月项各自保存原始 tokens 与折算 units、调用次数）、当日 `byDuty` 与 `byKind`、当月 `monthByKind`，以及跨日归档的 `history`（每天保留总量、职责桶和按环节明细；日切只重置日维度，月累计继续）。`s2state.usageGuard` 保存暂停原因、实际/预期原始 token 与折算 units、确认时间；`runs.usage` 保存单次运行的实际用量、缓存读写与 `byKind`，`runs.ledger` 保存运行台账；每条运行还持久化 `role`（会话整理/工作区整理/全库整理；旧记录可按台账角色或 trigger 归一，无法确定则留空）和进程重启收尾时的 `orphanedAt`。全库整理自动触发按会话页叠批运行时，`runs.batch` 以 `{index,total}` 持久化该运行本次页批在整轮分页中的位置；调度器同时保留当前运行的批次快照，供运行中的状态显示，旧记录没有该字段。每批完成后才会推进扫描游标或刷新完整扫描时间，因此一轮全库更新可能表现为多次定时运行，并不等于完成整库。旧版本孤儿记录曾把恢复时刻写入 `endedAt`，读视图将其改显为 `orphanedAt` 发现时间且不回写旧记录。总览顶部不从内存里的旧 `lastRun` 推断上次结果，而由宿主桥 `dashboard.s2.lastFinishedByRole` 按全表查出每个角色最近一次终态运行（不受最近 20 条列表截断影响）；当前“正在运行/排队”只来自本进程的调度快照，多批时同时在当前状态与上次结果旁显示各自批次，单批统一不显示。面板的「模型用量」卡展示今日/本月实际与折算用量相对预期的提醒；各环节用量只用一张按今日 token 占比分片的纯 SVG 环形图，不新增图表依赖，不常驻显示环节列表或标注网格；环心恰好两行：第一行今日合计 tokens，第二行今日调用次数并内联「悬停看明细」（仅本月有记录而无今日扇区时为「聚焦看本月」）；图下不再另起提示或数据行；鼠标悬停某个扇区时才显示该环节的浮层说明，含环节名、今日占比、今日与本月 tokens 和调用次数，以及今日有调用时的输入/输出/缓存读/缓存写分项；仅本月有记录而不画今日扇区的环节不常驻标注，键盘聚焦整张图时浮层一次列出今日与本月并集及各自分项（不编造今日分项），整图的 aria-label 同样包含全部数据；空日或零值不画误导性扇区；卡内「token用量」以最近 7 天的堆叠柱状图区分 S1 主对话旁挂、会话整理、工作区整理、全库整理和其他调用，悬停整柱或单独色段可看对应合计、token 与调用次数。七天柱体共用一块圆角浅灰绘图区与贯穿各列的四等分水平网格线，不再按天分别画灰框；柱体居中约占轨道六成并设上限、顶部圆角，今日只用柔和强调色底与内描边高亮所在列，减少动态效果偏好下取消列底色过渡。柱图按原始已入账 token 绘制，不把折算权重混入真实用量；token 用 k/M 表示（不足 1k 显示原数），不把预期当已花费；运行页保留每次运行的明细。旧账本没有日历史时不补造过去日期，旧 forecast 无 units 时护栏退回当时的原始预期数。检测到异常或护栏处于暂停状态后，旁挂调用与 S2（含手动）停止再发请求，直到在面板确认恢复；owner 仍可在暂停卡片核对用量并手动继续（不改自动触发开关）。当前轮询清理/自动遗忘仍是纯程序，不会调用模型。
@@ -135,11 +142,24 @@ This project authorizes [DSH Plugin](https://dsh-plugin.org/) to list this repos
 
 ```bash
 node test/unit.mjs       # 纯逻辑单测（当前 132 项断言；含按任务触发 DSH 内置压缩、窗口无关策略、运行台账与 worker 子进程/循环、拆分申请/owner 反馈与 schema v9）
-node test/ui-client.mjs  # 面板客户端交互测试（27 组，无需浏览器）
+node test/ui-client.mjs  # 面板客户端交互测试（30 组，无需浏览器）
 node test/audit-core.mjs     # 审计回归：确认原子性、合并锁内派生、遗忘持久意图与恢复、反馈凭据（31 项断言）
 node test/audit-lifecycle.mjs # 审计回归：扫描/归档/超时/游标/动态窗口预算、缓存感知用量护栏、按环节用量与持久日历史、全库分页批次（55 项断言）
-node test/audit-ui.mjs       # 审计回归：常驻标签、预算 0、运行状态持久字段与按角色历史查询、运行批次、合并/拆分申请、按环节用量、owner 记忆审批与两态反馈、审批轻提示快照（37 组）
+node test/audit-ui.mjs       # 审计回归：常驻标签、预算 0、运行状态持久字段、续跑/放弃/护栏与 intent 核对桥接、运行批次、合并/拆分申请、按环节用量、owner 记忆审批与两态反馈、审批轻提示快照（43 组）
+node test/audit-b4-core.mjs  # B4 核心：执行权租约 fencing、任务快照、续跑尝试与累计用量、完成收尾（31 项）
+node test/audit-b4-wal.mjs   # B4 写前意图：常见写工具 applied/not-applied/unknown 核对、不可重放判定与状态迁移（23 项）
+node test/audit-b4-resume.mjs # B4 调度：重启对账、手动/自动续跑闸门、退避熔断与护栏、放弃与并发请求（12 个场景）
+node test/audit-b4-wal-recovery.mjs # B4 崩溃恢复：写前意图在部分成功、业务冲突、恢复失败与待核对状态下的收敛（11 项）
+
 node test/e2e.mjs        # S1 离线端到端冒烟（需 Node >= 24 的 zstd；Node 22 可用下方 Electron 运行时执行）
+```
+
+真实的跨进程续跑验收另见 `test/audit-b4-cross-process.mjs`，它按真实子进程退出/重启顺序模拟“失败发生在写库前、写库后回执前、完成报告落盘后”，需要本机 DSH 的 Electron Node 运行时与下方 asar loader：
+
+```powershell
+$env:ELECTRON_RUN_AS_NODE = '1'
+Start-Process -Wait -PassThru 'D:\software\DeepSeek Harness\DeepSeek Harness.exe' `
+  -ArgumentList '--import', './test/asar-loader.mjs', 'test/audit-b4-cross-process.mjs'
 ```
 
 - Electron 插件冒烟、S2 集成与压缩引擎契约测试需要本机已安装 DSH，并使用其 Electron 运行时（`ELECTRON_RUN_AS_NODE=1`，Node.js >= 24）。命令形态：`ELECTRON_RUN_AS_NODE=1 "<DSH 可执行文件>" --import ./test/asar-loader.mjs test/plugin-smoke.mjs`（`test/s2-run.mjs`、`test/compaction-engine.mjs` 同理）。`test/asar-loader.mjs` 中的 asar 根路径是安装位置相关的，其他机器运行前需按本机 DSH 安装位置调整。
@@ -148,6 +168,7 @@ node test/e2e.mjs        # S1 离线端到端冒烟（需 Node >= 24 的 zstd；
 - 独立只读复核（2026-12-27）：未发现阻断/高危问题；已关闭通用渲染器误把用户数据当界面词条、owner 人工反馈混入自动判定的汇总计数、拆分原因文案未双语及驳回返回值未做公共白名单投影四项，并补齐用户数据/标识/诊断文本的边界回归（`ui-client` 22 组）。
 - UI 验收追修（2026-12-28，工作树未提交）：全量重跑通过：unit 132 断言、audit-core 31 项、audit-lifecycle 55 项、audit-ui 36 组、`ui-client` 25 组；Electron 四套再次退出码 0，分别输出 `SMOKE OK`、`PLUGIN SMOKE OK`、`S2 RUN OK`、`COMPACTION ENGINE OK`（日志 `.selftest/ux-final/`）。`ui-client` 新增 3 组覆盖统一申请审批页（两类申请同页加载、类型标签、合计徽标、筛选与英文界面，旧双页签移除）、详情弹窗的滚动结构与非活跃人工记忆不显示有用/没用（活跃记录仍显示且可编辑），以及面板头部为标题/动作分组提供可收缩布局。头部修改针对英文标题说明变长后整组动作被 flex-wrap 挤到下一行：标题块改为可收缩的弹性项，语言、同步状态和刷新作为右对齐动作组；窄屏媒体规则仍允许动作组内部换行。该项为结构与 CSS 规则回归，真实 Electron 视觉与弹窗滚动仍需重载后面板实测。系统通知本轮仅只读调研社区插件与 Electron/Web 能力，未改代码、未装插件；初步方案待 owner 商量，见 requirements v15 追记。
 - DSH 内审批轻提示（2026-12-28，工作树未提交）：筛选真实待审批合并/拆分申请的最小快照，`approvalNotices.list` 只返回 `enabled`、`total` 和按创建时间新到旧排列的 `key` / `kind` / `id` / `createdAt`，不返回正文、摘要、来源记忆 id 或内部指纹；拒绝/批准后在下一次轮询时移除。新增 `uiApprovalNotify`（默认开启）只控制显示，设置与 `dashboard.configFields` 元数据同步；`unit` 132 断言（配置键 61→62、可见字段 57→58）与 `audit-ui` 37 组通过。`ui-client` 27 组覆盖倒计时→状态条→全部已读、本地已读持久化与重新挂载不重复弹、新申请再次提示、配置关闭、英文界面、点击发送 `layout.selectPanel` 到申请审批页（含面板尚未挂载时先记录跳转目标）、下一次轮询移除与已读隐藏、定时器卸载清理。Electron 四套于 2026-12-28 再次验证退出码 0（日志 `.selftest/notify-electron-final/`），`git diff --check` 通过。该功能纯页内 CSS/DOM 与轮询，不发系统通知、不申请权限、不新增后台常驻进程；滚屏/窗口缩放视觉与真实 DSH 窗口内点击跳转尚待实机验收。
+- B4 跨运行断点续跑与 A3 运行页入口（2026-12-28，工作树未提交，待 owner 验收）：最终离线全量通过：`unit` 132 断言、`audit-core` 31 项、`audit-lifecycle` 55 项、`audit-ui` 43 组、`ui-client` 30 组；B4 专项 `audit-b4-core` 31 项、`audit-b4-wal` 23 项、`audit-b4-resume` 12 项、`audit-b4-wal-recovery` 11 项；真实子进程四阶段 `audit-b4-cross-process` 通过（写库前中断→新进程对账并续第 2 次尝试；已报告但未收尾→新进程完成收尾且不再调模型、旧 attempt 写入被拒）。Electron Node 24.22.3 带 asar loader 重跑 `e2e`、`plugin-smoke`、`s2-run`、`compaction-engine` 均退出码 0（日志 `.selftest/v16-b4-final/`）。独立只读复核无阻断/高危问题；其修订已关闭 `reported` 可被清理降级为 `interrupted`、已存在 intent 被启动对账绕过的两处高危，并补写前意图长度/崩溃循环回归。最终护栏语义为：成功落盘的 `memory_report` 保持 `completed`，若同一 attempt 随后采样到超额用量，只标 `runs.ledger`/run 的 `guardPaused`、暂停后续调用并按既有自动退避/熔断记账，不把已完成报告改成另一终态。`s2-run` 旧断言随 D1 口径更新：未调用 `memory_report` 的 agent 结束记为 `interrupted`（可续），不再伪装为 `completed`。已知限制：`memory_update` 的结果已写入记忆但回执未落盘时，恢复以库内值为准，不重放同参更新，计数归属可能略少；写前意图与业务写之间依赖单宿主单写者前提，不提供跨宿主互斥；`unknown`/冲突需要核对时停在 `needs-review`，owner 可核对后继续或放弃，不自动放行；模型已花 token 不保证退回。运行页新增中断、待核对、护栏确认与继续操作已有离线交互覆盖，真实 Electron 面板视觉与人工续跑操作仍待验收。
 - **真实模型隔离自测记录（2026-12-24）**：使用 `D:\agent\memory\.selftest\dsh-home` 作为独立 `DSH_HOME`、独立 `selftest` profile 和合成记忆数据；未修改 live profile/存储，未启用自动触发。默认 `s2Executor=dsh` 通过真实 DSH headless CLI 和后端模型 `magpie/group/free` 跑通：隔离 `runs` 中的 idle 运行 `run-my1nb167-sa7q5l` 以 3 次真实模型请求完成（`memory_get`、`memory_b_plan`、`memory_report`，共 25549 tokens），停止后无额外请求，`runs.ledger.phase=reported`、`taskSessionId` 非空，报告内容与持久回执一致；自动候选链在该隔离库另生成了 3 条已审计候选和对应记忆，S2 正确识别无需重复写入。`s2Executor=worker` 由脚本 `D:\agent\memory\.selftest\real-worker-idle.mjs` 用合成候选调用真实后端模型、真实纯 Node 子进程与真实工具/台账：运行 `run-my1mt8x6-221v14` 经 6 次请求完成并计费 40327 tokens（`memory_search+memory_source`、`memory_save`、`memory_update`、`memory_close_candidate`、`memory_b_plan`、`memory_report` 各一次），写入一条置信度 0.9 的合成记忆，关闭 C1/audited 与 C2/rejected 两条候选并建立一条 B 计划；`runs.ledger` 有 4 个写/计划成功回执、2 条已关候选、1 条已读原文、最后为 `reported`，无持久化错误，真实响应报告后未再请求。自测发现并修复了默认 DSH 路径的四个问题：待处理候选在上游审计后未自动触发 idle（现自动入队）；新台账 `taskSessionId` 默认空串覆盖运行会话（现补正并保留既有非空值）；默认 DSH 工具覆盖层暴露的候选短编号/序号与底层事件指针口径不同（现统一规范化）；长原文第一页的 `nextCursor` 初版仅在工具程序返回值里、没进入模型可见的工具结果，导致模型无法续读且重复首读会再次灌整段（现 `render` 附加续读提示，重复未完成读取只回报已读进度与下一页游标）。针对最后一项，另用隔离 `dsh-home-p2` 写入合成长规范原文并预置一条 `pending` 合成候选（只测 S2 分页，不代表自动识别该文），经真实 headless DSH CLI 与真实 `magpie/group/free` 复跑：`run-my1qefny-6pfk53` 在 6 次请求、111416 tokens 内完成，两次 `memory_source` 分别读第 1、2 页，随后 `memory_save`、`memory_update`、`memory_b_plan`、`memory_close_candidate`、`memory_report` 各实际执行；落盘原文记忆 2315 字、候选转 `audited`、台账 `phase=reported`、报告后 hook 中止任务且运行保持 `completed`。详细结果保存在 `D:\agent\memory\.selftest\real-worker-idle-result.json` 与 `D:\agent\memory\.selftest\dsh-real-3.log`；隔离 p2 记录见 `D:\agent\memory\.selftest\dsh-page-run4.out`；隔离自测未验证自动定时触发、GUI 面板操作或线上配置切换。
 - 目录：`src/` 宿主实现（config、config-meta、llm、hooks、store、ui-bridge、s2/、recall/、tools/ 等）；`client.js` 浏览器面板与样式；`cordis.patch.yml` 插件包声明；`test/` 测试。无构建产物，修改后直接跑测试。
 
